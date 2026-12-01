@@ -162,6 +162,8 @@ jobs:
         run: bash scripts/test-ps-shim.sh
       - name: Build box bootstrap (dry run)
         run: bash scripts/test-bootstrap.sh
+      - name: Nightly dispatcher — slots, idle rule, retries, missed nights
+        run: bash scripts/test-nightly-dispatch.sh
 
   # ---------------------------------------------------------------------------
   # Offline release check (no network, checks tracked files for private data)

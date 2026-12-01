@@ -42,6 +42,7 @@ import { loadByBusy } from './lib/load-table.js';
 import { StepRecorder } from './lib/steps.js';
 import { speedMeasures } from './lib/speed.js';
 import { createLanePinCheck, lanePinAlert } from './lib/lane-pins.js';
+import { nightlyReport } from './lib/nightly.js';
 import { analytics, repoDetail } from './lib/analytics.js';
 import { buildActions, ActionError, ACTION_ARGS } from './lib/actions.js';
 import { handleApi, ApiError, API_PREFIX } from './lib/api.js';
@@ -182,6 +183,10 @@ const CONFIG = {
   // a second daemon run for testing must not ingest into the real database from
   // the real log.
   admissionLog: process.env.FLEET_ADMISSION_LOG ?? join(HERE, 'logs', 'admission.ndjson'),
+  // The nightly dispatcher (scripts/nightly-dispatch.sh): its manifest and log.
+  nightlyManifest: process.env.FLEET_NIGHTLY_MANIFEST
+    ?? join(process.env.FLEET_ROOT ?? join(os.homedir(), 'actions-runners'), 'nightly-dispatch.tsv'),
+  nightlyLog: process.env.FLEET_NIGHTLY_LOG ?? join(HERE, 'logs', 'nightly-dispatch.ndjson'),
   // hooks/shm-reap.sh's log of orphaned shared memory it removed (lib/shm.js).
   shmLog: process.env.FLEET_SHM_LOG ?? join(HERE, 'logs', 'shm.ndjson'),
   testOutcomesSpool: process.env.FLEET_TEST_OUTCOMES_SPOOL ?? join(HERE, '..', '.playwright-outcomes.ndjson'),
@@ -418,8 +423,17 @@ const ACTIONS = buildActions({
 // Lane pins that rotted (lib/lane-pins.js): checked once a week from the slot log.
 const lanePins = createLanePinCheck({ db, warn });
 
+const nightly = (now = Date.now()) => nightlyReport({
+  manifestPath: CONFIG.nightlyManifest, logPath: CONFIG.nightlyLog, db, now,
+});
+
 function periodicAlerts(now = Date.now()) {
   const out = [];
+  try {
+    out.push(...nightly(now).alerts);
+  } catch (err) {
+    warn('nightly dispatch report:', err.message);
+  }
   try {
     const pins = lanePinAlert(lanePins.current(now));
     if (pins) out.push(pins);
@@ -3697,6 +3711,16 @@ const server = http.createServer(async (req, res) => {
       });
     } catch (err) {
       warn('load-by-busy api:', err.message);
+      return json(res, { error: err.message }, 500);
+    }
+  }
+
+  // Tonight's nightly dispatches and their runs (lib/nightly.js).
+  if (url.pathname === '/api/nightly') {
+    try {
+      return json(res, nightly());
+    } catch (err) {
+      warn('nightly api:', err.message);
       return json(res, { error: err.message }, 500);
     }
   }
