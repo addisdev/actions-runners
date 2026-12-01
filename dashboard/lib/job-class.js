@@ -41,7 +41,7 @@ export function createJobClass({ db, now = () => Date.now(), shortJobS = () => D
   const cfg = { ...DEFAULTS, ...opts };
   const stmt = {
     released: db.prepare(`
-      SELECT ran_s FROM admission_events
+      SELECT ran_s FROM admission_events_dedup
       WHERE event = 'released' AND repo = ? AND job = ? AND ts >= ? AND ran_s IS NOT NULL
       ORDER BY ts DESC LIMIT ?`),
     jobs: db.prepare(`

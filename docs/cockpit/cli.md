@@ -376,6 +376,32 @@ busy counts runners GitHub shows busy, including jobs held by admission.
 answer. Busy runners include jobs the admission hook is holding, which use no
 CPU, so on a host that holds a lot the low rows read high.
 
+## `cockpit speed`
+
+The CI speed plan's measures over a window (`/api/speed`), each beside its
+target: heavy-lane slot-hours, hours waited for a heavy slot and the wait's
+90th percentile (from the slot log, duplicates removed), scheduled job-hours
+that started 08:00–20:00 US Eastern, job-hours on pushes to a default branch,
+and release runs started by a version-tag push. Below them, each lane by host
+and by trigger (`gh_event`, recorded from 2026-12-01), and job-hours by trigger.
+
+```console
+$ cockpit speed --days 14 --until 2026-12-01
+CI speed, 2026-11-16 to 2026-11-30 (14 days)
+  measure                                               value   target
+✗ Heavy lane slot-hours                                1007.7 h    700 h
+✗ Hours waited for a heavy slot                         875.1 h    300 h
+✗ Heavy wait, 90th percentile                          19.5 min    8 min
+✗ Scheduled job-hours starting 08:00-20:00 Eastern      138.8 h     15 h
+✗ Job-hours on push to a default branch                 342.5 h    250 h  (all pushes 429.6 h)
+✗ Release runs from a tag push                             106        7  (63 tags)
+```
+
+`--days N` (1 to 90, default 14) and `--until` (a date or epoch ms, default now)
+set the window; targets are scaled to it (release runs per 30 days). `--json`
+prints the daemon's answer. A job-hour is GitHub's job duration, which includes
+any wait inside "Set up runner".
+
 ## `cockpit brief`
 
 A markdown incident brief of the current state: the verdict, its evidence and

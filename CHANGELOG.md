@@ -32,6 +32,17 @@ version numbers (`v0.1.0`, `v0.1.1`, etc.).
 
 ### Added
 
+- **`cockpit speed`: the CI speed plan's measures in one command.** Heavy-lane
+  slot-hours, hours waited and wait p90 (slot log, duplicates removed),
+  scheduled job-hours that start 08:00–20:00 Eastern, job-hours on pushes to a
+  default branch and release runs from tag pushes, each beside its target, with
+  the lanes split by host and trigger. Served by `GET /api/speed` (no GitHub
+  call). CI speed plan S3.
+- **The slot log records what started each job.** The hooks add `gh_event`
+  (`GITHUB_EVENT_NAME`: pull_request, push, schedule, workflow_dispatch, ...)
+  to every admission line, stored in `admission_events.gh_event`, so slot-hours
+  split by trigger.
+
 - **A runner label that names an Xcode must be true.** `xcode-<major>` and
   `xcode-<major>.<minor>` must match the Xcode a job on that runner gets: the
   runner's `DEVELOPER_DIR` if its `.env` sets one, else the host's selected
@@ -48,6 +59,22 @@ version numbers (`v0.1.0`, `v0.1.1`, etc.).
   27.2 selected (Apple SDK floor plan, X6).
 
 ### Fixed
+
+- **Wide runs are stored whole.** The collector asked GitHub for one page of a
+  run's jobs at the default 30, so a run of more jobs (an agents kit change is
+  about 47) was cut off and its repo undercounted. It now asks for 100 a page
+  and follows every page; a run of up to 100 jobs is still one call.
+- **Every job keeps its setup steps.** "Set up runner" (where the admission
+  hook holds a job) and "Set up job" are stored from the job lists the
+  collector already fetches, at no extra call, so a job's work and its wait can
+  be told apart. Before, `steps` had them for about 3% of jobs.
+- **Slot totals no longer count the 2026-11 duplicates twice.** Until 11-25 the
+  slot log wrote every event twice. A view, `admission_events_dedup`, keeps the
+  first of any pair with the same event, repo, job, run and runner within 5 s;
+  the admission summary, the job-class samples, the day timeline and
+  `cockpit speed` read it. No row is deleted.
+- **The day timeline's "held today" summed every wait ever logged.** It
+  compared millisecond timestamps with midnight in seconds.
 
 - **`health.sh --repair` no longer stops runners that are running a job.**
   GitHub's runner list showed every live runner on forge and ultra offline at

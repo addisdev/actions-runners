@@ -5,6 +5,23 @@ import { DatabaseSync } from 'node:sqlite';
 import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 
+// admission_events without the duplicates. Until 2026-11-25 every event was
+// logged twice (30,648 extra rows on forge: same event, repo, job, run and
+// runner within 5 s, gone once the coordinator moved to forge), which doubled
+// any slot-hour or wait total read from the table. The rows stay: this view
+// keeps the first of each such pair, and every figure that sums or counts
+// admission events reads it instead of the table (CI speed plan S3). Runner
+// names carry their host, so two hosts' events never collapse into one.
+export const ADMISSION_DEDUP_VIEW_DDL = `
+CREATE VIEW IF NOT EXISTS admission_events_dedup AS
+SELECT a.* FROM admission_events a
+WHERE NOT EXISTS (
+  SELECT 1 FROM admission_events b
+  WHERE b.repo IS a.repo AND b.job IS a.job AND b.event = a.event
+    AND b.run_id IS a.run_id AND b.runner IS a.runner
+    AND b.ts BETWEEN a.ts - 5000 AND a.ts AND b.id < a.id
+);`;
+
 // Workflow YAML, cached by content sha. The lint runs over this rather than
 // refetching: 27 files across 14 repos is cheap, but not every 15 seconds, and
 // an ETag'd refetch of unchanged files costs nothing against the rate limit.
@@ -421,6 +438,11 @@ export function openDb(path) {
   for (const [col, type] of [['priority', 'TEXT'], ['pr', 'TEXT']]) addColumn(db, 'admission_events', col, type);
   // /api/job-class reads a job's recent releases by repo and job id.
   db.exec('CREATE INDEX IF NOT EXISTS idx_admission_repo_job ON admission_events(repo, job, ts DESC)');
+  // The workflow's trigger (GITHUB_EVENT_NAME: pull_request, push, schedule,
+  // workflow_dispatch, ...), so slot-hours can be split by what started them.
+  // Named gh_event because TRIGGER is an SQL keyword. NULL before 2026-12-01.
+  addColumn(db, 'admission_events', 'gh_event', 'TEXT');
+  db.exec(ADMISSION_DEDUP_VIEW_DDL);
 
   // Which branch the repo considers canonical. Needed to tell "this finding is
   // on the branch you would open a PR against" from "this finding is on a branch

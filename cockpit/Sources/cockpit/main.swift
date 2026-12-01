@@ -26,6 +26,9 @@ commands:
                       (--label <name> if the host's FLEET_ADMIT_PRIORITY_LABEL is not "priority")
   load                host load1 p50/p90 by number of busy runners (--days N, default 7),
                       to re-tune the admission lanes' heavy limit
+  speed               the CI speed plan's measures (--days N, default 14; --until YYYY-MM-DD):
+                      heavy slot-hours, hours waited and wait p90 (slot log, deduplicated),
+                      scheduled job-hours in the Eastern day, push job-hours, tag-push release runs
   sentinel            check the host out of band (SSH, GitHub, the other machine) —
                       what the app does when the dashboard does not answer
   brief               a markdown incident brief of the current state
@@ -452,6 +455,17 @@ case "load":
     link.close()
     if opts.json { printRaw(raw); exit(0) }
     do { print(try LoadTable.decode(raw).text()) } catch { fail("the dashboard's answer did not parse: \(error)", code: 3) }
+case "speed":
+    if opts.fixture != nil { fail("speed asks the live dashboard", code: 64) }
+    let days = opts.flags["days"].flatMap(Int.init) ?? 14
+    var query = ["days": String(days)]
+    if let until = opts.flags["until"], until != "true" { query["until"] = until }
+    let (client, link) = await connect(opts)
+    let raw: Data
+    do { raw = try await client.get("/api/speed", query: query) } catch { link.close(); fail(error) }
+    link.close()
+    if opts.json { printRaw(raw); exit(0) }
+    do { print(try SpeedTable.decode(raw).text()) } catch { fail("the dashboard's answer did not parse: \(error)", code: 3) }
 case "brief":
     let src = await obtain(opts)
     print(IncidentBrief.markdown(verdict: src.verdict, glance: src.glance, route: src.route, connection: "cli"))

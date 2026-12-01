@@ -71,6 +71,8 @@ function rowFrom(line) {
     // Priority lane, present only on lines of a job with priority.
     e.priority || null,
     e.pr != null && e.pr !== '' ? String(e.pr) : null,
+    // The workflow's trigger (GITHUB_EVENT_NAME), on lines from hooks that send it.
+    e.gh_event || null,
   ];
 }
 
@@ -90,8 +92,8 @@ export function createAdmission({ db, logPath, warn = () => {}, hostId = null })
                                   lanes, lane, lane_source, heavy_busy, light_busy,
                                   heavy_limit, light_limit, total_limit,
                                   lane_would_hold, lane_wait_s, lane_reason,
-                                  priority, pr, host_id)
-    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`);
+                                  priority, pr, gh_event, host_id)
+    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`);
   // Rows from before host_id existed were all written by this host's hooks.
   if (hostId) {
     try {
@@ -118,7 +120,7 @@ export function createAdmission({ db, logPath, warn = () => {}, hostId = null })
       )`),
     countsSince: db.prepare(`
       SELECT event, COUNT(*) AS n, SUM(COALESCE(waited_s, 0)) AS waited
-      FROM admission_events WHERE ts >= ? GROUP BY event`),
+      FROM admission_events_dedup WHERE ts >= ? GROUP BY event`),
     recent: db.prepare(`
       SELECT ts, event, mode, runner, repo, job, waited_s, ran_s, busy, limit_n,
              owner_kind, owner_pid, reason, host_id,
@@ -134,7 +136,7 @@ export function createAdmission({ db, logPath, warn = () => {}, hostId = null })
       SELECT event, lane, lane_would_hold AS would, COUNT(*) AS n,
              SUM(COALESCE(waited_s, 0)) AS waited, SUM(COALESCE(lane_wait_s, 0)) AS lane_waited,
              SUM(CASE WHEN lane_wait_s IS NOT NULL THEN 1 ELSE 0 END) AS lane_wait_n
-      FROM admission_events WHERE ts >= @since AND lanes IS NOT NULL AND ${LOCAL}
+      FROM admission_events_dedup WHERE ts >= @since AND lanes IS NOT NULL AND ${LOCAL}
       GROUP BY event, lane, lane_would_hold`),
     // Restricted to rows that actually carry a mode. Reporting the newest row
     // unconditionally would let one event written without one — an older hook,
