@@ -859,8 +859,10 @@ admit_waiter_line_of() {
 # job that runs, which inside a reusable workflow is that workflow's own key
 # (`test`, not `ios / test`). The repo may be written with or without its
 # owner: `acme/app:test`, `app:test`, `*:e2e` and `site:*` all work.
+# $2 picks which of the list's patterns count: exact (no glob character
+# anywhere, so it names one repo's one job), wild (the rest), or all (default).
 admit_job_matches() {
-  local list="${1:-}" pattern full short
+  local list="${1:-}" which="${2:-all}" pattern full short
   local -a patterns
   [ -n "$list" ] || return 1
   full="${GITHUB_REPOSITORY:-}:${GITHUB_JOB:-}"
@@ -868,6 +870,11 @@ admit_job_matches() {
   list="${list//,/ }"
   read -r -a patterns <<< "$list"
   for pattern in "${patterns[@]}"; do
+    case "$which:$pattern" in
+      exact:*[*?[]*) continue ;;
+      wild:*[*?[]*) ;;
+      wild:*) continue ;;
+    esac
     # shellcheck disable=SC2254
     case "$full" in $pattern) return 0 ;; esac
     # shellcheck disable=SC2254
@@ -918,11 +925,20 @@ admit_class_from_daemon() {
   return 0
 }
 
-# Sets ADMIT_LANE and ADMIT_LANE_SOURCE. In order: the Simulator runner rule,
-# FLEET_ADMIT_HEAVY_PATTERNS, FLEET_ADMIT_LIGHT_PATTERNS, the dashboard's
-# history; anything it cannot place is heavy, because a heavy job let into the
-# light lane is what overloads the host, and a light job in the heavy lane only
-# waits a little longer.
+# Sets ADMIT_LANE and ADMIT_LANE_SOURCE. In order, first match wins:
+#   1. the Simulator runner rule;
+#   2. an exact FLEET_ADMIT_HEAVY_PATTERNS entry (no glob character: one
+#      repo's one job), then an exact FLEET_ADMIT_LIGHT_PATTERNS entry;
+#   3. the wildcard FLEET_ADMIT_HEAVY_PATTERNS entries, then the wildcard
+#      FLEET_ADMIT_LIGHT_PATTERNS entries;
+#   4. the dashboard's history.
+# Step 2 exists because the heavy list is wildcards by job id (`*:test`) and
+# the light list pins measured-short jobs by name (`waiting-board:test`, a
+# 30-second suite): with heavy first, a pin on any job a wildcard also matched
+# did nothing (CI speed plan S1, 2026-12-01). Two exact entries for the same
+# job keep the old order, heavy first. Anything it cannot place is heavy,
+# because a heavy job let into the light lane is what overloads the host, and
+# a light job in the heavy lane only waits a little longer.
 admit_classify() {
   local cls=""
   ADMIT_LANE=""
@@ -933,12 +949,22 @@ admit_classify() {
     ADMIT_LANE_SOURCE=runner
     return 0
   fi
-  if admit_job_matches "${FLEET_ADMIT_HEAVY_PATTERNS:-}"; then
+  if admit_job_matches "${FLEET_ADMIT_HEAVY_PATTERNS:-}" exact; then
     ADMIT_LANE=heavy
     ADMIT_LANE_SOURCE=pattern
     return 0
   fi
-  if admit_job_matches "${FLEET_ADMIT_LIGHT_PATTERNS:-}"; then
+  if admit_job_matches "${FLEET_ADMIT_LIGHT_PATTERNS:-}" exact; then
+    ADMIT_LANE=light
+    ADMIT_LANE_SOURCE=pattern
+    return 0
+  fi
+  if admit_job_matches "${FLEET_ADMIT_HEAVY_PATTERNS:-}" wild; then
+    ADMIT_LANE=heavy
+    ADMIT_LANE_SOURCE=pattern
+    return 0
+  fi
+  if admit_job_matches "${FLEET_ADMIT_LIGHT_PATTERNS:-}" wild; then
     ADMIT_LANE=light
     ADMIT_LANE_SOURCE=pattern
     return 0

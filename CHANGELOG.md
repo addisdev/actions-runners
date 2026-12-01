@@ -8,6 +8,17 @@ version numbers (`v0.1.0`, `v0.1.1`, etc.).
 
 ## [Unreleased]
 
+### Changed
+
+- **A light lane pin by name beats a heavy wildcard.** `admit_classify` now
+  checks exact `repo:job` entries (no `*`, `?` or `[`) before wildcards:
+  exact heavy, exact light, wildcard heavy, wildcard light, then the
+  dashboard's history. Until now the heavy list (`*:test`, `*:e2e`,
+  `*:release*`) won outright, so light pins such as `waiting-board:test`,
+  `kitproof:e2e` or `jerv:release-event` did nothing and those 30-second jobs
+  queued for a heavy slot. Two exact entries for the same job still go heavy
+  first (CI speed plan S1).
+
 ### Added
 
 - **A runner label that names an Xcode must be true.** `xcode-<major>` and
