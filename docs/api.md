@@ -519,6 +519,15 @@ shows busy, which includes jobs the admission hook is holding. `lanes` is the
 `lanes` block of `/api/admission` (null while lanes are off). `cockpit load`
 prints it.
 
+### `GET /api/speed?days=14&until=<date|ms>`
+
+The CI speed plan's measures over the window (1–90 days, ending `until`,
+default now): `measures` (id, label, value, unit, target scaled to the window,
+met), `lanes` (per lane: admits, slot-hours, hours waited, wait p50/p90, and
+the same by host and by trigger) from `admission_events_dedup`,
+`jobHoursByTrigger`, `scheduled` (job-hours by Eastern start hour) and
+`releaseTagRuns`. `cockpit speed` prints it. No GitHub call.
+
 ### `GET /api/simulate` (POST)
 
 Replay historical job data against a hypothetical runner configuration.

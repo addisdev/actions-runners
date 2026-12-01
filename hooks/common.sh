@@ -367,8 +367,8 @@ admit_log() {
   # waited_s is time this job spent waiting for a slot; ran_s is how long a
   # released slot was occupied. Separate fields because they are separate
   # quantities — the release used to report its occupancy as a wait.
-  printf '{"ts":%s,"event":"%s","mode":"%s","runner":"%s","repo":"%s","run":"%s","job":"%s","waited_s":%s,"ran_s":%s,"busy":%s,"limit":%s,"owner_kind":"%s","owner_pid":"%s","reason":"%s"%s%s}\n' \
-    "$(admit_now)" \
+  printf '{"ts":%s%s,"event":"%s","mode":"%s","runner":"%s","repo":"%s","run":"%s","job":"%s","waited_s":%s,"ran_s":%s,"busy":%s,"limit":%s,"owner_kind":"%s","owner_pid":"%s","reason":"%s"%s%s}\n' \
+    "$(admit_now)" "$(admit_trigger_json)" \
     "$(admit_json_str "$event")" \
     "$(admit_json_str "$ADMIT_MODE")" \
     "$(admit_json_str "${RUNNER_NAME:-}")" \
@@ -382,6 +382,14 @@ admit_log() {
     "$(admit_priority_json)" \
     "$(admit_lane_json)$(admit_order_json)" \
     >> "$ADMIT_LOG" 2>/dev/null || true
+}
+
+# What started the job's workflow (pull_request, push, schedule,
+# workflow_dispatch, ...), with its leading comma, or nothing outside a job.
+# Lets slot-hours be split by trigger (CI speed plan S3).
+admit_trigger_json() {
+  [ -n "${GITHUB_EVENT_NAME:-}" ] || return 0
+  printf ',"gh_event":"%s"' "$(admit_json_str "$GITHUB_EVENT_NAME")"
 }
 
 # The priority fields of a log line, with their leading comma, or nothing for

@@ -70,8 +70,11 @@ export function timeline(db, { days = 7, now = Date.now(), cores = null } = {}) 
       FROM jobs WHERE started_at >= ? AND runner_name IS NOT NULL`).get(new Date(midnight).toISOString());
     let held = 0;
     try {
-      held = db.prepare(`SELECT COALESCE(SUM(waited_s), 0) AS s FROM admission_events
-        WHERE event IN ('admitted', 'timeout') AND ts >= ?`).get(Math.floor(midnight / 1000)).s;
+      // ts is milliseconds (lib/admission.js converts the hooks' seconds), so
+      // this compares with midnight as it is: in seconds it summed every wait
+      // ever logged. Deduplicated (lib/db.js, admission_events_dedup).
+      held = db.prepare(`SELECT COALESCE(SUM(waited_s), 0) AS s FROM admission_events_dedup
+        WHERE event IN ('admitted', 'timeout') AND ts >= ?`).get(midnight).s;
     } catch { /* no admission table */ }
     out.today = { since: midnight, jobs: jobs.n, queueMs: jobs.queued, buildMs: jobs.built, lostJobs: jobs.lost ?? 0, heldSeconds: held };
   } catch { /* pre-migration */ }

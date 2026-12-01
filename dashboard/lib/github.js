@@ -26,6 +26,9 @@ const API = 'https://api.github.com';
 const TRANSIENT_STATUS = new Set([500, 502, 503, 504]);
 const RETRY_BACKOFF_MS = [300, 900];
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+// A run's job list, 100 a page: 10 pages is a 1,000-job matrix, far past any
+// run this fleet has had, and a bound on what one bad answer can cost.
+export const JOB_PAGES_MAX = 10;
 
 // Workflow-run statuses that mean work is still live on GitHub's side. Kept as
 // a set so fleetd can filter consistently and tests can assert without HTTP.
@@ -459,8 +462,22 @@ export class GitHub {
     // Job lists change while a run is active, but GitHub changes their ETag with
     // the representation. A 304 therefore means the cached body is still the
     // current answer and saves the fleet's largest source of fast-loop calls.
-    const { data } = await this.get(`repos/${repo}/actions/runs/${runId}/jobs`);
-    return data?.jobs ?? [];
+    //
+    // 100 a page and every page. GitHub's default page is 30, and this used to
+    // ask for one: a wide run (an agents kit change is about 47 jobs) was stored
+    // cut off at 30, so its repo's job-hours undercounted (CI speed plan S3).
+    // A run of up to 100 jobs is still one call, and each page keeps its own ETag.
+    const base = `repos/${repo}/actions/runs/${runId}/jobs?per_page=100`;
+    const { data } = await this.get(base);
+    const jobs = [...(data?.jobs ?? [])];
+    const total = Number(data?.total_count) || 0;
+    for (let page = 2; jobs.length < total && page <= JOB_PAGES_MAX; page++) {
+      const { data: more } = await this.get(`${base}&page=${page}`);
+      const list = more?.jobs ?? [];
+      if (!list.length) break;
+      jobs.push(...list);
+    }
+    return jobs;
   }
 
   // One run by id, for a run the fast loop lost sight of (lib/settle.js) and for

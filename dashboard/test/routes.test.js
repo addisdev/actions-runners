@@ -365,6 +365,15 @@ test('GET /api/load-by-busy returns rows, the window and the core count', async 
   assert.ok(body.cores > 0);
 });
 
+test('GET /api/speed returns the plan measures for the window', async () => {
+  const r = await fetch(url('/api/speed?days=7'));
+  assert.equal(r.status, 200);
+  const body = await r.json();
+  assert.equal(body.days, 7);
+  assert.deepEqual(body.measures.map((m) => m.id), ['heavySlotHours', 'heavyWaitHours', 'heavyWaitP90Min',
+    'scheduledDayJobHours', 'pushDefaultJobHours', 'releaseTagRuns']);
+});
+
 test('GET /api/queue-history validates run ids and returns bounded rows', async () => {
   const bad = await fetch(url('/api/queue-history?runId=not-a-number'));
   assert.equal(bad.status, 400);

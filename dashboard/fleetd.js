@@ -39,6 +39,8 @@ import { RunStatus } from './lib/run-status.js';
 import { JobPriority } from './lib/priority.js';
 import { createJobClass } from './lib/job-class.js';
 import { loadByBusy } from './lib/load-table.js';
+import { StepRecorder } from './lib/steps.js';
+import { speedMeasures } from './lib/speed.js';
 import { analytics, repoDetail } from './lib/analytics.js';
 import { buildActions, ActionError, ACTION_ARGS } from './lib/actions.js';
 import { handleApi, ApiError, API_PREFIX } from './lib/api.js';
@@ -749,6 +751,8 @@ const API_CONTEXT = {
 
 // ---------------------------------------------------------------- persistence
 
+const stepRecorder = new StepRecorder(db);
+
 const stmt = {
   upsertRun: db.prepare(`
     INSERT INTO runs (id, repo, workflow_id, workflow_name, run_number, event, status,
@@ -907,7 +911,13 @@ function persistRun(run) {
     run.prNumber ?? null, run.actor ?? null, run.headCommitMsg ?? null);
 }
 
-function persistJob(job) {
+// `steps` is the job's step list as GitHub sent it, where the caller has it:
+// its setup steps are kept so a job's admission wait can be told from its work
+// (lib/steps.js). Costs no call: every job list already carries them.
+function persistJob(job, steps = null) {
+  if (steps) {
+    try { stepRecorder.record(job.id, steps); } catch (err) { warn('steps:', err.message); }
+  }
   stmt.upsertJob.run(job.id, job.runId, job.repo, job.name ?? null, job.status ?? null,
     job.conclusion ?? null, job.createdAt ?? null, job.startedAt ?? null, job.completedAt ?? null,
     job.runnerName, job.runnerId, JSON.stringify(job.labels ?? []), job.queuedMs, job.durationMs,
@@ -1971,7 +1981,7 @@ async function classifyRecentFailures(runs, maxCalls = 4) {
       try {
         const jobs = await gh.jobsForRun(run.repo, run.id);
         calls++;
-        for (const raw of jobs) persistJob(shapeJob(run.repo, raw));
+        for (const raw of jobs) persistJob(shapeJob(run.repo, raw), raw.steps);
       } catch (err) {
         warn(`fast failure jobs ${run.repo}#${run.id}:`, err.message);
         continue;
@@ -2010,7 +2020,7 @@ async function classifyRecentFailures(runs, maxCalls = 4) {
       try {
         const jobs = await gh.jobsForRun(run.repo, run.id);
         calls++;
-        for (const raw of jobs) persistJob(shapeJob(run.repo, raw));
+        for (const raw of jobs) persistJob(shapeJob(run.repo, raw), raw.steps);
       } catch (err) {
         warn(`fast held jobs ${run.repo}#${run.id}:`, err.message);
         continue;
@@ -2244,7 +2254,7 @@ async function fastTick(progress = null) {
         stepsByRun.set(run.id, { repo: run.repo, runId: run.id, jobs: raw.map(trimJob) });
         const jobs = raw.map((j) => shapeJob(run.repo, j));
         run.jobs = jobs;
-        for (const j of jobs) persistJob(j);
+        jobs.forEach((j, i) => persistJob(j, raw[i].steps));
         const claimed = jobs.find((j) => j.runnerName);
         run.runnerName = claimed?.runnerName ?? null;
         run.onThisHost = jobs.some((j) => runners.some((r) => r.name === j.runnerName));
@@ -3669,6 +3679,20 @@ const server = http.createServer(async (req, res) => {
       });
     } catch (err) {
       warn('load-by-busy api:', err.message);
+      return json(res, { error: err.message }, 500);
+    }
+  }
+
+  // The CI speed plan's measures over a window (lib/speed.js): `cockpit speed`.
+  if (url.pathname === '/api/speed') {
+    try {
+      const until = url.searchParams.get('until');
+      return json(res, speedMeasures(db, {
+        days: url.searchParams.get('days') ?? 14,
+        until: until ? (Date.parse(until) || Number(until) || Date.now()) : Date.now(),
+      }));
+    } catch (err) {
+      warn('speed api:', err.message);
       return json(res, { error: err.message }, 500);
     }
   }
