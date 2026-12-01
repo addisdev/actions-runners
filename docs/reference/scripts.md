@@ -307,6 +307,10 @@ Source: [`cleanup.sh`](https://github.com/addisdev/actions-runners/blob/main/cle
 | `FLEET_CLEANUP_AVD_KEEP_GB` | 30 | Snapshot AVDs in all; over it, least recently used snapshots go |
 | `FLEET_CLEANUP_EMU_ORPHAN_MIN_S` | 300 | Age at which an unowned CI emulator is stopped |
 | `FLEET_CLEANUP_SIM_STRAY_S` | 21600 | Age at which an unused booted simulator is shut down |
+| `FLEET_CLEANUP_DEVICE_IDLE_DAYS` | 3 | Untouched this long, a runner's snapshot AVD is wiped and any other shut-down simulator erased |
+| `FLEET_CLEANUP_DEVICE_KEEP` | `fleet* gf-*-own wear-shots-* dzh-* r4-*` | Simulator and AVD names never touched |
+| `FLEET_CLEANUP_SIM_ERASE_MIN_MB` | 256 | An idle simulator smaller than this is left alone |
+| `FLEET_CLEANUP_GRADLE_CREATED_DAYS` | (unset) | Gradle's retention for transform outputs, by an init.d script |
 | `FLEET_CLEANUP_SIM_CRASH_KEEP_DAYS` | 3 | Age at which Apple simulator daemon crash reports are deleted |
 
 Host-wide steps, only while no job is building: DerivedData directories older
@@ -328,11 +332,22 @@ every job, goes once its runner is idle and it is 30 minutes untouched. A
 snapshot AVD, `ci-<runner>-a<api>-<target>-<profile>` (the launch kit's
 `emulator_snapshot`), is kept while its runner exists and has booted it in the
 last `FLEET_CLEANUP_AVD_KEEP_DAYS`: deleting it would make that runner's next
-job boot three times instead of once. Over `FLEET_CLEANUP_AVD_KEEP_GB`, idle
-runners' snapshots (`snapshots/`, not the AVD) go least recently used first;
-below the admission floor every idle runner's snapshot goes before anything
-else. A building runner's AVD, one an emulator has open, and one written in the
-last 30 minutes are never touched.
+job boot three times instead of once. One untouched for
+`FLEET_CLEANUP_DEVICE_IDLE_DAYS` is wiped instead: its qcow2 overlays and
+snapshot go and the AVD stays, so the next job boots it clean (about 35 s on
+ultra, 2026-11-30) and saves a new snapshot. Below the admission floor every
+idle one is wiped before anything else. Over `FLEET_CLEANUP_AVD_KEEP_GB`, idle
+runners' snapshots (`snapshots/`, not the AVD) go least recently used first. A
+building runner's AVD, one an emulator has open or that has a
+`hardware-qemu.ini.lock`, and one written in the last 30 minutes are never
+touched.
+
+Every other simulator (Xcode's default set, a session's own, a per-runner
+`duo-<runner>`), once shut down and untouched for
+`FLEET_CLEANUP_DEVICE_IDLE_DAYS`, is erased with `simctl erase`, never deleted,
+unless `FLEET_CLEANUP_DEVICE_KEEP` names it, Load Warden or the Fleet Runner
+registry lists it, a runner named in it is building, or it holds less than
+`FLEET_CLEANUP_SIM_ERASE_MIN_MB`.
 
 Every tick, even a quiet `--auto` one: a CI emulator (`-avd ci-…`/`shots-…`)
 whose parent is launchd, older than `FLEET_CLEANUP_EMU_ORPHAN_MIN_S`, whose

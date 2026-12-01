@@ -98,7 +98,7 @@ EOF
 # No Load Warden and no Fleet Runner registry unless a case stubs them: the
 # machine running the tests may well have both.
 clean() {
-  HOME="$T/home" FLEET_ROOT="$T" PATH="$T/bin:$PATH" ANDROID_AVD_HOME="" FLEET_CLEANUP_TMPDIR="$T/tmp" \
+  HOME="$T/home" FLEET_ROOT="$T" PATH="$T/bin:$PATH" ANDROID_AVD_HOME="" FLEET_CLEANUP_TMPDIR="$T/tmp" GRADLE_USER_HOME="" \
     FLEET_PS="$T/bin/fakeps" FLEET_ADB="$T/bin/adb" \
     FLEET_CLEANUP_WARDEN="${TEST_WARDEN:-}" FLEET_CLEANUP_LAB_DEVICES_URL="${TEST_LAB_URL:-}" \
     bash "$T/cleanup.sh" "$@" 2>&1
@@ -365,7 +365,7 @@ snap() {
   find "$A/$1.avd" -exec touch -t "$stamp" {} +
 }
 snap ci-RL-ios-a34-google_apis-pixel_6 days 2 with-snapshot
-snap ci-RL-ios-a34-android-tv-tv_1080p days 3 with-snapshot
+snap ci-RL-ios-a34-android-tv-tv_1080p days 2 with-snapshot
 snap ci-RL-android-a34-google_apis-pixel_6 days 20 with-snapshot
 snap ci-RL-web-a34-google_apis-pixel_6 old with-snapshot
 snap ci-RL-gone-a34-android-tv-tv_1080p days 2 with-snapshot
@@ -396,7 +396,8 @@ clean --apply --auto > "$T/out"
 ok "said it is below the floor" "$(grep -c 'BELOW THE FLOOR' "$T/out")" "1"
 ok "dropped an idle runner's snapshot" "$(gone "$A/ci-RL-ios-a34-google_apis-pixel_6.avd/snapshots")" "removed"
 ok "and its snapshot key" "$(gone "$A/ci-RL-ios-a34-google_apis-pixel_6.avd/ci-snapshot.key")" "removed"
-ok "but kept the AVD itself" "$(gone "$A/ci-RL-ios-a34-google_apis-pixel_6.avd/userdata-qemu.img.qcow2")" "kept"
+ok "and wiped its data overlay with it" "$(gone "$A/ci-RL-ios-a34-google_apis-pixel_6.avd/userdata-qemu.img.qcow2")" "removed"
+ok "but kept the AVD itself" "$(gone "$A/ci-RL-ios-a34-google_apis-pixel_6.avd")" "kept"
 ok "kept a building runner's snapshot" "$(gone "$A/ci-RL-web-a34-google_apis-pixel_6.avd/snapshots")" "kept"
 ok "kept a snapshot written in the last 30 minutes" "$(gone "$A/ci-RL-android-a34-google_apis-pixel_6.avd/snapshots")" "kept"
 ok "the snapshots went before any other step" \
@@ -673,7 +674,7 @@ ok "no warden on PATH is no tracking, not unsure" "$(calls 'simctl delete U-OLD2
 printf '#!/usr/bin/env bash\nexit 1\n' > "$T/bin/fakewarden"
 clean --apply > "$T/out"
 ok "a warden that does not answer changes nothing" "$(grep -cE 'simctl (delete|erase) U-' "$T/calls")" "0"
-ok "...and says why" "$(grep -c 'changing nothing: Load Warden did not answer' "$T/out")" "1"
+ok "...and says why, in both simulator steps" "$(grep -c 'changing nothing: Load Warden did not answer' "$T/out")" "2"
 : > "$T/calls"
 TEST_WARDEN="" ; touch "$T/lab-down"
 clean --apply > "$T/out"
@@ -784,6 +785,139 @@ ok "and it says it stopped" "$(grep -c 'stopped web part way' "$T/out")" "1"
 clean --apply > "$T/out"
 ok "the next pass trims it" "$(gone "$co/node_modules")" "removed"
 ok "and releases the mutex" "$(gone "$T/.admission/mutex")" "removed"
+
+echo "== other simulators: erased after 3 days untouched, never the lab's, a booted or a busy runner's =="
+setup 95
+echo 120 > "$T/free"
+echo 1 > "$T/.cleanup-last-full"
+echo "RL-web" > "$T/busy"
+daysago() { date -r $(( $(date +%s) - $1 * 86400 )) +%Y%m%d%H%M; }
+# osim <udid> <days since touched> <MB of data>
+osim() {
+  mkdir -p "$T/sim/$1/data"
+  dd if=/dev/zero of="$T/sim/$1/data/blob" bs=1048576 count="$3" 2>/dev/null
+  touch -t "$(daysago "$2")" "$T/sim/$1/device.plist" "$T/sim/$1/data"
+}
+for u in DEF DUO DUOBUSY FLEET GF BOOTED CI WARD REBOOT; do osim "$u" 4 2; done
+osim RECENT 2 2
+osim SMALL 4 0
+REBOOT_AT="$(date -u -r $(( $(date +%s) - 86400 )) +%Y-%m-%dT%H:%M:%SZ)"
+d() { printf '{"name": "%s", "udid": "%s", "state": "%s", "dataPathSize": 1, "dataPath": "%s"%s}' "$1" "$2" "$3" "$T/sim/$4/data" "${5:-}"; }
+cat > "$T/sims.json" <<EOF
+{"devices": {
+  "com.apple.CoreSimulator.SimRuntime.iOS-27-0": [
+    $(d "iPhone 17" U-DEF Shutdown DEF),
+    $(d "duo-RL-ios" U-DUO Shutdown DUO),
+    $(d "duo-RL-web" U-DUOBUSY Shutdown DUOBUSY),
+    $(d "fleet-explore-ios" U-FLEET Shutdown FLEET),
+    $(d "gf-duo-own" U-GF Shutdown GF),
+    $(d "iPad (A16)" U-BOOTED Booted BOOTED),
+    $(d "iPhone Air" U-RECENT Shutdown RECENT),
+    $(d "Apple TV" U-SMALL Shutdown SMALL),
+    $(d "ci-RL-ios iOS 27.0" U-CI Shutdown CI),
+    $(d "Apple Watch SE 3 (40mm)" AAAAAAAA-0000-0000-0000-000000000003 Shutdown WARD),
+    $(d "iPhone 18" U-REBOOT Shutdown REBOOT ", \"lastBootedAt\": \"$REBOOT_AT\""),
+    {"name": "iPhone 16", "udid": "U-NOPATH", "state": "Shutdown", "dataPathSize": 1}
+  ]}}
+EOF
+printf '#!/usr/bin/env bash\n[ "$1 $2" = "status --json" ] || exit 2\necho %s\n' \
+  "'{\"resources\":[{\"kind\":\"simDevice\",\"key\":\"AAAAAAAA-0000-0000-0000-000000000003\"}]}'" > "$T/bin/fakewarden"
+chmod +x "$T/bin/fakewarden"
+export TEST_WARDEN="$T/bin/fakewarden" TEST_LAB_URL=""
+FLEET_CLEANUP_SIM_ERASE_MIN_MB=1 clean > "$T/out"
+ok "a dry run erases nothing" "$(calls 'simctl erase')" "0"
+ok "...and says what it would" "$(grep -c '\[dry-run\] xcrun simctl erase U-DEF' "$T/out")" "1"
+FLEET_CLEANUP_SIM_ERASE_MIN_MB=1 clean --apply > "$T/out"
+ok "erased a default device untouched 4 days" "$(calls 'simctl erase U-DEF')" "1"
+ok "erased an idle runner's Duo device" "$(calls 'simctl erase U-DUO$')" "1"
+ok "never deletes one" "$(grep -cE 'simctl delete U-(DEF|DUO)' "$T/calls")" "0"
+ok "kept a building runner's Duo device" "$(calls 'U-DUOBUSY')" "0"
+ok "kept the lab's devices by name" "$(grep -cE 'U-(FLEET|GF)' "$T/calls")" "0"
+ok "kept a booted device" "$(calls 'U-BOOTED')" "0"
+ok "kept one touched 2 days ago" "$(calls 'U-RECENT')" "0"
+ok "kept one too small to matter" "$(calls 'U-SMALL')" "0"
+ok "left CI's own device to the CI step" "$(calls 'simctl erase U-CI')" "0"
+ok "kept one Load Warden tracks" "$(calls 'AAAAAAAA-0000-0000-0000-000000000003')" "0"
+ok "kept one booted yesterday, whatever device.plist says" "$(calls 'U-REBOOT')" "0"
+ok "kept one whose age cannot be read" "$(calls 'U-NOPATH')" "0"
+ok "and summed it up" \
+  "$(grep -c 'erase 2 (0.0 GB); kept 1 booted, 2 by name, 1 in use by Load Warden or Fleet Runner, 1 on a building runner, 2 recent, 1 under 1 MB' "$T/out")" "1"
+: > "$T/calls"
+FLEET_CLEANUP_SIM_ERASE_MIN_MB=1 FLEET_CLEANUP_DEVICE_IDLE_DAYS=1 clean --apply > "$T/out"
+ok "a shorter idle window takes the 2-day-old one" "$(calls 'simctl erase U-RECENT')" "1"
+: > "$T/calls"
+clean --apply > "$T/out"
+ok "under 256 MB by default, nothing is worth erasing" "$(calls 'simctl erase')" "0"
+: > "$T/calls"
+FLEET_CLEANUP_SIM_ERASE_MIN_MB=1 FLEET_CLEANUP_DEVICE_KEEP="iPhone* duo-*" clean --apply > "$T/out"
+ok "FLEET_CLEANUP_DEVICE_KEEP replaces the names kept" "$(grep -cE 'simctl erase U-(DEF|DUO|FLEET|GF)$' "$T/calls")" "2"
+: > "$T/calls"
+printf '#!/usr/bin/env bash\nexit 1\n' > "$T/bin/fakewarden"
+FLEET_CLEANUP_SIM_ERASE_MIN_MB=1 clean --apply > "$T/out"
+ok "a warden that does not answer erases nothing" "$(calls 'simctl erase')" "0"
+unset TEST_WARDEN TEST_LAB_URL
+
+echo "== idle snapshot AVDs are wiped to their base images, never deleted, never open or busy =="
+setup 96
+echo 120 > "$T/free"
+echo 1 > "$T/.cleanup-last-full"
+echo "RL-web" > "$T/busy"
+A="$T/home/.android/avd"
+mkdir -p "$A"
+for n in ci-RL-ios-a34-google_apis-pixel_6 ci-RL-android-a34-google_apis-pixel_6 ci-RL-web-a34-google_apis-pixel_6 ci-RL-ios-a34-android-tv-tv_1080p dzh-play-phone; do
+  mkdir -p "$A/$n.avd"; : > "$A/$n.avd/config.ini"; : > "$A/$n.avd/userdata-qemu.img"
+  : > "$A/$n.avd/cache.img.qcow2"; : > "$A/$n.avd/encryptionkey.img.qcow2"
+done
+snap ci-RL-ios-a34-google_apis-pixel_6 days 4 with-snapshot
+snap ci-RL-android-a34-google_apis-pixel_6 days 4 with-snapshot
+snap ci-RL-web-a34-google_apis-pixel_6 days 4 with-snapshot
+snap ci-RL-ios-a34-android-tv-tv_1080p days 2 with-snapshot
+snap dzh-play-phone days 4 with-snapshot
+# A lock whose emulator is gone: not open, but not proof nothing will open it.
+echo 99999999 > "$A/ci-RL-android-a34-google_apis-pixel_6.avd/hardware-qemu.ini.lock"
+touch -t "$(daysago 4)" "$A/ci-RL-android-a34-google_apis-pixel_6.avd/hardware-qemu.ini.lock" "$A/ci-RL-android-a34-google_apis-pixel_6.avd"
+I="$A/ci-RL-ios-a34-google_apis-pixel_6.avd"
+clean > "$T/out"
+ok "a dry run wipes nothing" "$(gone "$I/userdata-qemu.img.qcow2")" "kept"
+ok "...and says what it would" "$(grep -c 'ci-RL-ios-a34-google_apis-pixel_6: wiped to its base images (untouched 3d)' "$T/out")" "1"
+clean --apply > "$T/out"
+ok "wiped an idle runner's data overlay" "$(gone "$I/userdata-qemu.img.qcow2")" "removed"
+ok "and the other overlays" "$(gone "$I/encryptionkey.img.qcow2")" "removed"
+ok "and its snapshot" "$(gone "$I/snapshots")" "removed"
+ok "and its snapshot key" "$(gone "$I/ci-snapshot.key")" "removed"
+ok "but kept the AVD" "$(gone "$I/config.ini")" "kept"
+ok "and its base image" "$(gone "$I/userdata-qemu.img")" "kept"
+ok "and its .ini" "$(gone "$A/ci-RL-ios-a34-google_apis-pixel_6.ini")" "kept"
+ok "kept one with a lock file" "$(gone "$A/ci-RL-android-a34-google_apis-pixel_6.avd/userdata-qemu.img.qcow2")" "kept"
+ok "kept a building runner's" "$(gone "$A/ci-RL-web-a34-google_apis-pixel_6.avd/userdata-qemu.img.qcow2")" "kept"
+ok "kept one used 2 days ago" "$(gone "$A/ci-RL-ios-a34-android-tv-tv_1080p.avd/snapshots")" "kept"
+ok "never touched the lab's AVD" "$(gone "$A/dzh-play-phone.avd/userdata-qemu.img.qcow2")" "kept"
+ok "and counted it" "$(grep -c '0 AVDs deleted, 1 wiped' "$T/out")" "1"
+clean --apply > "$T/out"
+ok "a wiped AVD is not wiped again" "$(grep -c 'wiped to its base images' "$T/out")" "0"
+FLEET_CLEANUP_DEVICE_IDLE_DAYS=1 clean --apply > "$T/out"
+ok "a shorter idle window takes the 2-day-old one" "$(gone "$A/ci-RL-ios-a34-android-tv-tv_1080p.avd/snapshots")" "removed"
+rm -rf "$A"
+
+echo "== Gradle's transform retention follows FLEET_CLEANUP_GRADLE_CREATED_DAYS =="
+setup 97
+echo 120 > "$T/free"
+echo 1 > "$T/.cleanup-last-full"
+G="$T/home/.gradle/init.d/fleet-cache-retention.gradle"
+FLEET_CLEANUP_GRADLE_CREATED_DAYS=3 clean > "$T/out"
+ok "a dry run writes nothing" "$(gone "$G")" "removed"
+ok "...and says it would" "$(grep -c "\[dry-run\] write $G" "$T/out")" "1"
+FLEET_CLEANUP_GRADLE_CREATED_DAYS=3 clean --apply > "$T/out"
+ok "wrote the init script" "$(grep -c 'createdResources.removeUnusedEntriesAfterDays = 3$' "$G")" "1"
+FLEET_CLEANUP_GRADLE_CREATED_DAYS=3 clean --apply > "$T/out"
+ok "and leaves it be when it is right" "$(grep -c '==> Gradle' "$T/out")" "0"
+FLEET_CLEANUP_GRADLE_CREATED_DAYS=5 clean --apply > "$T/out"
+ok "rewrote it for a new value" "$(grep -c 'removeUnusedEntriesAfterDays = 5$' "$G")" "1"
+FLEET_CLEANUP_GRADLE_CREATED_DAYS=x clean --apply > "$T/out"
+ok "a value that is not a number counts as unset" "$(gone "$G")" "removed"
+FLEET_CLEANUP_GRADLE_CREATED_DAYS=4 clean --apply > "$T/out"
+clean --apply > "$T/out"
+ok "unset, it removes its script" "$(gone "$G")" "removed"
 
 echo
 echo "passed $PASS, failed $FAIL"

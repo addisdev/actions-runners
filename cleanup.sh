@@ -25,18 +25,22 @@
 #     under disk pressure, as do its Playwright browsers
 #     (hooks/work-trim.sh; the job-completed hook does the same to the job's
 #     own workspace as the job ends).
-#   - never touch a simulator or Android AVD that is not a runner's own
-#     ci- (or shots-) device, with one exception: a simulator booted longer
-#     than FLEET_CLEANUP_SIM_STRAY_S that no host process names, while
-#     Simulator.app is closed, is shut down (never erased or deleted).
+#   - never delete a simulator or Android AVD that is not a runner's own
+#     ci- (or shots-) device. Others are only ever shut down (one booted
+#     longer than FLEET_CLEANUP_SIM_STRAY_S that no host process names, while
+#     Simulator.app is closed) or erased (one shut down and untouched for
+#     FLEET_CLEANUP_DEVICE_IDLE_DAYS); FLEET_CLEANUP_DEVICE_KEEP names the
+#     Fleet Runner lab's, which are never touched at all.
 #     A CI device is deleted only while it is shut down, untouched for
 #     FLEET_CLEANUP_SIM_STALE_HOURS (24), its runner is not building, and
 #     neither Load Warden nor the Fleet Runner registry lists it; if either
 #     cannot be read, no device is changed.
 #   - never throw away a runner's quick-boot snapshot AVD (the kit's
 #     emulator_snapshot) while its runner exists and used it in the last
-#     FLEET_CLEANUP_AVD_KEEP_DAYS, except to stay under
-#     FLEET_CLEANUP_AVD_KEEP_GB or, below the admission floor, first of all.
+#     FLEET_CLEANUP_AVD_KEEP_DAYS. Its snapshot goes to stay under
+#     FLEET_CLEANUP_AVD_KEEP_GB, and it is wiped back to its base images
+#     after FLEET_CLEANUP_DEVICE_IDLE_DAYS idle or, below the admission
+#     floor, first of all.
 set -uo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -95,6 +99,37 @@ case "$SIM_CRASH_KEEP_DAYS" in '' | *[!0-9]*) SIM_CRASH_KEEP_DAYS=3 ;; esac
 # A booted simulator nobody is using, past this, is shut down on any tick.
 SIM_STRAY_S="${FLEET_CLEANUP_SIM_STRAY_S:-21600}"
 case "$SIM_STRAY_S" in '' | *[!0-9]*) SIM_STRAY_S=21600 ;; esac
+# Any other simulator, and a runner's snapshot AVD, untouched this many days
+# is erased (simulator) or wiped back to its base images (AVD); neither is
+# deleted. On ultra (2026-11-30) eight such simulators (Xcode's default set,
+# per-runner Duo devices, one 7.6 GB) and the CI AVDs' data overlays (about
+# 4 GB each) held some 30 GB the steps here never looked at, and the
+# admission floor held every job until they were cleared by hand.
+DEVICE_IDLE_DAYS="${FLEET_CLEANUP_DEVICE_IDLE_DAYS:-3}"
+case "$DEVICE_IDLE_DAYS" in '' | *[!0-9]*) DEVICE_IDLE_DAYS=3 ;; esac
+[ "$DEVICE_IDLE_DAYS" -lt 1 ] && DEVICE_IDLE_DAYS=1
+# A simulator smaller than this is not worth erasing (a fresh one is ~20 MB).
+SIM_ERASE_MIN_MB="${FLEET_CLEANUP_SIM_ERASE_MIN_MB:-256}"
+case "$SIM_ERASE_MIN_MB" in '' | *[!0-9]*) SIM_ERASE_MIN_MB=256 ;; esac
+# Simulators and AVDs, by name (shell patterns), that no step here touches:
+# the Fleet Runner lab's own devices, whatever the registry says at the time.
+DEVICE_KEEP="${FLEET_CLEANUP_DEVICE_KEEP-fleet* gf-*-own wear-shots-* dzh-* r4-*}"
+device_kept() {
+  local p
+  set -f
+  for p in $DEVICE_KEEP; do
+    # shellcheck disable=SC2254
+    case "$1" in $p) set +f; return 0 ;; esac
+  done
+  set +f
+  return 1
+}
+# Gradle's own cleanup removes a transform output it has not used for 7 days
+# (createdResources). Set, this writes an init.d script that makes it this
+# many days; unset, Gradle's default stands and that script is removed.
+GRADLE_CREATED_DAYS="${FLEET_CLEANUP_GRADLE_CREATED_DAYS:-}"
+case "$GRADLE_CREATED_DAYS" in *[!0-9]*) GRADLE_CREATED_DAYS="" ;; esac
+[ "$GRADLE_CREATED_DAYS" = 0 ] && GRADLE_CREATED_DAYS=""
 PW_LOCK_AGE_HOURS=6
 
 # Below this much free disk the cleanup also takes what costs the next job time
@@ -541,14 +576,20 @@ done
 # next job boots from in seconds instead of cold. Deleting one makes that job
 # boot three times (initialise, save, test) instead of once, so it is KEPT
 # while its runner exists, until FLEET_CLEANUP_AVD_KEEP_DAYS without a boot.
-# Two limits on the kept ones, both met by dropping snapshots/ (the AVD stays,
-# so the next job only saves a new snapshot), least recently used first, never
-# a building runner's, an open one, or one written in the last 30 minutes:
-#   - FLEET_CLEANUP_AVD_KEEP_GB: the snapshot AVDs in all;
-#   - below the admission floor (FLEET_ADMIT_MIN_FREE_DISK_GB, usable): every
-#     idle snapshot, before any other step, since the floor holds every job.
+# But what its boots wrote grows: the userdata overlay reached 2.3 GB beside a
+# 3.7 GB snapshot on ultra (2026-11-30), and the 30 GB cap below never
+# counted it. So an idle one is WIPED, never deleted: its qcow2 overlays and
+# snapshot go and the AVD stays (avd_wipeable), so the next job boots it
+# clean and saves a new snapshot (two boots, not three). Never a building
+# runner's, an open one, or one written in the last 30 minutes, and only
+#   - untouched FLEET_CLEANUP_DEVICE_IDLE_DAYS (3), or
+#   - below the admission floor (FLEET_ADMIT_MIN_FREE_DISK_GB, usable), any
+#     idle one, before any other step, since the floor holds every job.
+# FLEET_CLEANUP_AVD_KEEP_GB caps the snapshot AVDs in all: past it, snapshots/
+# goes, least recently used first, with the same exceptions.
 # A snapshot AVD whose runner no longer exists goes like a plain one. Other
-# AVDs (night QA's fleet-explore-*, a person's) are never touched.
+# AVDs (night QA's fleet-explore-*, a person's) are never touched, nor one
+# FLEET_CLEANUP_DEVICE_KEEP names.
 # ---------------------------------------------------------------------------
 avd_open() {
   local dir="$1" pid
@@ -565,15 +606,39 @@ du_kb() {
   case "$kb" in '' | *[!0-9]*) kb=0 ;; esac
   printf '%s' "$kb"
 }
-say "==> runners' Android emulators (snapshot AVDs: kept ${AVD_KEEP_DAYS}d unused, ${AVD_KEEP_GB} GB in all)$([ "$FLOOR" = 1 ] && echo ' — below the floor: idle snapshots go first')"
+# A wipe takes what the AVD's boots wrote: the qcow2 overlays over its base
+# images (userdata, cache, encryptionkey) and the quick-boot snapshot, which
+# is only valid over those overlays. What stays (config.ini, the raw base
+# images) is what the kit's android-ci looks for to call the AVD existing, so
+# the next job boots it clean and saves a new snapshot, as on first use. Only
+# with no lock file at all: hardware-qemu.ini.lock is there while an emulator
+# has the AVD open (multiinstance.lock always is, so it says nothing).
+avd_wipeable() {
+  local f
+  [ -e "$1/hardware-qemu.ini.lock" ] && return 1
+  [ -d "$1/snapshots" ] && return 0
+  for f in "$1"/*.img.qcow2; do [ -f "$f" ] && return 0; done
+  return 1
+}
+avd_wipe_kb() {
+  local t=0 f
+  for f in "$1"/*.img.qcow2 "$1/snapshots"; do
+    [ -e "$f" ] || continue
+    t=$((t + $(du_kb "$f")))
+  done
+  printf '%s' "$t"
+}
+say "==> runners' Android emulators (snapshot AVDs: wiped after ${DEVICE_IDLE_DAYS}d unused, deleted after ${AVD_KEEP_DAYS}d, snapshots kept to ${AVD_KEEP_GB} GB in all)$([ "$FLOOR" = 1 ] && echo ' — below the floor: idle ones are wiped first')"
 AVD_KEPT="$(mktemp -t cleanup-avd 2>/dev/null || echo "/tmp/.cleanup-avd-$$")"
 : > "$AVD_KEPT"
 snap_total="$AVD_SNAP_KB"
 n=0
 s=0
+w=0
 for dir in "$AVD_HOME"/*.avd; do
   [ -d "$dir" ] || continue
   avd="$(basename "$dir" .avd)"
+  device_kept "$avd" && continue
   owner="$(emu_avd_owner "$avd" "$known" 2>/dev/null)" || continue
   runner="${owner%% *}"
   rest="${owner#* }"
@@ -593,6 +658,25 @@ for dir in "$AVD_HOME"/*.avd; do
       continue
     fi
     [ "$recent" = 1 ] && continue
+    why=""
+    if [ "$FLOOR" = 1 ]; then
+      why="below the floor"
+    elif [ -z "$(find "$dir" -mindepth 1 -maxdepth 1 -mmin -$((DEVICE_IDLE_DAYS * 1440)) -print -quit 2>/dev/null)" ]; then
+      why="untouched ${DEVICE_IDLE_DAYS}d"
+    fi
+    if [ -n "$why" ] && avd_wipeable "$dir"; then
+      kb="$(avd_wipe_kb "$dir")"
+      say "    $(awk -v k="$kb" 'BEGIN{printf "%.1fG", k/1048576}')  $avd: wiped to its base images ($why)"
+      if [ "$APPLY" = 1 ]; then
+        rm -f "$dir"/*.img.qcow2
+        rm -rf "$dir/snapshots" "$dir/ci-snapshot.key"
+      else
+        say "    [dry-run] rm -rf $dir/*.img.qcow2 $dir/snapshots $dir/ci-snapshot.key"
+      fi
+      snap_total=$((snap_total - kb))
+      w=$((w + 1))
+      continue
+    fi
     [ -d "$dir/snapshots" ] || continue
     if [ "$FLOOR" = 1 ]; then
       kb="$(du_kb "$dir/snapshots")"
@@ -623,7 +707,7 @@ while read -r _ kb dir; do
   s=$((s + 1))
 done < <(sort -n "$AVD_KEPT")
 rm -f "$AVD_KEPT"
-say "    ${n} AVDs, ${s} snapshots; snapshot AVDs now $((snap_total / 1048576)) GB"
+say "    ${n} AVDs deleted, ${w} wiped, ${s} snapshots; snapshot AVDs now $((snap_total / 1048576)) GB"
 
 # ---------------------------------------------------------------------------
 # DerivedData older than a week. Xcode rebuilds whatever it needs; the only cost
@@ -868,6 +952,83 @@ erase_gb=$(awk -v k="$erase_kb" 'BEGIN{printf "%.1f", k/1048576}')
 say "    ${n} devices: delete ${del_n} (${del_gb} GB), erase ${erase_n} (up to ${erase_gb} GB); kept ${kept_booted} booted, ${kept_tracked} in use by Load Warden or Fleet Runner, ${kept_building} on a building runner, ${kept_recent} recent"
 
 # ---------------------------------------------------------------------------
+# Every other simulator, idle FLEET_CLEANUP_DEVICE_IDLE_DAYS: erased, never
+# deleted, so whoever made it finds it where they left it, only empty. The
+# step above deletes CI's own devices and leaves the rest alone, and the rest
+# is where the disk went on ultra (2026-11-30): Xcode's default devices that
+# sessions and tools boot by name, per-runner Duo devices
+# ("duo-<runner>"), one 7.6 GB, about 20 GB in all. One is erased when it is
+# shut down, neither Load Warden nor the Fleet Runner registry lists it (as
+# above: if either cannot be read, none is), FLEET_CLEANUP_DEVICE_KEEP does
+# not name it, no runner named in it is building, its data is
+# FLEET_CLEANUP_SIM_ERASE_MIN_MB or more (du, since simctl's dataPathSize is
+# stale for days), and nothing touched it for the idle window: the newest of
+# device.plist (rewritten at every boot and shutdown), lastBootedAt and the
+# data directory itself. One whose age cannot be read is never idle.
+# ---------------------------------------------------------------------------
+say "==> other simulators: erased after ${DEVICE_IDLE_DAYS}d untouched (shut down, ${SIM_ERASE_MIN_MB} MB or more)"
+[ -n "$sim_unsure" ] && say "    (changing nothing: $sim_unsure)"
+oe_n=0; oe_kb=0
+ok_booted=0; ok_kept=0; ok_tracked=0; ok_building=0; ok_recent=0; ok_small=0
+while IFS='|' read -r udid state idle_h runners data name; do
+  [ -n "$udid" ] || continue
+  [ -n "$sim_unsure" ] && continue
+  if [ "$state" != "Shutdown" ]; then ok_booted=$((ok_booted + 1)); continue; fi
+  if device_kept "$name"; then ok_kept=$((ok_kept + 1)); continue; fi
+  case "$sim_tracked" in
+    *" $(printf '%s' "$udid" | tr 'a-f' 'A-F') "*) ok_tracked=$((ok_tracked + 1)); continue ;;
+  esac
+  busy=0
+  for r in $runners; do building "$r" && busy=1; done
+  if [ "$busy" = 1 ]; then ok_building=$((ok_building + 1)); continue; fi
+  if [ "$idle_h" -lt $((DEVICE_IDLE_DAYS * 24)) ]; then ok_recent=$((ok_recent + 1)); continue; fi
+  kb="$(du_kb "$data")"
+  if [ "$kb" -lt $((SIM_ERASE_MIN_MB * 1024)) ]; then ok_small=$((ok_small + 1)); continue; fi
+  say "    $(awk -v k="$kb" 'BEGIN{printf "%.1f", k/1048576}') GB  erase ${name} ($udid): untouched for ${idle_h}h"
+  run xcrun simctl erase "$udid"
+  oe_n=$((oe_n + 1)); oe_kb=$((oe_kb + kb))
+done < <(xcrun simctl list devices -j 2>/dev/null | KNOWN="$known" python3 -c '
+import json, os, re, sys, time
+from datetime import datetime
+try:
+    devices = json.load(sys.stdin)["devices"]
+except Exception:
+    sys.exit(0)
+known = os.environ.get("KNOWN", "").split()
+for devs in devices.values():
+    for d in devs:
+        name = d.get("name", "")
+        if "|" in name or d.get("isAvailable") is False:
+            continue
+        # CI'"'"'s own devices are the step above'"'"'s (same patterns).
+        if re.match(r"ci-(\S+) (?:\S+ )?(iOS|tvOS|watchOS|visionOS|xrOS) [0-9.]+$", name) \
+                or re.match(r"agent-shots-([A-Za-z0-9.-]+?)_*$", name):
+            continue
+        data = d.get("dataPath") or ""
+        if not data:
+            continue
+        touched = []
+        for p in (os.path.join(os.path.dirname(data), "device.plist"), data):
+            try:
+                touched.append(os.path.getmtime(p))
+            except OSError:
+                pass
+        try:
+            touched.append(datetime.fromisoformat(d["lastBootedAt"].replace("Z", "+00:00")).timestamp())
+        except Exception:
+            pass
+        idle = -1 if not touched else max(0, int((time.time() - max(touched)) // 3600))
+        if idle < 0:
+            continue
+        # A runner named in the device ("duo-host-app-3" is host-app-3'"'"'s,
+        # not host-app'"'"'s): that runner'"'"'s job may boot it.
+        runners = [r for r in known
+                   if re.search(r"(?<![A-Za-z0-9])" + re.escape(r) + r"(?![A-Za-z0-9-])", name)]
+        print("|".join([d["udid"], d.get("state", ""), str(idle), " ".join(runners), data, name]))
+')
+say "    erase ${oe_n} ($(awk -v k="$oe_kb" 'BEGIN{printf "%.1f", k/1048576}') GB); kept ${ok_booted} booted, ${ok_kept} by name, ${ok_tracked} in use by Load Warden or Fleet Runner, ${ok_building} on a building runner, ${ok_recent} recent, ${ok_small} under ${SIM_ERASE_MIN_MB} MB"
+
+# ---------------------------------------------------------------------------
 # A runner's leftover self-update. The runner unpacks a new version into
 # _work/_update, copies it into bin.<version>/externals.<version> and is meant
 # to remove the staging copy; nine runners on ultra kept theirs (0.45 GB each,
@@ -1040,6 +1201,44 @@ if [ -f "$HERE/hooks/ci-artifacts-prune.sh" ]; then
   ci_artifacts_prune "$APPLY" | sed 's/^/    /'
   _ca_kb="$(ci_artifacts_kb)"
   [ -n "$_ca_kb" ] && say "    $((_ca_kb / 1024)) MB kept in $CI_ARTIFACTS"
+fi
+
+# ---------------------------------------------------------------------------
+# Gradle's transform outputs (caches/<version>/transforms), which Gradle itself
+# cleans: once a day, what no build has used in 7 days (createdResources).
+# Every job on the host shares one Gradle user home, and a dependency bump
+# rebuilds the lot while the generation it replaced waits out its week: on
+# ultra (2026-11-30) 198,000 entries, 21 GB, 79,000 of them from one day.
+# FLEET_CLEANUP_GRADLE_CREATED_DAYS shortens the week with the one setting
+# Gradle offers (an init.d script: it reads cache retention from nowhere
+# else). Cleaning that directory from here instead would race the builds
+# reading it; Gradle cleans it under its own lock.
+# ---------------------------------------------------------------------------
+GRADLE_INIT="${GRADLE_USER_HOME:-$HOME/.gradle}/init.d/fleet-cache-retention.gradle"
+if [ -n "$GRADLE_CREATED_DAYS" ]; then
+  want="// Written by actions-runners cleanup.sh from FLEET_CLEANUP_GRADLE_CREATED_DAYS;
+// edit that setting, not this file. Gradle reads cache retention only from
+// init.d, and its caches DSL is 8.0 or newer.
+import org.gradle.util.GradleVersion
+if (GradleVersion.current().baseVersion >= GradleVersion.version(\"8.0\")) {
+    beforeSettings { settings ->
+        settings.caches {
+            createdResources.removeUnusedEntriesAfterDays = ${GRADLE_CREATED_DAYS}
+        }
+    }
+}"
+  if [ "$(cat "$GRADLE_INIT" 2>/dev/null)" != "$want" ]; then
+    say "==> Gradle: transform outputs unused ${GRADLE_CREATED_DAYS}d are Gradle's to remove (was 7)"
+    if [ "$APPLY" = 1 ]; then
+      mkdir -p "$(dirname "$GRADLE_INIT")" && printf '%s\n' "$want" > "$GRADLE_INIT.tmp.$$" \
+        && mv "$GRADLE_INIT.tmp.$$" "$GRADLE_INIT"
+    else
+      say "    [dry-run] write $GRADLE_INIT"
+    fi
+  fi
+elif [ -f "$GRADLE_INIT" ]; then
+  say "==> Gradle: FLEET_CLEANUP_GRADLE_CREATED_DAYS unset, back to Gradle's 7 days"
+  run rm -f "$GRADLE_INIT"
 fi
 
 after=$(free_gb)
