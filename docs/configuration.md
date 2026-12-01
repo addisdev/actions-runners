@@ -363,6 +363,8 @@ judge the host by the limits the hooks actually enforce. After changing any of t
 
 | Variable | Default | What it does |
 |---|---|---|
+| `FLEET_ADMIT_ORDER` | `off` | Short jobs first in the heavy line (with `FLEET_ADMIT_LANES=enforce` only): `observe` keeps arrival order and logs what the order would pick at each heavy admission; `enforce` lets the waiting job with the shortest median run (`/api/job-class`) go first. See [admission](admission-and-scaling.md#short-jobs-first). |
+| `FLEET_ADMIT_ORDER_AGE_S` | `600` | A heavy job that has waited this long goes back to arrival order, ahead of every job that has not, so a shorter job can only pass it before then. |
 | `FLEET_ADMIT_PRIORITY` | `on` | `off` turns the priority lane off: arrival order only, and the daemon is never asked. |
 | `FLEET_ADMIT_PRIORITY_LABEL` | `priority` | The PR label that gives its jobs priority (matched without regard to case). `cockpit priority --label <name>` if you change it. |
 | `FLEET_ADMIT_PRIORITY_STARVE_MIN` | `45` | Starvation guard: a job held this many minutes while a priority job was ahead of it stops yielding and goes by arrival. `0` = never. |

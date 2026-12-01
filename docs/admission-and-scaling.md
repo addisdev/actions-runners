@@ -169,6 +169,64 @@ timeout action are unchanged; the heavy and light limits are relaxed by
 `FLEET_ADMIT_TIMEOUT_ACTION=admit` like the host limit, and the Simulator limit
 stays strict.
 
+### Short jobs first
+
+The heavy line is FIFO, so a 2-minute job waits behind every 25-minute job
+that arrived before it. From 11-17 to 11-30, heavy jobs with a 90th-percentile
+run of 1.5 to 5 minutes waited 331 hours on forge and ultra that way.
+`FLEET_ADMIT_ORDER` (lanes `enforce` only) changes who is next in the heavy
+line; the limits, the light line and everything else stay as they are:
+
+1. A job whose PR carries the priority label, as before.
+2. The oldest heavy waiter that has waited `FLEET_ADMIT_ORDER_AGE_S` (600 s)
+   or more. Aging puts it back in arrival order ahead of every job that has
+   not waited that long, so a shorter job can only pass it in its first ten
+   minutes: it waits at most about that, plus one slot turnover, longer than
+   arrival order would have made it.
+3. Else the heavy waiter with the shortest expected run, the older on a tie.
+
+A job's expected run is the median `/api/job-class` returns (`p50Ms`, the
+history the lanes classify by, rounded up to whole seconds and cached with the
+class). A job with too few runs (`unknown`) or no answer sorts as long. A
+heavy job named by a pattern asks for its median too, once the order is on.
+The waiter file carries it in its name,
+`<ts>-<pid>-heavy-p<7 digits>-<runner>` (`p9999999` is unknown), so every
+hook picks from one directory listing, as the FIFO does.
+
+| `FLEET_ADMIT_ORDER` | Who is admitted | Logged |
+|---|---|---|
+| `off` (default) | arrival order | nothing new; no daemon call for pattern-placed jobs |
+| `observe` | arrival order | `order` and `expected_s` on every heavy-line line; on each heavy admission, what the order would have picked |
+| `enforce` | the order | the same; a job a younger, shorter job is passing says `a shorter job is next for the heavy slot` |
+
+**Reading observe.** Each heavy `admitted` line carries `order_waiting` (heavy
+waiters at that moment, this job included), `order_pick` and `order_pick_job`
+(the runner and `owner/repo:job` the order would have admitted),
+`order_pick_expected_s`, `order_pick_waited_s`, `order_pick_aged` and
+`order_agree` (false: enforce would have admitted another job). The fields are
+in each host's `dashboard/logs/admission.ndjson`, not in `fleet.db`:
+
+```bash
+# How often the order would have chosen differently, per host
+jq -s '[.[] | select(.event=="admitted" and .order_agree != null)]
+  | {admissions: length,
+     contested: map(select(.order_waiting > 1)) | length,
+     differ: map(select(.order_agree == false)) | length,
+     aged_picks: map(select(.order_pick_aged == true)) | length}' \
+  dashboard/logs/admission.ndjson
+# The admissions it would have changed: who went, who would have
+jq -c 'select(.event=="admitted" and .order_agree == false)
+  | {t: (.ts | todate), went: "\(.repo):\(.job)", went_s: .expected_s,
+     waited_s, instead: .order_pick_job, instead_s: .order_pick_expected_s,
+     instead_waited_s: .order_pick_waited_s}' dashboard/logs/admission.ndjson
+```
+
+Before `enforce`: the order should disagree mostly when short jobs wait
+(`order_pick_expected_s` well under `expected_s`); `aged_picks` should be a
+small share (a large one means the line is so long that aging decides anyway);
+`expected_s` should be null rarely (each null sorts last); and the lake's hold
+classifier should file the new reason with queue order.
+
 **Reasons.** The total cap, the Simulator limit and the disk floors keep their
 words. The lanes add `4 heavy job(s) already running, at the heavy limit of 4`,
 `12 light job(s) already running, at the light limit of 12` and `an older job

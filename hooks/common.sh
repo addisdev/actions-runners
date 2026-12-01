@@ -198,6 +198,46 @@ fi
 # The limit a log line reports: the total cap that is actually deciding.
 if [ "$ADMIT_LANES" = enforce ]; then ADMIT_LOG_LIMIT="$ADMIT_TOTAL_MAX"; else ADMIT_LOG_LIMIT="$ADMIT_MAX"; fi
 
+# SHORT JOBS FIRST (FLEET_ADMIT_ORDER). The heavy line is FIFO, so a job that
+# runs 2 minutes waits behind every 25-minute job that arrived before it:
+# 11-17..30, heavy jobs with a 90th-percentile run of 1.5-5 min waited 331 h
+# on forge and ultra (CI speed plan S4). With this on, the next heavy slot goes
+# to the waiting job with the shortest expected run, its median from
+# /api/job-class (`p50Ms`, the same history the lanes use); a job with too
+# few runs to say (or no answer) counts as long. Aging keeps long jobs moving:
+# a job that has waited FLEET_ADMIT_ORDER_AGE_S (600) goes back to arrival
+# order, ahead of every job that has not, so short jobs can only pass it
+# during its first ten minutes. The priority label still comes first, and
+# the light line stays FIFO.
+#
+# off      — arrival order, nothing asked or logged (the default).
+# observe  — arrival order still decides; each heavy admission logs which
+#            waiting job the policy would have picked (order_* fields).
+# enforce  — the policy picks.
+# Only the heavy line of enforced lanes has an order to change, so anything
+# else turns it off.
+case "${FLEET_ADMIT_ORDER:-off}" in
+  observe) ADMIT_ORDER=observe ;;
+  enforce) ADMIT_ORDER=enforce ;;
+  *) ADMIT_ORDER=off ;;
+esac
+[ "$ADMIT_LANES" = enforce ] || ADMIT_ORDER=off
+ADMIT_ORDER_AGE_S="$(admit_int "${FLEET_ADMIT_ORDER_AGE_S:-}" 600)"
+# What "unknown" sorts as: longer than any job's median.
+ADMIT_ORDER_UNKNOWN_S=9999999
+# This job's expected run in whole seconds, empty when unknown; set by
+# admit_classify when the order is on and the job waits in the heavy line.
+ADMIT_EXPECTED_S=""
+ADMIT_ORDER_CLASSIFIED=0
+# Set by admit_order_pick: the waiter file name the policy picks (empty: no
+# heavy waiter), whether it was picked for its age, and how many heavy
+# waiters it chose among.
+ADMIT_ORDER_PICK=""
+ADMIT_ORDER_PICK_AGED=0
+ADMIT_ORDER_WAITING=0
+# Set by admit_order_view at an admission: the pick's log fields.
+ADMIT_ORDER_VIEW=""
+
 # PRIORITY LANE. ultra, 2026-11-05: 40-odd jobs queued, most of them PRs that
 # parallel Claude sessions opened under the owner's account, and the owner's
 # own PR waited behind them for hours. A job whose run belongs to a PR carrying
@@ -340,7 +380,7 @@ admit_log() {
     "$(admit_json_str "$ADMIT_OWNER_PID")" \
     "$(admit_json_str "$reason")" \
     "$(admit_priority_json)" \
-    "$(admit_lane_json)" \
+    "$(admit_lane_json)$(admit_order_json)" \
     >> "$ADMIT_LOG" 2>/dev/null || true
 }
 
@@ -526,14 +566,19 @@ admit_join_waiters() {
   # stamp), so the lockless check can find the head of its own line from one
   # directory listing. The stamp still comes first: sorting by name is still
   # arrival order across every line.
+  # With the order on, a heavy waiter's expected run follows its line, as
+  # p<7 digits> (p9999999 = unknown), for the same reason: the policy picks
+  # from one listing without opening a file per waiter.
   if [ "$ADMIT_LANES" = off ]; then
     ADMIT_WAITER="$ADMIT_WAITERS/$stamp-$key"
+  elif [ "$ADMIT_ORDER_CLASSIFIED" = 1 ]; then
+    ADMIT_WAITER="$ADMIT_WAITERS/$stamp-heavy-$(printf 'p%07d' "${ADMIT_EXPECTED_S:-$ADMIT_ORDER_UNKNOWN_S}")-$key"
   else
     ADMIT_WAITER="$ADMIT_WAITERS/$stamp-$(admit_lane_line "$ADMIT_LANE")-$key"
   fi
-  printf 'pid=%s\nts=%s\nrunner=%s\nrepo=%s\nrun=%s\njob=%s\nlane=%s\n' \
+  printf 'pid=%s\nts=%s\nrunner=%s\nrepo=%s\nrun=%s\njob=%s\nlane=%s\nexpected=%s\n' \
     "$$" "$(admit_now)" "${RUNNER_NAME:-}" "${GITHUB_REPOSITORY:-}" \
-    "${GITHUB_RUN_ID:-}" "${GITHUB_JOB:-}" "$ADMIT_LANE" \
+    "${GITHUB_RUN_ID:-}" "${GITHUB_JOB:-}" "$ADMIT_LANE" "$ADMIT_EXPECTED_S" \
     > "$ADMIT_WAITER" 2>/dev/null || { ADMIT_WAITER=""; return 1; }
 }
 
@@ -884,24 +929,34 @@ admit_job_matches() {
 }
 
 # The dashboard's class for this repo:job (light, heavy or unknown), from its
-# own history of how long the job runs; cached for ADMIT_CLASS_TTL seconds in
-# the state directory. Returns non-zero, printing nothing, when there is no
-# answer: no URL, no curl, or the daemon is down or too old to know the route.
-admit_class_from_daemon() {
-  local repo="${GITHUB_REPOSITORY:-}" job="${GITHUB_JOB:-}" key file now ts cls body tmp
+# own history of how long the job runs, and that history's median run in whole
+# seconds (empty when there is none); cached for ADMIT_CLASS_TTL seconds in
+# the state directory. Sets ADMIT_DAEMON_CLASS and ADMIT_DAEMON_P50_S, both
+# empty with a non-zero return when there is no answer: no URL, no curl, or
+# the daemon is down or too old to know the route.
+ADMIT_DAEMON_CLASS=""
+ADMIT_DAEMON_P50_S=""
+admit_daemon_class() {
+  local repo="${GITHUB_REPOSITORY:-}" job="${GITHUB_JOB:-}" key file now ts cls p50 body tmp
+  ADMIT_DAEMON_CLASS=""
+  ADMIT_DAEMON_P50_S=""
   [ -n "$repo" ] && [ -n "$job" ] || return 1
   [ -n "$ADMIT_CLASS_URL" ] && command -v curl >/dev/null 2>&1 || return 1
   key="$(printf '%s__%s' "$repo" "$job" | tr -c 'A-Za-z0-9._-' '_')"
   file="$ADMIT_CLASSES/$key"
   now="$(admit_now)"
-  if [ -f "$file" ]; then
+  # A cached answer from before the median was kept (no p50= line) is asked
+  # again, so the order never reads a known job as unknown for a whole TTL.
+  if [ -f "$file" ] && grep -q '^p50=' "$file" 2>/dev/null; then
     ts="$(sed -n 's/^ts=//p' "$file" 2>/dev/null | head -1)"
     cls="$(sed -n 's/^class=//p' "$file" 2>/dev/null | head -1)"
+    p50="$(sed -n 's/^p50=//p' "$file" 2>/dev/null | head -1)"
     case "$ts" in
       '' | *[!0-9]*) ;;
       *)
         if [ $((now - ts)) -lt "$ADMIT_CLASS_TTL" ] && [ -n "$cls" ]; then
-          printf '%s' "$cls"
+          ADMIT_DAEMON_CLASS="$cls"
+          case "$p50" in '' | *[!0-9]*) ;; *) ADMIT_DAEMON_P50_S="$p50" ;; esac
           return 0
         fi
         ;;
@@ -915,14 +970,27 @@ admit_class_from_daemon() {
     light | heavy | unknown) ;;
     *) return 1 ;;
   esac
+  # p50Ms rounded up to whole seconds; null (no runs) stays empty.
+  p50="$(printf '%s' "$body" | sed -n 's/.*"p50Ms":\([0-9][0-9]*\).*/\1/p' | head -1)"
+  case "$p50" in
+    '' | *[!0-9]*) p50="" ;;
+    *) [ "${#p50}" -le 12 ] && p50=$(((10#$p50 + 999) / 1000)) || p50="" ;;
+  esac
   # Written aside and renamed, so a concurrent reader never sees half a file.
   mkdir -p "$ADMIT_CLASSES" 2>/dev/null || true
   tmp="$file.$$"
-  if printf 'class=%s\nts=%s\n' "$cls" "$now" > "$tmp" 2>/dev/null; then
+  if printf 'class=%s\nts=%s\np50=%s\n' "$cls" "$now" "$p50" > "$tmp" 2>/dev/null; then
     mv -f "$tmp" "$file" 2>/dev/null || rm -f "$tmp" 2>/dev/null
   fi
-  printf '%s' "$cls"
+  ADMIT_DAEMON_CLASS="$cls"
+  ADMIT_DAEMON_P50_S="$p50"
   return 0
+}
+
+# The class alone, printed; non-zero with no answer.
+admit_class_from_daemon() {
+  admit_daemon_class || return 1
+  printf '%s' "$ADMIT_DAEMON_CLASS"
 }
 
 # Sets ADMIT_LANE and ADMIT_LANE_SOURCE. In order, first match wins:
@@ -940,6 +1008,14 @@ admit_class_from_daemon() {
 # because a heavy job let into the light lane is what overloads the host, and
 # a light job in the heavy lane only waits a little longer.
 admit_classify() {
+  ADMIT_DAEMON_CLASS=""
+  ADMIT_DAEMON_P50_S=""
+  admit_classify_lane
+  admit_classify_expected
+  return 0
+}
+
+admit_classify_lane() {
   local cls=""
   ADMIT_LANE=""
   ADMIT_LANE_SOURCE=""
@@ -969,7 +1045,8 @@ admit_classify() {
     ADMIT_LANE_SOURCE=pattern
     return 0
   fi
-  cls="$(admit_class_from_daemon)" || cls=""
+  admit_daemon_class || true
+  cls="$ADMIT_DAEMON_CLASS"
   case "$cls" in
     light) ADMIT_LANE=light ; ADMIT_LANE_SOURCE=history ;;
     heavy) ADMIT_LANE=heavy ; ADMIT_LANE_SOURCE=history ;;
@@ -977,6 +1054,135 @@ admit_classify() {
     *) ADMIT_LANE=heavy ; ADMIT_LANE_SOURCE=fallback ;;
   esac
   return 0
+}
+
+# Sets ADMIT_EXPECTED_S, this job's median run in whole seconds, when the
+# order is on and the job waits in the heavy line (heavy or simulator). A job
+# a pattern placed has not asked the daemon yet, so it asks now (cached like
+# the class). Empty, which sorts as long, while the daemon knows too few runs
+# (class unknown) or does not answer.
+admit_classify_expected() {
+  ADMIT_EXPECTED_S=""
+  ADMIT_ORDER_CLASSIFIED=0
+  [ "$ADMIT_ORDER" != off ] || return 0
+  case "$ADMIT_LANE" in heavy | simulator) ;; *) return 0 ;; esac
+  ADMIT_ORDER_CLASSIFIED=1
+  [ -n "$ADMIT_DAEMON_CLASS" ] || admit_daemon_class || return 0
+  case "$ADMIT_DAEMON_CLASS" in light | heavy) ;; *) return 0 ;; esac
+  case "$ADMIT_DAEMON_P50_S" in '' | *[!0-9]*) return 0 ;; esac
+  ADMIT_EXPECTED_S="$ADMIT_DAEMON_P50_S"
+  [ "$ADMIT_EXPECTED_S" -lt "$ADMIT_ORDER_UNKNOWN_S" ] || ADMIT_EXPECTED_S=""
+  return 0
+}
+
+# ---------------------------------------------------------------------------
+# Short jobs first (FLEET_ADMIT_ORDER, see SHORT JOBS FIRST above). Like the
+# lane functions these return 0 unless they are tests.
+# ---------------------------------------------------------------------------
+
+# Sets ADMIT_WAITER_EXPECTED from a heavy waiter file's name,
+# <ts>-<pid>-heavy-p<7 digits>-<runner>: the job's expected run in seconds, or
+# ADMIT_ORDER_UNKNOWN_S for p9999999 and for a name without the field (written
+# while the order was off, or by an older hook).
+ADMIT_WAITER_EXPECTED=0
+admit_waiter_expected_of() {
+  local rest="${1:32}" token
+  token="${rest#heavy-}"
+  case "$token" in
+    p[0-9][0-9][0-9][0-9][0-9][0-9][0-9]-*) ADMIT_WAITER_EXPECTED=$((10#${token:1:7})) ;;
+    *) ADMIT_WAITER_EXPECTED="$ADMIT_ORDER_UNKNOWN_S" ;;
+  esac
+  return 0
+}
+
+# The policy's pick among the heavy line's waiters, from one directory
+# listing (names only, sorted, so oldest first). Sets ADMIT_ORDER_PICK (a
+# waiter file name, empty when no heavy job waits), ADMIT_ORDER_PICK_AGED and
+# ADMIT_ORDER_WAITING:
+#   - the oldest waiter that has waited ADMIT_ORDER_AGE_S or more, if any;
+#   - else the one with the shortest expected run, the older on a tie.
+# $1 = Simulator jobs running, to skip a Simulator job the Simulator limit
+# holds, as the FIFO does (this reads that waiter's file); empty skips nothing
+# and reads no file, for the lockless check. Liveness is the caller's: under
+# the mutex the waiters were just reaped, and the lockless check tests the
+# pick's pid before trusting it.
+admit_order_pick() {
+  local simulator_busy="${1:-}" now name stamp best="" best_exp=0 aged="" runner
+  ADMIT_ORDER_PICK=""
+  ADMIT_ORDER_PICK_AGED=0
+  ADMIT_ORDER_WAITING=0
+  now="$(admit_now)"
+  while IFS= read -r name; do
+    [ -n "$name" ] || continue
+    admit_waiter_line_of "$name"
+    [ "$ADMIT_WAITER_LINE" = heavy ] || continue
+    if [ -n "$simulator_busy" ] && [ "$ADMIT_SIMULATOR_MAX" -gt 0 ] \
+      && [ "$simulator_busy" -ge "$ADMIT_SIMULATOR_MAX" ]; then
+      runner="$(sed -n 's/^runner=//p' "$ADMIT_WAITERS/$name" 2>/dev/null | head -1)"
+      admit_runner_matches "$runner" && continue
+    fi
+    ADMIT_ORDER_WAITING=$((ADMIT_ORDER_WAITING + 1))
+    stamp="${name:0:20}"
+    case "$stamp" in
+      *[!0-9]*) ;;
+      *)
+        if [ $((now - 10#$stamp)) -ge "$ADMIT_ORDER_AGE_S" ]; then
+          [ -n "$aged" ] || aged="$name"
+          continue
+        fi
+        ;;
+    esac
+    admit_waiter_expected_of "$name"
+    if [ -z "$best" ] || [ "$ADMIT_WAITER_EXPECTED" -lt "$best_exp" ]; then
+      best="$name"
+      best_exp="$ADMIT_WAITER_EXPECTED"
+    fi
+  done < <(LC_ALL=C ls -1 "$ADMIT_WAITERS" 2>/dev/null)
+  if [ -n "$aged" ]; then
+    ADMIT_ORDER_PICK="$aged"
+    ADMIT_ORDER_PICK_AGED=1
+  else
+    ADMIT_ORDER_PICK="$best"
+  fi
+  return 0
+}
+
+# At an admission from the heavy line, under the mutex: what the policy would
+# pick now, for the log (ADMIT_ORDER_VIEW, see admit_order_json). In observe
+# this is the week of evidence the plan asks for before enforce; in enforce
+# the pick is this job unless a priority job went first.
+admit_order_view() {
+  local simulator_busy="${1:-0}" f="" pick_exp waited stamp self_name
+  ADMIT_ORDER_VIEW=""
+  [ "$ADMIT_ORDER_CLASSIFIED" = 1 ] && [ -n "$ADMIT_WAITER" ] || return 0
+  admit_order_pick "$simulator_busy"
+  [ -n "$ADMIT_ORDER_PICK" ] || return 0
+  f="$ADMIT_WAITERS/$ADMIT_ORDER_PICK"
+  self_name="${ADMIT_WAITER##*/}"
+  admit_waiter_expected_of "$ADMIT_ORDER_PICK"
+  pick_exp="$ADMIT_WAITER_EXPECTED"
+  [ "$pick_exp" -lt "$ADMIT_ORDER_UNKNOWN_S" ] || pick_exp=null
+  stamp="${ADMIT_ORDER_PICK:0:20}"
+  case "$stamp" in *[!0-9]*) waited=null ;; *) waited=$(($(admit_now) - 10#$stamp)) ;; esac
+  ADMIT_ORDER_VIEW="$(printf ',"order_waiting":%s,"order_pick":"%s","order_pick_job":"%s:%s","order_pick_expected_s":%s,"order_pick_waited_s":%s,"order_pick_aged":%s,"order_agree":%s' \
+    "$ADMIT_ORDER_WAITING" \
+    "$(admit_json_str "$(sed -n 's/^runner=//p' "$f" 2>/dev/null | head -1)")" \
+    "$(admit_json_str "$(sed -n 's/^repo=//p' "$f" 2>/dev/null | head -1)")" \
+    "$(admit_json_str "$(sed -n 's/^job=//p' "$f" 2>/dev/null | head -1)")" \
+    "$pick_exp" "$waited" \
+    "$([ "$ADMIT_ORDER_PICK_AGED" = 1 ] && echo true || echo false)" \
+    "$([ "$ADMIT_ORDER_PICK" = "$self_name" ] && echo true || echo false)")"
+  return 0
+}
+
+# The order fields of a log line, with their leading comma, or nothing for a
+# job the order does not cover: an off host writes the line it always has.
+# order and expected_s on every line of a heavy-line job; the pick's fields
+# only on the admission that worked them out.
+admit_order_json() {
+  [ "$ADMIT_ORDER_CLASSIFIED" = 1 ] || return 0
+  printf ',"order":"%s","expected_s":%s%s' \
+    "$ADMIT_ORDER" "${ADMIT_EXPECTED_S:-null}" "$ADMIT_ORDER_VIEW"
 }
 
 # Sets ADMIT_HEAVY_BUSY and ADMIT_LIGHT_BUSY from the slot files, given the
@@ -1024,6 +1230,13 @@ admit_lane_capacity_blocker() {
 # The hold reason for a job behind an older one in its own line. Starts like
 # the single-lane reason so the lake files both as queue order.
 admit_lane_queue_reason() {
+  # With the order enforced, the job ahead may be a younger, shorter one.
+  if [ "$ADMIT_ORDER" = enforce ] && [ -n "$ADMIT_ORDER_PICK" ] \
+    && [ "$(admit_lane_line "$ADMIT_LANE")" = heavy ] \
+    && [ -n "$ADMIT_WAITER" ] && [ "$ADMIT_ORDER_PICK" \> "${ADMIT_WAITER##*/}" ]; then
+    printf 'a shorter job is next for the heavy slot'
+    return 0
+  fi
   printf 'an older job is waiting for the next %s slot' "$(admit_lane_line "$ADMIT_LANE")"
 }
 
@@ -1035,10 +1248,16 @@ admit_waiter_is_first_in_lane() {
   local simulator_busy="${1:-0}" f name first="" mine runner
   [ -n "$ADMIT_WAITER" ] || return 1
   [ "${2:-}" = noreap ] || admit_reap_waiters
+  ADMIT_ORDER_PICK=""
   mine="$(admit_lane_line "$ADMIT_LANE")"
   admit_priority_head "$mine" "$simulator_busy"
   if [ -n "$ADMIT_PRIORITY_HEAD" ]; then
     [ "$ADMIT_PRIORITY_HEAD" = "$ADMIT_WAITER" ]
+    return
+  fi
+  if [ "$ADMIT_ORDER" = enforce ] && [ "$mine" = heavy ]; then
+    admit_order_pick "$simulator_busy"
+    [ "$ADMIT_WAITERS/$ADMIT_ORDER_PICK" = "$ADMIT_WAITER" ]
     return
   fi
   for f in "$ADMIT_WAITERS"/*; do
@@ -1063,6 +1282,7 @@ admit_waiter_is_first_in_lane() {
 admit_waiting_behind_older_in_lane() {
   local name first="" mine pid runner
   [ -n "$ADMIT_WAITER" ] && [ -f "$ADMIT_WAITER" ] || return 1
+  ADMIT_ORDER_PICK=""
   mine="$(admit_lane_line "$ADMIT_LANE")"
   admit_priority_head "$mine"
   if [ -n "$ADMIT_PRIORITY_HEAD" ]; then
@@ -1070,14 +1290,19 @@ admit_waiting_behind_older_in_lane() {
     [ "$ADMIT_PRIORITY_HEAD_SIM" = 1 ] && return 1
     return 0
   fi
-  while IFS= read -r name; do
-    [ -n "$name" ] || continue
-    admit_waiter_line_of "$name"
-    if [ "$ADMIT_WAITER_LINE" = "$mine" ]; then
-      first="$name"
-      break
-    fi
-  done < <(LC_ALL=C ls -1 "$ADMIT_WAITERS" 2>/dev/null)
+  if [ "$ADMIT_ORDER" = enforce ] && [ "$mine" = heavy ]; then
+    admit_order_pick
+    first="$ADMIT_ORDER_PICK"
+  else
+    while IFS= read -r name; do
+      [ -n "$name" ] || continue
+      admit_waiter_line_of "$name"
+      if [ "$ADMIT_WAITER_LINE" = "$mine" ]; then
+        first="$name"
+        break
+      fi
+    done < <(LC_ALL=C ls -1 "$ADMIT_WAITERS" 2>/dev/null)
+  fi
   [ -n "$first" ] || return 1
   [ "$ADMIT_WAITERS/$first" = "$ADMIT_WAITER" ] && return 1
   pid="$(sed -n 's/^pid=//p' "$ADMIT_WAITERS/$first" 2>/dev/null | head -1)"

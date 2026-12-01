@@ -8,6 +8,17 @@ version numbers (`v0.1.0`, `v0.1.1`, etc.).
 
 ## [Unreleased]
 
+### Added
+
+- **Short jobs first in the heavy line (`FLEET_ADMIT_ORDER`).** With lanes
+  enforced, the next heavy slot can go to the waiting job with the shortest
+  median run from `/api/job-class` (too few runs counts as long), instead of
+  the oldest. A job that has waited `FLEET_ADMIT_ORDER_AGE_S` (600 s) goes
+  back to arrival order ahead of the rest, and a priority PR still goes first.
+  `off` by default; `observe` keeps arrival order and logs on each heavy
+  admission which job the order would have picked (`order_*` fields), so its
+  effect can be read before `enforce` (CI speed plan S4).
+
 ### Changed
 
 - **A light lane pin by name beats a heavy wildcard.** `admit_classify` now
