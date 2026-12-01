@@ -1281,6 +1281,210 @@ wait "$HEAD_PID" 2>/dev/null
 # aborted and the session logged out.
 # ---------------------------------------------------------------------------
 
+# ---------------------------------------------------------------------------
+# Short jobs first (FLEET_ADMIT_ORDER). The daemon is a curl stub keyed on the
+# repo: acme/h-long runs 25 min, acme/h-short 2 min, acme/h-mid 10 min;
+# anything else has too few runs to say.
+# ---------------------------------------------------------------------------
+order_setup() {
+  # $1 = FLEET_ADMIT_ORDER, $2 = heavy limit
+  lanes_setup enforce 10 "$2" 5
+  {
+    echo "FLEET_ADMIT_ORDER=$1"
+    echo 'FLEET_ADMIT_CLASS_URL=http://fleet.test/api/job-class'
+  } >> "$ROOT/fleet.env"
+  cat > "$BIN/curl" <<EOF
+#!/usr/bin/env bash
+echo "\$*" >> "$ROOT/curl-calls"
+case "\$*" in
+  *fleet.test/api/job-priority*repo=acme/h-long*)
+    [ -f "$ROOT/long-is-priority" ] || { printf '{"priority":false,"pr":null}'; exit 0; }
+    printf '{"priority":true,"pr":7}' ;;
+  *fleet.test/api/job-priority*) printf '{"priority":false,"pr":null}' ;;
+  *fleet.test/api/job-class*repo=acme/h-long*) printf '{"class":"heavy","p50Ms":1500000,"n":30}' ;;
+  *fleet.test/api/job-class*repo=acme/h-short*) printf '{"class":"heavy","p50Ms":119400,"n":30}' ;;
+  *fleet.test/api/job-class*repo=acme/h-mid*) printf '{"class":"heavy","p50Ms":600000,"n":30}' ;;
+  *fleet.test/api/job-class*) printf '{"class":"unknown","p50Ms":90000,"n":2}' ;;
+  *) exit 7 ;;
+esac
+EOF
+  chmod +x "$BIN/curl"
+}
+waiter_names() { ls -1 "$ROOT/.admission/waiters" 2>/dev/null | tr '\n' ' '; }
+# A waiter file name $1 seconds old, with pid field $2 and the rest $3.
+wname() { printf '%020d-%010d-%s' "$((NOW - $1))" "$2" "$3"; }
+
+echo "== order off: arrival order, no question asked, the line is unchanged =="
+order_setup off 1
+LIVE=$(fake_slot occupied)
+start_bg h-long
+wait_for "1" "events held" 10
+ok "a pattern-heavy job did not ask the daemon" "$(count_in job-class "$ROOT/curl-calls")" "0"
+ok "no order fields" "$(grep -c '"order"' "$LOG")" "0"
+ok "the waiter's name has no expected run" \
+  "$(waiter_names | grep -c -- '-heavy-p[0-9]')" "0"
+kill "$LIVE" 2>/dev/null
+end_jobs
+
+echo "== order: the pick, from waiter names =="
+order_setup enforce 1
+W="$ROOT/.admission/waiters"
+mkdir -p "$W"
+NOW=$(date +%s)
+pick() {
+  FLEET_ROOT="$ROOT" bash -c '
+    ROOT="$FLEET_ROOT"; . "'"$HOOKS"'/common.sh"
+    '"${1:-:}"'
+    admit_order_pick; echo "${ADMIT_ORDER_PICK:0:32}/$ADMIT_ORDER_PICK_AGED/$ADMIT_ORDER_WAITING"
+    trap - EXIT'
+}
+printf 'pid=%s\nrunner=h-long\n' "$$" > "$W/$(wname 120 1 heavy-p0001500-h-long)"
+printf 'pid=%s\nrunner=h-short\n' "$$" > "$W/$(wname 60 2 heavy-p0000120-h-short)"
+printf 'pid=%s\nrunner=l-1\n' "$$" > "$W/$(wname 50 3 light-l-1)"
+printf 'pid=%s\nrunner=h-new\n' "$$" > "$W/$(wname 30 4 heavy-p9999999-h-new)"
+printf 'pid=%s\nrunner=h-short2\n' "$$" > "$W/$(wname 10 5 heavy-p0000120-h-short2)"
+ok "the shortest expected run is picked, the older on a tie, light ignored" \
+  "$(pick)" "$(wname 60 2 x | cut -c1-32)/0/4"
+printf 'pid=%s\nrunner=old\n' "$$" > "$W/$(wname 40 6 heavy-old-runner)"
+ok "a name without an expected run is unknown, not short" "$(pick)" "$(wname 60 2 x | cut -c1-32)/0/5"
+printf 'pid=%s\nrunner=h-aged\n' "$$" > "$W/$(wname 700 7 heavy-p0002000-h-aged)"
+printf 'pid=%s\nrunner=h-aged2\n' "$$" > "$W/$(wname 650 8 heavy-p0000060-h-aged2)"
+ok "past FLEET_ADMIT_ORDER_AGE_S the oldest goes first, however long" \
+  "$(pick)" "$(wname 700 7 x | cut -c1-32)/1/7"
+ok "the age is a setting" "$(pick 'ADMIT_ORDER_AGE_S=100')" "$(wname 700 7 x | cut -c1-32)/1/7"
+ok "...and at 10000 s the shortest wins again" \
+  "$(pick 'ADMIT_ORDER_AGE_S=10000')" "$(wname 650 8 x | cut -c1-32)/0/7"
+
+echo "== order: the lockless check follows the pick in enforce, arrival in observe =="
+order_setup enforce 1
+W="$ROOT/.admission/waiters"
+mkdir -p "$W"
+NOW=$(date +%s)
+behind_order() {
+  # $1 = FLEET_ADMIT_ORDER, $2 = this waiter's file name
+  FLEET_ROOT="$ROOT" bash -c '
+    ROOT="$FLEET_ROOT"; . "'"$HOOKS"'/common.sh"
+    ADMIT_ORDER='"$1"'
+    ADMIT_LANE=heavy
+    ADMIT_WAITER="$ADMIT_WAITERS/'"$2"'"
+    admit_waiting_behind_older_in_lane && echo behind || echo decide
+    trap - EXIT'
+}
+sleep 300 >/dev/null 2>&1 &
+SHORT_PID=$!
+LONG="$(wname 60 1 heavy-p0001500-h-long)"
+SHORT="$(wname 30 2 heavy-p0000120-h-short)"
+printf 'pid=%s\nrunner=h-long\n' "$$" > "$W/$LONG"
+printf 'pid=%s\nrunner=h-short\n' "$SHORT_PID" > "$W/$SHORT"
+ok "enforce: the older long job is behind the shorter one" "$(behind_order enforce "$LONG")" "behind"
+ok "enforce: the shorter one decides" "$(behind_order enforce "$SHORT")" "decide"
+ok "observe: arrival order, the long job decides" "$(behind_order observe "$LONG")" "decide"
+ok "observe: the shorter one waits its turn" "$(behind_order observe "$SHORT")" "behind"
+kill "$SHORT_PID" 2>/dev/null
+wait "$SHORT_PID" 2>/dev/null
+ok "enforce: a dead pick sends the check to the locked path" "$(behind_order enforce "$LONG")" "decide"
+
+echo "== order observe: arrival order admits, the log says what the order would pick =="
+order_setup observe 1
+LIVE=$(fake_slot occupied)
+start_bg h-long
+wait_for "1" "events held" 10
+sleep 1
+start_bg h-short
+wait_for "2" "events held" 10
+ok "the held line carries the order and the expected run" \
+  "$(field "$(row h-long held)" order)/$(field "$(row h-long held)" expected_s)" "observe/1500"
+ok "the median is rounded up to whole seconds" "$(field "$(row h-short held)" expected_s)" "120"
+ok "the waiter's name carries it" "$(waiter_names | grep -c -- '-heavy-p0000120-h-short')" "1"
+kill "$LIVE" 2>/dev/null
+wait_for "1" "events admitted" 15
+R="$(row h-long admitted)"
+ok "arrival order still decides" "$(admitted_order)" "h-long "
+ok "...where the order would have picked the short job" "$(field "$R" order_pick)" "h-short"
+ok "...named by repo and job" "$(field "$R" order_pick_job)" "acme/h-short:build"
+ok "...with its expected run" "$(field "$R" order_pick_expected_s)" "120"
+ok "...so the two disagree" "$(field "$R" order_agree)" "false"
+ok "...among two heavy waiters" "$(field "$R" order_waiting)" "2"
+ok "...not for its age" "$(field "$R" order_pick_aged)" "false"
+complete h-long
+wait_for "2" "events admitted" 15
+ok "the last waiter agrees with itself" "$(field "$(row h-short admitted)" order_agree)" "true"
+end_jobs
+
+echo "== order enforce: the shorter job takes the freed heavy slot =="
+order_setup enforce 1
+LIVE=$(fake_slot occupied)
+start_bg h-long
+wait_for "1" "events held" 10
+sleep 1
+start_bg h-mid
+sleep 1
+start_bg h-short
+wait_for "3" "events held" 10
+# The older waiters see a younger, shorter job ahead on their next poll.
+wait_for "2" "events hold-reason" 15
+ok "an older long job says a shorter job is next" \
+  "$(field "$(row h-long hold-reason)" reason)" "a shorter job is next for the heavy slot"
+kill "$LIVE" 2>/dev/null
+wait_for "1" "events admitted" 15
+ok "the shortest went first" "$(admitted_order)" "h-short "
+ok "...and the log agrees" "$(field "$(row h-short admitted)" order_agree)" "true"
+complete h-short
+wait_for "2" "events admitted" 15
+ok "then the next shortest" "$(admitted_order)" "h-short h-mid "
+end_jobs
+
+echo "== order enforce: a job past the age goes back to arrival order =="
+order_setup enforce 1
+echo 'FLEET_ADMIT_ORDER_AGE_S=2' >> "$ROOT/fleet.env"
+LIVE=$(fake_slot occupied)
+start_bg h-long
+wait_for "1" "events held" 10
+sleep 1
+start_bg h-short
+wait_for "2" "events held" 10
+sleep 3
+kill "$LIVE" 2>/dev/null
+wait_for "1" "events admitted" 15
+ok "the long job, aged, went first" "$(admitted_order)" "h-long "
+ok "...and the log says why" "$(field "$(row h-long admitted)" order_pick_aged)" "true"
+end_jobs
+
+echo "== order enforce: unknown is long, and the light line keeps its order =="
+order_setup enforce 1
+LIVE=$(fake_slot occupied)
+start_bg h-new
+wait_for "1" "events held" 10
+sleep 1
+start_bg h-mid
+wait_for "2" "events held" 10
+ok "too few runs to say has no expected run" "$(field "$(row h-new held)" expected_s)" "null"
+start l-1
+ok "a light job has no order fields" "$(row l-1 admitted | grep -c '"order"')" "0"
+kill "$LIVE" 2>/dev/null
+wait_for "2" "events admitted" 15
+ok "a known 10-minute job goes before an unknown one" "$(admitted_order)" "l-1 h-mid "
+end_jobs
+
+echo "== order enforce: a priority job still goes first =="
+order_setup enforce 1
+{
+  echo 'FLEET_ADMIT_PRIORITY_URL=http://fleet.test/api/job-priority'
+  echo 'FLEET_ADMIT_PRIORITY_CHECK_S=5'
+} >> "$ROOT/fleet.env"
+touch "$ROOT/long-is-priority"
+LIVE=$(fake_slot occupied)
+start_bg h-short
+wait_for "1" "events held" 10
+sleep 1
+start_bg h-long
+wait_for "2" "events held" 10
+wait_for "1" "priority_marks" 10
+kill "$LIVE" 2>/dev/null
+wait_for "1" "events admitted" 15
+ok "the labelled long job went before the short one" "$(admitted_order)" "h-long "
+end_jobs
+
 echo "== critical memory pressure holds a heavy job and lets a light one by =="
 lanes_setup enforce 8 4 4
 memory_stub 4 still
