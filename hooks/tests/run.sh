@@ -823,8 +823,8 @@ setup enforce 4 4 1
   echo 'FLEET_ADMIT_LANES=enforce'
   echo 'FLEET_ADMIT_SIMULATOR_MAX_CONCURRENT=1'
   echo 'FLEET_SIMULATOR_RUNNERS=*-ios'
-  echo 'FLEET_ADMIT_HEAVY_PATTERNS="acme/h-*:* *:e2e"'
-  echo 'FLEET_ADMIT_LIGHT_PATTERNS="l-one:build,acme/h-x:lint"'
+  echo 'FLEET_ADMIT_HEAVY_PATTERNS="acme/h-*:* *:e2e acme/h-z:lint"'
+  echo 'FLEET_ADMIT_LIGHT_PATTERNS="l-one:build,acme/h-x:lint web:e2e h-*:docs h-z:lint"'
   echo 'FLEET_ADMIT_CLASS_URL=http://fleet.test/api/job-class'
 } >> "$ROOT/fleet.env"
 # The daemon: words is light, test is heavy, new has too few runs to say.
@@ -841,9 +841,13 @@ EOF
 chmod +x "$BIN/curl"
 ok "a Simulator runner is the simulator lane" "$(classify app-ios)" "simulator/runner"
 ok "a heavy pattern with the owner" "$(classify h-api)" "heavy/pattern"
-ok "a heavy pattern on the job alone" "$(classify web '' e2e)" "heavy/pattern"
+ok "a heavy pattern on the job alone" "$(classify site '' e2e)" "heavy/pattern"
 ok "a light pattern without the owner" "$(classify l-one)" "light/pattern"
-ok "heavy patterns win over light ones" "$(classify h-x '' lint)" "heavy/pattern"
+ok "an exact light pattern beats a heavy wildcard" "$(classify h-x '' lint)" "light/pattern"
+ok "...one without the owner too" "$(classify web '' e2e)" "light/pattern"
+ok "...but only for the job it names" "$(classify h-x '' test)" "heavy/pattern"
+ok "a light wildcard still loses to a heavy one" "$(classify h-y '' docs)" "heavy/pattern"
+ok "an exact heavy pattern beats an exact light one" "$(classify h-z '' lint)" "heavy/pattern"
 ok "the daemon's history says light" "$(classify docs-site '' words)" "light/history"
 ok "the daemon's history says heavy" "$(classify mobile '' test)" "heavy/history"
 ok "too few runs to say is heavy" "$(classify fresh '' new)" "heavy/unknown"
@@ -942,6 +946,27 @@ start_bg x-2
 wait_for "1" "events held" 10
 ok "an unclassified job is heavy" "$(field "$(row x-2 held)" lane)" "heavy"
 ok "...and says why" "$(field "$(row x-2 held)" lane_source)" "fallback"
+end_jobs
+
+echo "== lanes enforce: a job pinned light by name passes a full heavy lane =="
+# The production shape (12-01): heavy by job id, a measured-short job pinned
+# light by repo and id.
+lanes_setup enforce 10 1 5
+{
+  echo 'FLEET_ADMIT_HEAVY_PATTERNS="*:build *:test"'
+  echo 'FLEET_ADMIT_LIGHT_PATTERNS="l-pin:build"'
+} >> "$ROOT/fleet.env"
+start_bg h-1
+wait_for "1" "events admitted" 10
+BEFORE=$(date +%s)
+start l-pin
+AFTER=$(date +%s)
+ok "the pinned job ran in the light lane" "$(field "$(row l-pin admitted)" lane)" "light"
+ok "...by its pattern" "$(field "$(row l-pin admitted)" lane_source)" "pattern"
+ok "...at once" "$([ $((AFTER - BEFORE)) -le 3 ] && echo prompt || echo slow)" "prompt"
+start_bg l-other
+wait_for "1" "events held" 10
+ok "another repo's build is still heavy" "$(field "$(row l-other held)" lane)" "heavy"
 end_jobs
 
 echo "== legacy alias: FLEET_ADMIT_SHORT_MAX_CONCURRENT is the light limit =="

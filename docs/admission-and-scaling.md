@@ -135,11 +135,15 @@ All under `FLEET_ADMIT_TOTAL_MAX_CONCURRENT` (default
 **Classification**, once per job before it waits, first match wins:
 
 1. The Simulator runner rule.
-2. `FLEET_ADMIT_HEAVY_PATTERNS`, then `FLEET_ADMIT_LIGHT_PATTERNS`:
+2. `FLEET_ADMIT_HEAVY_PATTERNS` and `FLEET_ADMIT_LIGHT_PATTERNS`:
    space-separated `repo:job` shell patterns, quoted in `fleet.env`. `job` is
    `GITHUB_JOB`, the YAML id of the job that runs (inside a reusable workflow,
    its own key: `test`, not `ios / test`); the repo may be written with or
-   without its owner. `"*:e2e acme/app:test site:*"`.
+   without its owner. `"*:e2e acme/app:test site:*"`. Exact entries (no `*`,
+   `?` or `[`: one repo's one job) are checked first, heavy then light; the
+   wildcard entries after them, heavy then light. So a light pin by name,
+   `docs-site:test`, beats a heavy wildcard such as `*:test`, while a light
+   wildcard never beats a heavy one.
 3. The dashboard's history, `GET /api/job-class` (see the [API](api.md)): the
    median of the job's last 30 runs in 14 days, from the admission log's own
    release lines (`ran_s`, the time it held a slot). Light under
