@@ -32,6 +32,16 @@ version numbers (`v0.1.0`, `v0.1.1`, etc.).
 
 ### Added
 
+- **Nightly suites start at night.** `scripts/nightly-dispatch.sh`, a
+  LaunchAgent every 10 minutes, starts each entry of the host's
+  `nightly-dispatch.tsv` with `gh workflow run` in its slot between 00:30 and
+  04:00 Eastern, at most three heavy ones at a time, after the kit's idle rule
+  (skip a branch that has not moved in 26 h). GitHub had been firing this
+  account's crons about eight hours late, so every "nightly" ran in the
+  working day. The crons stay. fleetd opens a `nightly-dispatch` alert when an
+  entry was not dispatched or its run had not started two hours later
+  (`GET /api/nightly`). CI speed plan S2.
+
 - **A weekly check that lane pins have not rotted.** fleetd reads the slot log
   once a week (last 14 days) and opens one alert row, `lane-pins`, listing
   every job admitted to the heavy lane whose 90th-percentile run is under 90 s

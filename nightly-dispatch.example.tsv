@@ -1,0 +1,10 @@
+# Nightly dispatch manifest (scripts/nightly-dispatch.sh). Copy to
+# nightly-dispatch.tsv in the fleet root (not in git) and list the host's own.
+#
+# <HH:MM Eastern> <heavy|light> <owner/repo> <workflow file> <ref> [idle hours, default 26; 0 = always]
+#
+# Slots run 00:30-04:00 Eastern; keep at most three heavy entries in a slot.
+00:30  heavy  acme/app        ci.yml               develop
+00:30  heavy  acme/site       web-e2e-nightly.yml  develop
+00:30  light  acme/api        backend-ci.yml       develop
+01:00  heavy  acme/mobile     ios-ci.yml           main     0

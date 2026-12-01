@@ -29,6 +29,8 @@ without `--repair` — have no `--apply` because there is nothing to guard.
 | `runs.sh` | What is building across every repo, and on which machine | read-only |
 | `cleanup.sh` | Erase idle CI simulators and AVDs (keeping runners' snapshot AVDs), stop orphaned CI emulators; prune stale DerivedData, dead simulators, old `_diag`, superseded runner versions | **yes** |
 | `preflight.sh` | Check a host against what the workflows assume | read-only, installs nothing |
+| `scripts/nightly-dispatch.sh` | Start each nightly suite with `gh workflow run` in its slot (00:30–04:00 Eastern) from `nightly-dispatch.tsv`; `--plan`, `--check`, `--dry-run`, `--install` | no — `--dry-run` and `--check` dispatch nothing |
+| `scripts/test-nightly-dispatch.sh` | Shell tests for the nightly dispatcher | a stand-in `gh` and a temporary folder |
 | `scripts/deregister.sh` | Remove one named runner completely | **yes** |
 | `scripts/drain-runner.sh` | Stop a runner gracefully, or resume it | no — every state it writes is reversible |
 | `scripts/restart-runner.sh` | Restart one runner service by directory name | no |
@@ -454,6 +456,36 @@ authentication, not merely installation. The network checks — one default rout
 one primary resolver, and five successful resolutions of `codeload.github.com` —
 are there because a VPN alongside the LAN makes DNS a race, and the resulting
 job failure names no cause and points at GitHub rather than at the network.
+
+### `scripts/nightly-dispatch.sh`
+
+GitHub can fire an account's `schedule:` crons hours late: on this fleet every
+scheduled job from 2026-11-17 to 11-30 was created between 08:00 and 17:00
+Eastern, so the "nightly" suites ran on the day's heavy lane. This starts them
+from the host instead, each in its own slot, and leaves the crons alone.
+
+```console
+$ cp nightly-dispatch.example.tsv nightly-dispatch.tsv   # then list your own
+$ scripts/nightly-dispatch.sh --check     # gh can read each workflow and branch; dispatches nothing
+$ scripts/nightly-dispatch.sh --plan      # tonight's slots and what each did
+$ scripts/nightly-dispatch.sh --install   # LaunchAgent com.addisdev.nightly-dispatch, every 10 minutes
+```
+
+A manifest line is `<HH:MM Eastern> <heavy|light> <owner/repo> <workflow file>
+<ref> [idle hours]`. Each run dispatches the entries whose slot has come and that
+have not been handled tonight, at most `FLEET_NIGHTLY_MAX_HEAVY` (3) heavy ones,
+and nothing after `FLEET_NIGHTLY_CUTOFF` (06:00 Eastern); a slot that passed
+while the host was away is logged `missed`. A dispatch runs every lane, so the
+script applies the kit's idle rule first: a branch whose head has not moved in
+the entry's idle hours (default 26; `0` always runs) is `skipped-idle`. A
+refused dispatch is retried on the next two ticks. Every decision is a line in
+`dashboard/logs/nightly-dispatch.ndjson`; fleetd reads it with the manifest
+(`GET /api/nightly`) and opens a `nightly-dispatch` alert for an entry with no
+record 45 minutes after its slot, one that failed or was missed, and a dispatch
+whose run has not started two hours later. Each workflow must have a
+`workflow_dispatch` trigger. `gh` runs as the host's user, so its login must be
+readable from a LaunchAgent (a `hosts.yml` token is; a keychain one may not be
+over ssh).
 
 ## Runner lifecycle
 
