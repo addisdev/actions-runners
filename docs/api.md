@@ -526,7 +526,10 @@ default now): `measures` (id, label, value, unit, target scaled to the window,
 met), `lanes` (per lane: admits, slot-hours, hours waited, wait p50/p90, and
 the same by host and by trigger) from `admission_events_dedup`,
 `jobHoursByTrigger`, `scheduled` (job-hours by Eastern start hour) and
-`releaseTagRuns`. `cockpit speed` prints it. No GitHub call.
+`releaseTagRuns`, and `lanePins`: the weekly lane-pin check (`heavyShort`,
+heavy jobs whose p90 run is under 90 s over 20 or more runs; `lightLong`, light
+jobs whose median is over 3 min), re-run at once with `refresh=1`.
+`cockpit speed` prints it. No GitHub call.
 
 ### `GET /api/simulate` (POST)
 

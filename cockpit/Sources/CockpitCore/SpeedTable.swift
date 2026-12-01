@@ -34,6 +34,21 @@ public struct SpeedTable: Codable, Sendable, Equatable {
         public var byTrigger: [String: Split]?
     }
 
+    /// The weekly lane-pin check (CI speed plan S1): heavy jobs whose p90 run is
+    /// under 90 s, light jobs whose median is over 3 min.
+    public struct LanePins: Codable, Sendable, Equatable {
+        public struct Pin: Codable, Sendable, Equatable {
+            public var pattern: String
+            public var n: Int
+            public var p50S: Double?
+            public var p90S: Double?
+            public var source: String?
+        }
+        public var checkedAt: Double
+        public var heavyShort: [Pin]
+        public var lightLong: [Pin]
+    }
+
     public var days: Int
     public var since: Double
     public var until: Double
@@ -41,6 +56,7 @@ public struct SpeedTable: Codable, Sendable, Equatable {
     public var lanes: [String: Lane]
     public var jobHoursByTrigger: [String: Double]?
     public var notes: [String]?
+    public var lanePins: LanePins?
 
     public static func decode(_ data: Data) throws -> SpeedTable {
         try JSONDecoder().decode(SpeedTable.self, from: data)
@@ -85,6 +101,20 @@ public struct SpeedTable: Codable, Sendable, Equatable {
         if let byTrig = jobHoursByTrigger, !byTrig.isEmpty {
             let parts = byTrig.sorted { $0.value > $1.value }.map { "\($0.key) \(num($0.value))" }
             out.append("job-hours by trigger: " + parts.joined(separator: ", "))
+        }
+        if let pins = lanePins {
+            let checked = day.string(from: Date(timeIntervalSince1970: pins.checkedAt / 1000))
+            if pins.heavyShort.isEmpty && pins.lightLong.isEmpty {
+                out.append("lane pins (checked \(checked)): every job is in the right lane")
+            } else {
+                out.append("lane pins (checked \(checked)):")
+                if !pins.heavyShort.isEmpty {
+                    out.append("  heavy, p90 under 90 s: add to FLEET_ADMIT_LIGHT_PATTERNS: " + pins.heavyShort.map(\.pattern).joined(separator: " "))
+                }
+                for p in pins.lightLong {
+                    out.append("  light, median \(num(p.p50S.map { $0 / 60 })) min: " + (p.source == "pattern" ? "remove \(p.pattern) from FLEET_ADMIT_LIGHT_PATTERNS" : "pin \(p.pattern) heavy"))
+                }
+            }
         }
         for n in notes ?? [] { out.append(n) }
         return out.joined(separator: "\n")

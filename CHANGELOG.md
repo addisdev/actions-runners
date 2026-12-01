@@ -32,6 +32,14 @@ version numbers (`v0.1.0`, `v0.1.1`, etc.).
 
 ### Added
 
+- **A weekly check that lane pins have not rotted.** fleetd reads the slot log
+  once a week (last 14 days) and opens one alert row, `lane-pins`, listing
+  every job admitted to the heavy lane whose 90th-percentile run is under 90 s
+  over at least 20 runs (the `repo:job` to add to
+  `FLEET_ADMIT_LIGHT_PATTERNS`) and every light-lane job whose median run is
+  over 3 minutes (the pattern to remove, or the job to pin heavy).
+  `cockpit speed` prints the same list. No GitHub call. CI speed plan S1.
+
 - **`cockpit speed`: the CI speed plan's measures in one command.** Heavy-lane
   slot-hours, hours waited and wait p90 (slot log, duplicates removed),
   scheduled job-hours that start 08:00–20:00 Eastern, job-hours on pushes to a

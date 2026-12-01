@@ -41,6 +41,7 @@ import { createJobClass } from './lib/job-class.js';
 import { loadByBusy } from './lib/load-table.js';
 import { StepRecorder } from './lib/steps.js';
 import { speedMeasures } from './lib/speed.js';
+import { createLanePinCheck, lanePinAlert } from './lib/lane-pins.js';
 import { analytics, repoDetail } from './lib/analytics.js';
 import { buildActions, ActionError, ACTION_ARGS } from './lib/actions.js';
 import { handleApi, ApiError, API_PREFIX } from './lib/api.js';
@@ -414,6 +415,20 @@ const ACTIONS = buildActions({
     (result.ok ? log : warn)(`orphan recovery: ${result.command}: ${result.output}`);
   },
 });
+// Lane pins that rotted (lib/lane-pins.js): checked once a week from the slot log.
+const lanePins = createLanePinCheck({ db, warn });
+
+function periodicAlerts(now = Date.now()) {
+  const out = [];
+  try {
+    const pins = lanePinAlert(lanePins.current(now));
+    if (pins) out.push(pins);
+  } catch (err) {
+    warn('lane pins:', err.message);
+  }
+  return out;
+}
+
 const alerts = CONFIG.alertsEnabled
   ? new Alerts({
     db,
@@ -2623,6 +2638,9 @@ async function fastTick(progress = null) {
   }
   publish();
 
+  // Checks on their own clock, raised as alert rows (lib/alerts.js).
+  snapshot.periodicAlerts = periodicAlerts(started);
+
   if (alerts) {
     if (CONFIG.databaseUrl) {
       try {
@@ -3687,10 +3705,14 @@ const server = http.createServer(async (req, res) => {
   if (url.pathname === '/api/speed') {
     try {
       const until = url.searchParams.get('until');
-      return json(res, speedMeasures(db, {
-        days: url.searchParams.get('days') ?? 14,
-        until: until ? (Date.parse(until) || Number(until) || Date.now()) : Date.now(),
-      }));
+      const pins = url.searchParams.get('refresh') === '1' ? lanePins.refresh() : lanePins.current();
+      return json(res, {
+        ...speedMeasures(db, {
+          days: url.searchParams.get('days') ?? 14,
+          until: until ? (Date.parse(until) || Number(until) || Date.now()) : Date.now(),
+        }),
+        lanePins: pins,
+      });
     } catch (err) {
       warn('speed api:', err.message);
       return json(res, { error: err.message }, 500);

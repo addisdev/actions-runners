@@ -14,7 +14,10 @@ import Testing
        "byTrigger":{"not recorded":{"admits":8420,"slotHours":987,"waitHours":848}}},
       "light":{"admits":20898,"slotHours":161,"waitHours":5,"waitP50Min":0,"waitP90Min":0}},
      "jobHoursByTrigger":{"pull_request":1675,"push":421},
-     "notes":["Lane figures: slot log deduplicated."]}
+     "notes":["Lane figures: slot log deduplicated."],
+     "lanePins":{"checkedAt":1764547200000,"windowDays":14,
+       "heavyShort":[{"repo":"addisdev/aliquant","job":"web","pattern":"aliquant:web","n":40,"p50S":30,"p90S":36,"source":"pattern"}],
+       "lightLong":[{"repo":"addisdev/kitproof","job":"e2e","pattern":"kitproof:e2e","n":22,"p50S":420,"p90S":600,"source":"pattern"}]}}
     """
 
     @Test func decodesTheDaemonAnswer() throws {
@@ -33,5 +36,7 @@ import Testing
         #expect(text.contains("heavy lane: 8420 admits, 987 slot-h run, 848 h waited"))
         #expect(text.contains("by host (slot-h/waited h): ultra 636/729, forge 351/119"))
         #expect(text.contains("job-hours by trigger: pull_request 1675, push 421"))
+        #expect(text.contains("heavy, p90 under 90 s: add to FLEET_ADMIT_LIGHT_PATTERNS: aliquant:web"))
+        #expect(text.contains("light, median 7 min: remove kitproof:e2e from FLEET_ADMIT_LIGHT_PATTERNS"))
     }
 }
