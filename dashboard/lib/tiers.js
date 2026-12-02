@@ -346,6 +346,12 @@ export function decideTiers({ config, now, state = null, primary, standby = [], 
   // A runner is held drained while any of its lanes is shedding, and newly
   // drained only while such a lane is also at cap right now: a hold delays
   // resumes, it never drains more of a lane that has room.
+  // Signing runners (`apple-release`) shed with the build lane like any other:
+  // their jobs match `*:release*` in FLEET_ADMIT_HEAVY_PATTERNS, so a full
+  // build lane holds them in the hook too. On forge over 11-17..12-01 a
+  // release job waited 2-9 min for a heavy slot and ran 3-29 min. Kept online,
+  // a signing runner would take the job only to hold it against its timeout
+  // while ultra's release twin sat free.
   const lanesOf = (r) => Object.keys(shed).filter((k) => k === 'build' || isSim(r));
   // A primary that cannot admit holds every runner drained, whatever its lanes.
   const held = (r) => primaryBlocked || lanesOf(r).some((k) => shed[k].on);

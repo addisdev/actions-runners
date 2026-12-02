@@ -78,6 +78,16 @@ version numbers (`v0.1.0`, `v0.1.1`, etc.).
 
 ### Fixed
 
+- **A signing runner is its own role, not configuration drift.** `apple-release`
+  (the build hosts' signing runners) and `release` (the Launch Kit's default
+  `runs_on`) are now role labels beside `ci` and `ui-web`. From about 21:43Z on
+  12-01 forge-homelake-release [apple-release,xcode-27] was grouped with
+  forge-homelake [handoff,homelake] and raised a false label-mismatch for
+  addisdev/homelake. Sizing, the duplicate action and the queue cause read the
+  same roles, so a signing runner no longer counts as capacity for CI jobs.
+  Tiers still sheds signing runners with the build lane: their jobs are heavy
+  (`*:release*`), so a full lane would hold them in the hook anyway.
+- `scripts/nightly-dispatch.sh` and its test are executable.
 - **Wide runs are stored whole.** The collector asked GitHub for one page of a
   run's jobs at the default 30, so a run of more jobs (an agents kit change is
   about 47) was cut off and its repo undercounted. It now asks for 100 a page

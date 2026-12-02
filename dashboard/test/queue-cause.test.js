@@ -198,6 +198,19 @@ describe('label-mismatch', () => {
     assert.equal(r.actionEligible, true);
   });
 
+  test('a signing job on a repo with no signing runner is role-unserved', () => {
+    const run = makeActiveRun({ repo: 'testowner/app-ios' });
+    const runner = makeRunner({ labels: ['self-hosted', 'macos', 'arm64', 'homelake'], extraLabels: ['homelake'] });
+    const r = classifyQueueCause({
+      run,
+      runners: [runner],
+      capacity: goodCapacity,
+      runLabels: ['self-hosted', 'macOS', 'apple-release'],
+    });
+    assert.equal(r.cause, CAUSES.ROLE_UNSERVED);
+    assert.ok(r.evidence.some((e) => /No apple-release runner/.test(e)));
+  });
+
   test('job needs label that no runner carries', () => {
     const run = makeActiveRun({ repo: 'testowner/app-ios' });
     const runner = makeRunner({ labels: ['self-hosted', 'macos', 'arm64'] });
