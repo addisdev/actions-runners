@@ -90,6 +90,11 @@ version numbers (`v0.1.0`, `v0.1.1`, etc.).
   nothing read: the agent now ships the spool's new lines on its heartbeat, the
   way it ships admission lines, and fleetd inserts them and acknowledges by
   count (`testOutcomesAccepted`).
+- **The swap-in rate test no longer flakes under load.** "held on the swap-in
+  rate" expected exactly 5000/s, but its `vm_stat` stub counts by one `date`
+  and the hook times by another, so on a loaded host the two samples can be
+  a second apart on one clock and not the other (3333 to 6000/s seen). It now
+  checks the reason's words and a rate of at least twice the limit.
 - **The priority test no longer flakes.** `hooks/tests/run.sh` "...and so does
   the next one" waited for two `hold-reason` lines. When h-2's second poll came
   before h-p's priority mark it first logged, rightly, that it waited behind
