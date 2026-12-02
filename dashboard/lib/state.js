@@ -49,7 +49,15 @@ export function instanceOf(dirName = '', repo = '') {
 }
 
 const IMPLICIT_LABELS = new Set(['self-hosted', 'macos', 'x64', 'arm64', 'linux', 'windows']);
-const ROLE_LABELS = new Set(['ci', 'ui-web']);
+// Signing runners (`apple-release` on the build hosts, `release` the Launch
+// Kit's default `runs_on` for its release workflows) only take release jobs.
+// They sit beside a repo's CI runner on purpose, like `ui-web`, and are their
+// own role for drift, sizing, the duplicate action and the queue cause. From
+// about 21:43Z on 12-01 forge-homelake-release [apple-release,xcode-27] was
+// grouped with forge-homelake [handoff,homelake] and raised a false
+// label-mismatch for addisdev/homelake.
+export const SIGNING_ROLE_LABELS = new Set(['apple-release', 'release']);
+const ROLE_LABELS = new Set(['ci', 'ui-web', ...SIGNING_ROLE_LABELS]);
 export function roleLabel(extraLabels = []) {
   return extraLabels.find((l) => ROLE_LABELS.has(l)) ?? null;
 }

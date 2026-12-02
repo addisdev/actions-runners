@@ -14,6 +14,12 @@ describe('roleLabel', () => {
     assert.equal(roleLabel(['ui-web']), 'ui-web');
   });
 
+  test('the signing labels are roles: apple-release on the hosts, release from the Launch Kit', () => {
+    assert.equal(roleLabel(['apple-release', 'xcode-27']), 'apple-release');
+    assert.equal(roleLabel(['release']), 'release');
+    assert.equal(roleLabel(['xcode-27']), null);
+  });
+
   test('returns null for a runner with no role label', () => {
     assert.equal(roleLabel([]), null);
     assert.equal(roleLabel(['playwright']), null);
@@ -80,6 +86,24 @@ describe('deriveDrift — role-aware label-mismatch', () => {
     const drift = deriveDrift({ runners, elsewhere: [], active: [], repos: [] });
     const mismatch = drift.filter((d) => d.kind === 'label-mismatch');
     assert.equal(mismatch.length, 1, 'different unroled labels should still alert');
+  });
+
+  test('a signing runner beside the CI runner is a sibling, not drift (forge-homelake, 12-01)', () => {
+    const runners = [
+      runner({ name: 'forge-homelake', extraLabels: ['handoff', 'homelake'] }),
+      runner2({ name: 'forge-homelake-release', extraLabels: ['apple-release', 'xcode-27'] }),
+    ];
+    const drift = deriveDrift({ runners, elsewhere: [], active: [], repos: [] });
+    assert.equal(drift.filter((d) => d.kind === 'label-mismatch').length, 0);
+  });
+
+  test('two signing runners with different labels are still drift', () => {
+    const runners = [
+      runner({ extraLabels: ['apple-release', 'xcode-27'] }),
+      runner2({ extraLabels: ['apple-release', 'xcode-26'] }),
+    ];
+    const drift = deriveDrift({ runners, elsewhere: [], active: [], repos: [] });
+    assert.equal(drift.filter((d) => d.kind === 'label-mismatch').length, 1);
   });
 
   test('does not alert for a repo with only one runner of any role', () => {
