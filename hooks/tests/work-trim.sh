@@ -130,6 +130,39 @@ GITHUB_REPOSITORY=acme/web FLEET_CLEANUP_PRESSURE_GB=0 hook >/dev/null
 ok "the outcome was ingested" "$(grep -c '"title":"t"' "$R/.playwright-outcomes.ndjson" 2>/dev/null)" "1"
 ok "then the report went with the rest" "$(there "$CO/test-results")" "removed"
 
+echo "== a one-repo product's web/app report is read, with admission off =="
+# The kit's web-e2e runs from app_dir: web/app in the products' one repo each
+# (2026-10-24). The hook looked only in app/ and the root, and only with
+# admission on, so test_outcomes stopped growing that day.
+setup
+mkdir -p "$CO/web/app/test-results" "$CO/node_modules/pkg/test-results"
+echo '{"suites":[{"file":"w.spec.ts","specs":[{"title":"w","tests":[{"projectName":"chromium","results":[{"status":"failed"},{"status":"passed","duration":5}]}]}]}]}' \
+  > "$CO/web/app/test-results/results.json"
+echo '{"suites":[{"file":"d.spec.ts","specs":[{"title":"dep","tests":[{"results":[{"status":"passed"}]}]}]}]}' \
+  > "$CO/node_modules/pkg/test-results/results.json"
+GITHUB_REPOSITORY=acme/web GITHUB_JOB=e2e FLEET_CLEANUP_PRESSURE_GB=0 hook >/dev/null
+ok "the web/app outcome was ingested" "$(grep -c '"title":"w"' "$R/.playwright-outcomes.ndjson" 2>/dev/null)" "1"
+ok "...with its job and its retry" \
+  "$(grep '"title":"w"' "$R/.playwright-outcomes.ndjson" | grep -c '"job_id":"e2e".*"attempts":2,"status":"passed","flaky":true')" "1"
+ok "a dependency's report was not" "$(grep -c '"title":"dep"' "$R/.playwright-outcomes.ndjson" 2>/dev/null)" "0"
+ok "then the report went with the rest" "$(there "$CO/web/app/test-results")" "removed"
+
+echo "== a report older than the job's slot is not this job's =="
+setup
+sed -i.bak 's/^FLEET_ADMIT_MODE=off$/FLEET_ADMIT_MODE=observe/' "$R/fleet.env"
+mkdir -p "$R/dashboard/logs" "$R/.admission/slots" "$CO/web/app/test-results"
+cp "$HOOKS/common.sh" "$R/hooks/"
+printf 'pid=%s\nts=%s\n' "$$" "$(date +%s)" > "$R/.admission/slots/ultra-homelake-3"
+echo '{"suites":[{"file":"o.spec.ts","specs":[{"title":"old","tests":[{"results":[{"status":"passed"}]}]}]}]}' \
+  > "$CO/web/app/test-results/results.json"
+touch -t "$(ago 90)" "$CO/web/app/test-results/results.json"
+mkdir -p "$CO/web/site/test-results"
+echo '{"suites":[{"file":"n.spec.ts","specs":[{"title":"new","tests":[{"results":[{"status":"passed"}]}]}]}]}' \
+  > "$CO/web/site/test-results/results.json"
+GITHUB_REPOSITORY=acme/web FLEET_CLEANUP_PRESSURE_GB=0 hook >/dev/null
+ok "the leftover was skipped" "$(cat "$R/.playwright-outcomes.ndjson" 2>/dev/null | grep -c '"title":"old"')" "0"
+ok "...and this job's own report was read" "$(cat "$R/.playwright-outcomes.ndjson" 2>/dev/null | grep -c '"title":"new"')" "1"
+
 echo "== read-only trees are emptied too =="
 setup
 mkdir -p "$CO/build/go/pkg/mod/x@v1"

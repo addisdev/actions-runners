@@ -14,6 +14,7 @@ import { fileURLToPath } from 'node:url';
 import { tmpdir } from 'node:os';
 import { mkdtempSync, mkdirSync, writeFileSync } from 'node:fs';
 import { rmSync } from 'node:fs';
+import { DatabaseSync } from 'node:sqlite';
 import { createHostToken } from '../lib/host-auth.js';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -629,6 +630,25 @@ describe('federation: heartbeat and host registration', () => {
     assert.equal(r.status, 200);
     const body = await r.json();
     assert.ok(Array.isArray(body.commands));
+  });
+
+  test("a heartbeat carries the host's Playwright outcomes, acknowledged by count", async () => {
+    const rec = (title) => JSON.stringify({
+      ts: Date.now(), repo: 'acme/web', run_id: '1', job_id: 'e2e', file: 'a.spec.ts', title, attempts: 1, status: 'passed',
+    });
+    const base = { name: 'mac-studio', id: 'test-host-id', version: 1, reportedAt: Date.now(), runners: [] };
+    const r = await beat({ ...base, testOutcomeLines: [rec('one'), rec('two'), 'half a line'] });
+    assert.equal(r.status, 200);
+    assert.equal((await r.json()).testOutcomesAccepted, 3);
+    const quiet = await (await beat(base)).json();
+    assert.equal(quiet.testOutcomesAccepted, undefined, 'no lines, no count');
+    const db = new DatabaseSync(join(d.dir, 'fleet.db'), { readOnly: true });
+    try {
+      const rows = db.prepare("SELECT title FROM test_outcomes WHERE repo = 'acme/web' ORDER BY title").all();
+      assert.deepEqual(rows.map((x) => x.title), ['one', 'two']);
+    } finally {
+      db.close();
+    }
   });
 
   test('a heartbeat from a host with 80 runners is accepted; over 256 is refused', async () => {

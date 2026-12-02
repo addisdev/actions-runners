@@ -540,6 +540,8 @@ host and referenced from the LaunchAgent plist written by `agentctl.sh install`.
 | `FLEET_HEARTBEAT_MS` | `30000` | Heartbeat interval, ms. |
 | `FLEET_ADMISSION_LOG` | `<FLEET_ROOT>/dashboard/logs/admission.ndjson` | The hooks' admission log the agent ships to the coordinator. Same default as `hooks/common.sh`. |
 | `FLEET_AGENT_ADMISSION_OFFSET_FILE` | `dashboard/.fleet-agent-admission-offset` | How far the coordinator has accepted that log. Created at the log's end on first start; seed it to continue an existing history (see [Federation](federation.md#moving-the-coordinator-to-another-mac)). |
+| `FLEET_TEST_OUTCOMES_SPOOL` | `<FLEET_ROOT>/.playwright-outcomes.ndjson` | The Playwright outcomes `hooks/job-completed.sh` spools; the agent ships its new lines to the coordinator on the heartbeat (`testOutcomeLines`), which puts them in `test_outcomes`. |
+| `FLEET_AGENT_TEST_OUTCOMES_OFFSET_FILE` | `dashboard/.fleet-agent-test-outcomes-offset` | How far the coordinator has accepted that spool. Created at the spool's end on first start, as the admission offset is. |
 
 ## Secret variables
 

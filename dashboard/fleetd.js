@@ -83,7 +83,7 @@ import {
 } from './lib/forecast.js';
 import { planPrewarm } from './lib/prewarm.js';
 import { createAdmission } from './lib/admission.js';
-import { ingestTestOutcomes } from './lib/test-results.js';
+import { ingestTestOutcomes, ingestShippedOutcomes } from './lib/test-results.js';
 import { annotateActiveFromDb } from './lib/long-running.js';
 import { renderPrometheusMetrics } from './lib/metrics.js';
 import { classifyAnnotations, classifyCancelled, heldSeconds, HOLD_BLAME_MIN_S } from './lib/failures.js';
@@ -4109,7 +4109,24 @@ const server = http.createServer(async (req, res) => {
       }
     }
 
-    return json(res, { ok: true, commands, ...(admissionAccepted != null ? { admissionAccepted } : {}) });
+    // Playwright outcomes that host's job hooks spooled (hooks/job-completed.sh),
+    // acknowledged by count the same way. Without this, a test run on any host
+    // but the coordinator never reached test_outcomes.
+    let testOutcomesAccepted;
+    if (Array.isArray(body.testOutcomeLines)) {
+      try {
+        testOutcomesAccepted = ingestShippedOutcomes(db, body.testOutcomeLines).accepted;
+      } catch (err) {
+        warn(`test outcomes from ${hostId}:`, err.message);
+      }
+    }
+
+    return json(res, {
+      ok: true,
+      commands,
+      ...(admissionAccepted != null ? { admissionAccepted } : {}),
+      ...(testOutcomesAccepted != null ? { testOutcomesAccepted } : {}),
+    });
   }
 
   if (url.pathname === '/api/host/results' && req.method === 'POST') {

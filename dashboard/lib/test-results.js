@@ -27,12 +27,6 @@ export async function ingestTestOutcomes(db, spoolPath) {
   if (!Number.isFinite(cursor) || cursor < 0 || cursor > size) cursor = 0;
   if (cursor >= size) return 0;
 
-  const insert = db.prepare(`
-    INSERT INTO test_outcomes
-      (ts, repo, head_sha, run_id, job_id, browser, project, file, title, attempts, status, flaky, duration_ms)
-    VALUES
-      (@ts, @repo, @head_sha, @run_id, @job_id, @browser, @project, @file, @title, @attempts, @status, @flaky, @duration_ms)
-  `);
   const upsertCursor = db.prepare(
     `INSERT INTO meta(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value`
   );
@@ -62,28 +56,7 @@ export async function ingestTestOutcomes(db, spoolPath) {
   let ingested = 0;
   db.exec('BEGIN');
   try {
-    for (const line of pending) {
-      try {
-        const rec = JSON.parse(line);
-        if (!rec.repo || !rec.file || !rec.title) continue;
-        insert.run({
-          ts: rec.ts ?? Date.now(),
-          repo: rec.repo,
-          head_sha: rec.head_sha ?? null,
-          run_id: String(rec.run_id ?? ''),
-          job_id: String(rec.job_id ?? ''),
-          browser: rec.browser ?? null,
-          project: rec.project ?? null,
-          file: rec.file,
-          title: rec.title,
-          attempts: rec.attempts ?? 1,
-          status: rec.status ?? 'unknown',
-          flaky: rec.flaky ? 1 : 0,
-          duration_ms: rec.duration_ms ?? null,
-        });
-        ingested++;
-      } catch { /* skip malformed lines */ }
-    }
+    ingested = insertOutcomeLines(db, pending);
     // Advances past every complete line read, not just the ones that inserted.
     // A line that cannot be parsed now will not parse on the next pass either,
     // and holding the cursor behind it would re-read the rest of the spool on
@@ -96,6 +69,61 @@ export async function ingestTestOutcomes(db, spoolPath) {
   }
 
   return ingested;
+}
+
+// Spool lines into test_outcomes, inside the caller's transaction. Malformed
+// lines and records without repo, file or title are skipped. Returns how many
+// rows went in.
+function insertOutcomeLines(db, lines) {
+  const insert = db.prepare(`
+    INSERT INTO test_outcomes
+      (ts, repo, head_sha, run_id, job_id, browser, project, file, title, attempts, status, flaky, duration_ms)
+    VALUES
+      (@ts, @repo, @head_sha, @run_id, @job_id, @browser, @project, @file, @title, @attempts, @status, @flaky, @duration_ms)
+  `);
+  let ingested = 0;
+  for (const line of lines) {
+    try {
+      const rec = JSON.parse(line);
+      if (!rec || !rec.repo || !rec.file || !rec.title) continue;
+      insert.run({
+        ts: rec.ts ?? Date.now(),
+        repo: rec.repo,
+        head_sha: rec.head_sha ?? null,
+        run_id: String(rec.run_id ?? ''),
+        job_id: String(rec.job_id ?? ''),
+        browser: rec.browser ?? null,
+        project: rec.project ?? null,
+        file: rec.file,
+        title: rec.title,
+        attempts: rec.attempts ?? 1,
+        status: rec.status ?? 'unknown',
+        flaky: rec.flaky ? 1 : 0,
+        duration_ms: rec.duration_ms ?? null,
+      });
+      ingested++;
+    } catch { /* skip malformed lines */ }
+  }
+  return ingested;
+}
+
+// Spool lines an agent host shipped on its heartbeat (agent.js): that host's
+// hooks append to its own spool, which this coordinator's daemon never reads.
+// Every line offered counts as accepted, the malformed ones included, for the
+// same reason the spool cursor moves past them: they will not parse next time
+// either. Returns { accepted, ingested }.
+export function ingestShippedOutcomes(db, lines, { max = 2000 } = {}) {
+  if (!Array.isArray(lines) || !lines.length) return { accepted: 0, ingested: 0 };
+  const batch = lines.slice(0, max).map((l) => String(l));
+  db.exec('BEGIN');
+  try {
+    const ingested = insertOutcomeLines(db, batch);
+    db.exec('COMMIT');
+    return { accepted: batch.length, ingested };
+  } catch (err) {
+    db.exec('ROLLBACK');
+    throw err;
+  }
 }
 
 // Flaky test summary for the analytics screen. Returns the top flaky tests
