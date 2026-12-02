@@ -10,6 +10,31 @@ version numbers (`v0.1.0`, `v0.1.1`, etc.).
 
 ### Added
 
+- **`cleanup.sh` erases idle simulators and wipes idle CI AVDs.** On ultra
+  (2026-11-30) the admission floor held every job while `cleanup.sh --apply`
+  found 6 GB; clearing by hand what it never looked at took df free from 31
+  to 66 GB. Now, after `FLEET_CLEANUP_DEVICE_IDLE_DAYS` (3) untouched:
+  - any simulator outside CI's own (Xcode's default set, per-runner
+    `duo-<runner>` devices, a session's) is erased with `simctl erase`, never
+    deleted, while it is shut down, holds `FLEET_CLEANUP_SIM_ERASE_MIN_MB`
+    (256) or more, Load Warden and the Fleet Runner registry do not list it,
+    and no runner named in it is building;
+  - a runner's snapshot AVD (the kit's `emulator_snapshot`) is wiped to its
+    base images: its `*.img.qcow2` overlays, `snapshots/` and
+    `ci-snapshot.key` go, the AVD stays. Never with an emulator running on it
+    or a `hardware-qemu.ini.lock` present. Below the admission floor, any
+    idle one is wiped first, where only its snapshot went before.
+  `FLEET_CLEANUP_DEVICE_KEEP` (`fleet* gf-*-own wear-shots-* dzh-* r4-*`, the
+  Fleet Runner lab's devices) names what neither step touches. A wiped AVD,
+  booted on ultra with the kit's flags, came up cold in 34-37 s against
+  android-emulator-runner's 600 s boot timeout, saved a snapshot, and the
+  next boot loaded it in 1.2-1.4 s.
+- **`FLEET_CLEANUP_GRADLE_CREATED_DAYS`.** Set, `cleanup.sh` writes
+  `~/.gradle/init.d/fleet-cache-retention.gradle` so Gradle's own cleanup
+  drops transform outputs unused that many days instead of 7; unset, it
+  removes the script. ultra's `caches/8.14.5/transforms` held 198,000 entries
+  (21 GB), 79,000 of them created on one day. Checked on Gradle 8.14.5 and
+  9.8.2.
 - **Short jobs first in the heavy line (`FLEET_ADMIT_ORDER`).** With lanes
   enforced, the next heavy slot can go to the waiting job with the shortest
   median run from `/api/job-class` (too few runs counts as long), instead of
