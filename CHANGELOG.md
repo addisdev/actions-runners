@@ -78,6 +78,24 @@ version numbers (`v0.1.0`, `v0.1.1`, etc.).
 
 ### Fixed
 
+- **`test_outcomes` grows again.** It had no row since 2026-10-24, the day the
+  products' web apps moved into one repo each: the kit's `web-e2e` now runs
+  from `app_dir: web/app`, and `job-completed.sh` looked for the Playwright
+  report only in `app/` and the checkout's root. It now finds
+  `test-results/results.json` and `playwright-report/results.json` up to five
+  levels down (skipping `node_modules`, `.git` and build trees), skips a report
+  older than the job's slot, and runs on every way out of the hook, so a host
+  with admission off records its tests too. Since the coordinator moved to
+  forge (11-24) a run on any other host spooled to that host's own file, which
+  nothing read: the agent now ships the spool's new lines on its heartbeat, the
+  way it ships admission lines, and fleetd inserts them and acknowledges by
+  count (`testOutcomesAccepted`).
+- **The priority test no longer flakes.** `hooks/tests/run.sh` "...and so does
+  the next one" waited for two `hold-reason` lines. When h-2's second poll came
+  before h-p's priority mark it first logged, rightly, that it waited behind
+  h-1, so the second line could be h-1's priority line with h-2's still to
+  come. The test now waits for each waiter's newest reason.
+
 - **A signing runner is its own role, not configuration drift.** `apple-release`
   (the build hosts' signing runners) and `release` (the Launch Kit's default
   `runs_on`) are now role labels beside `ci` and `ui-web`. From about 21:43Z on

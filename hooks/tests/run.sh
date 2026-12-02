@@ -1129,8 +1129,14 @@ sleep 1
 start_bg h-p
 wait_for "3" "events held" 10
 # The priority job's first poll asks the daemon and marks it; the older
-# waiters see the mark on their next poll and log why they wait now.
-wait_for "2" "events hold-reason" 15
+# waiters see the mark on their next poll and log why they wait now. Waits for
+# each one's newest reason, not for a count of hold-reason lines: h-2's second
+# poll can come before h-p's mark, and then it first logs (rightly) that it
+# waits behind h-1. A count of two then stopped the wait between h-1's priority
+# line and h-2's, and "...and so does the next one" read h-2's older line.
+PRIORITY_NEXT="a priority PR is next: h-p#7"
+wait_for "$PRIORITY_NEXT|$PRIORITY_NEXT" \
+  'echo "$(field "$(row h-1 hold-reason)" reason)|$(field "$(row h-2 hold-reason)" reason)"' 15
 ok "the priority job's hold carries its PR" \
   "$(field "$(row h-p held)" priority)/$(field "$(row h-p held)" pr)" "label/7"
 ok "an older heavy job says a priority PR is next" \
