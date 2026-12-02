@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
   decideTiers,
   tiersConfigFromEnv,
+  tiersLaneCaps,
   primaryRungs,
   isSimulatorRunner,
   repoIn,
@@ -1010,5 +1011,114 @@ describe('a queued run only overflow runners fit', () => {
     const queue = [{ id: 33, repo: 'o/app-web', labels: ['ci'], queuedSinceMs: 5 * SEC }];
     const r = decideTiers(input({ runners: fleet({ ...resting(), 'laptop-app-web': dead, 'laptop-app-web-2': dead }), standby, queue, state: STANDBY_STATE }));
     assert.deepEqual(r.decision.actions, []);
+  });
+});
+
+describe('two lanes (FLEET_ADMIT_LANES=enforce): metered as the hook meters them', () => {
+  // forge's caps on 12-02: heavy 4, light 12, total 14, Simulator 2.
+  const LANES = { ...CONFIG, park: true, caps: { build: 8, simulator: 2, heavy: 4, light: 12, total: 14 } };
+  const FLOOR = { kind: 'disk', freeGb: 94, floorGb: 100, reason: '94 GB disk free, below the 100 GB floor' };
+  const blocked = [{ id: 'studio', name: 'studio', lastHeartbeat: NOW - 10 * SEC, memPressure: 'normal', cannotAdmit: FLOOR }];
+  // Twelve twinless primary runners for one repo: no standby runner fits.
+  const web = (n, extra = {}) => runner('laptop', 'o/app-web', n, { labels: ['ci'], ...extra });
+  const many = (spec) => Array.from({ length: 12 }, (_, i) => web(i + 1, spec(i + 1) ?? {}));
+  const heavyShedding = {
+    overflow: 'active', since: NOW - 30 * MIN, reason: 'busy', pending: {},
+    atCapSince: { heavy: NOW - 3 * MIN }, freeSince: { light: NOW - 30 * MIN, total: NOW - 30 * MIN, simulator: NOW - 30 * MIN },
+    shed: {
+      heavy: { on: true, since: NOW - 2 * MIN }, light: { on: false, since: null },
+      total: { on: false, since: null }, simulator: { on: false, since: null },
+    },
+    admit: { studio: { on: true, since: NOW - 60 * MIN, clearSince: null, reason: FLOOR.reason } },
+  };
+  const step = (over) => decideTiers(input({ config: LANES, standby: blocked, state: heavyShedding, ...over }));
+  const queued = (id, lanes, ageMin = 30) => ({ id, repo: 'o/app-web', labels: [...BASE, 'ci'], queuedSinceMs: ageMin * MIN, cause: 'runner-down', lanes });
+  const resumed = (r) => names(r.decision.actions.filter((a) => a.tier === 'primary'), 'resume');
+  const drained = (r) => names(r.decision.actions.filter((a) => a.tier === 'primary'), 'drain');
+
+  test('tiersLaneCaps: the hook\'s lane caps when it enforces lanes, else none', () => {
+    const env = {
+      FLEET_ADMIT_LANES: 'enforce', FLEET_ADMIT_MAX_CONCURRENT: '8', FLEET_ADMIT_TOTAL_MAX_CONCURRENT: '14',
+      FLEET_ADMIT_HEAVY_MAX_CONCURRENT: '4', FLEET_ADMIT_LIGHT_MAX_CONCURRENT: '12', FLEET_ADMIT_SIMULATOR_MAX_CONCURRENT: '2',
+    };
+    assert.deepEqual(tiersLaneCaps(env), { heavy: 4, light: 12, total: 14 });
+    assert.deepEqual(tiersConfigFromEnv(env).caps, { build: 8, simulator: 2, heavy: 4, light: 12, total: 14 });
+    // The hook's defaults: total = FLEET_ADMIT_MAX_CONCURRENT, heavy 4, light 12.
+    assert.deepEqual(tiersLaneCaps({ FLEET_ADMIT_LANES: 'enforce', FLEET_ADMIT_MAX_CONCURRENT: '8' }), { heavy: 4, light: 12, total: 8 });
+    assert.equal(tiersLaneCaps({ ...env, FLEET_ADMIT_LANES: 'observe' }), null, 'observe: the single lane still decides');
+    assert.equal(tiersLaneCaps({ ...env, FLEET_TIERS_BUILD_CAP: '6' }), null, 'FLEET_TIERS_BUILD_CAP overrides: one build lane');
+    assert.deepEqual(tiersConfigFromEnv({ ...env, FLEET_TIERS_BUILD_CAP: '6' }).caps, { build: 6, simulator: 2 });
+  });
+
+  test('12-02: heavy 4/4 running and more held, light empty: light runs get parked runners back', () => {
+    // Six heavy Workers (four running, two held in the hook), six runners parked.
+    const runners = many((n) => (n <= 6 ? { workingLocally: true, lane: 'heavy' } : owned()));
+    const queue = [queued(1, ['heavy'], 240), queued(2, ['light'], 200), queued(3, ['light'], 100), queued(4, ['light'], 50)];
+    const r = step({ runners, queue });
+    assert.deepEqual(r.decision.lanes.heavy.busy, 6);
+    assert.equal(r.decision.lanes.light.busy, 0);
+    assert.equal(r.decision.lanes.total.busy, 4, 'a held job has no slot in the hook');
+    assert.deepEqual(resumed(r), ['laptop-app-web-7', 'laptop-app-web-8', 'laptop-app-web-9']);
+    assert.deepEqual(Object.values(r.decision.release.runners).sort(), [2, 3, 4], 'the heavy run 1 waits at GitHub');
+    assert.deepEqual(r.decision.release.slots, { heavy: 0, light: 9, total: 7, simulator: 2 });
+  });
+
+  test('a heavy queue alone releases nothing past the heavy cap', () => {
+    const runners = many((n) => (n <= 4 ? { workingLocally: true, lane: 'heavy' } : owned()));
+    const r = step({ runners, queue: [1, 2, 3, 4, 5].map((id) => queued(id, ['heavy'], 60 - id)) });
+    assert.deepEqual(resumed(r), []);
+    // Two heavy Workers: two heavy slots, so exactly two of five heavy runs.
+    const two = many((n) => (n <= 2 ? { workingLocally: true, lane: 'heavy' } : owned()));
+    const r2 = step({ runners: two, queue: [1, 2, 3, 4, 5].map((id) => queued(id, ['heavy'], 60 - id)) });
+    assert.equal(resumed(r2).length, 2);
+    assert.deepEqual(Object.values(r2.decision.release.runners).sort(), [1, 2], 'oldest first');
+  });
+
+  test('a run with no lane known is heavy, as the hook treats an unknown job', () => {
+    const runners = many((n) => (n <= 4 ? { workingLocally: true, lane: 'heavy' } : owned()));
+    const r = step({ runners, queue: [queued(1, null)] });
+    assert.deepEqual(resumed(r), []);
+  });
+
+  test('the total cap binds too: heavy 4 and light 10 fill 14', () => {
+    const runners = many((n) => (n <= 4 ? { workingLocally: true, lane: 'heavy' } : n <= 12 ? { workingLocally: true, lane: 'light' } : {}))
+      .concat([web(13, owned()), web(14, owned()), web(15, owned()), web(16, owned())])
+      .concat([web(17, { workingLocally: true, lane: 'light' }), web(18, { workingLocally: true, lane: 'light' })]);
+    const r = step({ runners, queue: [queued(1, ['light'])] });
+    assert.equal(r.decision.lanes.light.busy, 10);
+    assert.equal(r.decision.lanes.total.busy, 14);
+    assert.deepEqual(resumed(r), [], 'light has 2 of 12 free, but the hook would hold at 14 total');
+  });
+
+  test('a released runner GitHub handed a heavy job spends a heavy slot, not a light one', () => {
+    // Three heavy running, one runner handed a heavy job (no Worker yet): heavy full.
+    const runners = many((n) => (n <= 3 ? { workingLocally: true, lane: 'heavy' } : n === 4 ? { ghBusy: true, lane: 'heavy' } : owned()));
+    const r = step({ runners, queue: [queued(1, ['heavy'], 90), queued(2, ['light'], 10)] });
+    assert.deepEqual(Object.values(r.decision.release.runners), [2]);
+    assert.equal(r.decision.release.slots.heavy, 0);
+    // Once its Worker starts the hook's lane (or GitHub's job) says heavy: 4/4.
+    const started = many((n) => (n <= 4 ? { workingLocally: true, lane: 'heavy' } : owned()));
+    assert.equal(step({ runners: started }).decision.lanes.heavy.busy, 4);
+  });
+
+  test('an idle runner kept for a light run is not parked while the heavy lane sheds', () => {
+    const runners = many((n) => (n <= 5 ? { workingLocally: true, lane: 'heavy' } : n <= 7 ? {} : owned()));
+    const r = step({ runners, queue: [queued(2, ['light'])] });
+    const kept = Object.keys(r.decision.release.runners);
+    assert.equal(kept.length, 1);
+    assert.ok(['laptop-app-web-6', 'laptop-app-web-7'].includes(kept[0]));
+    assert.ok(!drained(r).includes(kept[0]), 'the slotted runner stays online');
+    assert.equal(drained(r).length, 1, 'the other idle runner parks: it could take a heavy job');
+    assert.match(r.decision.actions.find((a) => a.action === 'drain').reason, /heavy lane at cap/);
+  });
+
+  test('a Simulator runner\'s job is heavy and Simulator, never light', () => {
+    const ios = (n, extra) => runner('laptop', 'o/app-ios', n, extra);
+    const runners = [
+      ...many((n) => (n <= 4 ? { workingLocally: true, lane: 'heavy' } : owned())),
+      ios(1, owned()),
+    ];
+    const r = step({ runners, queue: [{ id: 9, repo: 'o/app-ios', labels: BASE, queuedSinceMs: 30 * MIN, cause: 'runner-down', lanes: ['light'] }] });
+    assert.deepEqual(resumed(r), [], 'the heavy lane is full, whatever the job\'s own pattern says');
   });
 });
