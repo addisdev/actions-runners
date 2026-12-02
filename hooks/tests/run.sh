@@ -1520,8 +1520,18 @@ start_bg h-1
 wait_for "1" "events held" 15
 # `held` carries the first poll's reason, so this also shows the baseline was
 # taken before the first decision rather than letting it in on pressure alone.
-ok "held on the swap-in rate" "$(field "$(row h-1 held)" reason)" \
-  "5000 swap-ins/s, above the heavy-job limit of 500"
+# The stub counts by its own `date` and the hook times by another, a few
+# processes apart, so on a loaded host the two samples can be 2 stub-seconds and
+# 3 hook-seconds apart (3333/s, not 5000/s). The rate is checked by its words
+# and as well over the limit, not to the page.
+H1_REASON="$(field "$(row h-1 held)" reason)"
+ok "held on the swap-in rate" "${H1_REASON#* }" "swap-ins/s, above the heavy-job limit of 500"
+H1_RATE="${H1_REASON%% *}"
+case "$H1_RATE" in
+  '' | *[!0-9]*) H1_OVER="$H1_RATE" ;;
+  *) if [ "$H1_RATE" -ge 1000 ]; then H1_OVER=over; else H1_OVER="$H1_RATE"; fi ;;
+esac
+ok "...at a rate well over the limit" "$H1_OVER" "over"
 memory_stub 1 still
 wait_for "1" "events admitted" 15
 ok "admitted once paging stops" "$(field "$(row h-1 admitted)" lane)" "heavy"
