@@ -151,6 +151,38 @@ minimum hold), every parked runner comes back as before. The decision's
 `release` block shows the slots left and which runner each slot is for.
 `FLEET_TIERS_PARK=0` restores the old rule.
 
+### Two lanes, when the hook enforces them
+
+With `FLEET_ADMIT_LANES=enforce` the hook meters `heavy` and `light` jobs on
+their own caps (`FLEET_ADMIT_HEAVY_MAX_CONCURRENT`,
+`FLEET_ADMIT_LIGHT_MAX_CONCURRENT`) under `FLEET_ADMIT_TOTAL_MAX_CONCURRENT`, and
+the controller meters the same lanes instead of one build lane at
+`FLEET_ADMIT_MAX_CONCURRENT`. It reads them from `fleet.env` on every step, as
+the hook does.
+
+- Each Worker on the primary counts in its job's lane: the lane the hook
+  logged for that run, else GitHub's job on that runner put through the hook's
+  order (`lib/job-class.js` `admitLaneOf`: exact heavy pin, exact light pin,
+  heavy wildcard, light wildcard, history), else heavy. A Simulator runner's
+  job is heavy. The total counts each lane's Workers up to its cap, since a
+  held job has no slot in the hook.
+- A queued run is released into the lane of its queued jobs, only while that
+  lane and the total have a free slot. Light runs keep moving while the heavy
+  lane is full.
+- An idle runner sheds while either lane is at cap, because GitHub may hand it
+  a job of either kind; a runner kept online for a queued light run is not
+  parked.
+- GitHub still hands a released runner any job its labels fit, so a runner
+  released for a light run can take a heavy one. It is then counted heavy from
+  the next step, no further heavy run is released, and that one job waits in
+  the hook as it would have before. Each release is one runner for one run, so
+  this costs at most one held job per release.
+
+On 12-02 the single lane read forge 10/8 (six heavy jobs held), released
+nothing, and kept 65 of 75 runners parked while the light lane sat empty and
+48 runs queued. `FLEET_TIERS_BUILD_CAP`, when set, still overrides: the
+controller then meters one build lane at that cap.
+
 What parking cannot close: a job GitHub hands a runner in the seconds before
 its drain lands, or during the `FLEET_TIERS_SELF_DRAIN_AFTER_S` wait before a
 lane starts shedding, is still held in the hook. When such a hold ends in a

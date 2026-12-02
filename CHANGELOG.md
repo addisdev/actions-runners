@@ -35,6 +35,56 @@ version numbers (`v0.1.0`, `v0.1.1`, etc.).
   removes the script. ultra's `caches/8.14.5/transforms` held 198,000 entries
   (21 GB), 79,000 of them created on one day. Checked on Gradle 8.14.5 and
   9.8.2.
+- **Short jobs first in the heavy line (`FLEET_ADMIT_ORDER`).** With lanes
+  enforced, the next heavy slot can go to the waiting job with the shortest
+  median run from `/api/job-class` (too few runs counts as long), instead of
+  the oldest. A job that has waited `FLEET_ADMIT_ORDER_AGE_S` (600 s) goes
+  back to arrival order ahead of the rest, and a priority PR still goes first.
+  `off` by default; `observe` keeps arrival order and logs on each heavy
+  admission which job the order would have picked (`order_*` fields), so its
+  effect can be read before `enforce` (CI speed plan S4).
+
+### Changed
+
+- **A light lane pin by name beats a heavy wildcard.** `admit_classify` now
+  checks exact `repo:job` entries (no `*`, `?` or `[`) before wildcards:
+  exact heavy, exact light, wildcard heavy, wildcard light, then the
+  dashboard's history. Until now the heavy list (`*:test`, `*:e2e`,
+  `*:release*`) won outright, so light pins such as `waiting-board:test`,
+  `kitproof:e2e` or `jerv:release-event` did nothing and those 30-second jobs
+  queued for a heavy slot. Two exact entries for the same job still go heavy
+  first (CI speed plan S1).
+
+### Added
+
+- **Nightly suites start at night.** `scripts/nightly-dispatch.sh`, a
+  LaunchAgent every 10 minutes, starts each entry of the host's
+  `nightly-dispatch.tsv` with `gh workflow run` in its slot between 00:30 and
+  04:00 Eastern, at most three heavy ones at a time, after the kit's idle rule
+  (skip a branch that has not moved in 26 h). GitHub had been firing this
+  account's crons about eight hours late, so every "nightly" ran in the
+  working day. The crons stay. fleetd opens a `nightly-dispatch` alert when an
+  entry was not dispatched or its run had not started two hours later
+  (`GET /api/nightly`). CI speed plan S2.
+
+- **A weekly check that lane pins have not rotted.** fleetd reads the slot log
+  once a week (last 14 days) and opens one alert row, `lane-pins`, listing
+  every job admitted to the heavy lane whose 90th-percentile run is under 90 s
+  over at least 20 runs (the `repo:job` to add to
+  `FLEET_ADMIT_LIGHT_PATTERNS`) and every light-lane job whose median run is
+  over 3 minutes (the pattern to remove, or the job to pin heavy).
+  `cockpit speed` prints the same list. No GitHub call. CI speed plan S1.
+
+- **`cockpit speed`: the CI speed plan's measures in one command.** Heavy-lane
+  slot-hours, hours waited and wait p90 (slot log, duplicates removed),
+  scheduled job-hours that start 08:00–20:00 Eastern, job-hours on pushes to a
+  default branch and release runs from tag pushes, each beside its target, with
+  the lanes split by host and trigger. Served by `GET /api/speed` (no GitHub
+  call). CI speed plan S3.
+- **The slot log records what started each job.** The hooks add `gh_event`
+  (`GITHUB_EVENT_NAME`: pull_request, push, schedule, workflow_dispatch, ...)
+  to every admission line, stored in `admission_events.gh_event`, so slot-hours
+  split by trigger.
 
 - **A runner label that names an Xcode must be true.** `xcode-<major>` and
   `xcode-<major>.<minor>` must match the Xcode a job on that runner gets: the
@@ -52,6 +102,55 @@ version numbers (`v0.1.0`, `v0.1.1`, etc.).
   27.2 selected (Apple SDK floor plan, X6).
 
 ### Fixed
+
+- **`test_outcomes` grows again.** It had no row since 2026-10-24, the day the
+  products' web apps moved into one repo each: the kit's `web-e2e` now runs
+  from `app_dir: web/app`, and `job-completed.sh` looked for the Playwright
+  report only in `app/` and the checkout's root. It now finds
+  `test-results/results.json` and `playwright-report/results.json` up to five
+  levels down (skipping `node_modules`, `.git` and build trees), skips a report
+  older than the job's slot, and runs on every way out of the hook, so a host
+  with admission off records its tests too. Since the coordinator moved to
+  forge (11-24) a run on any other host spooled to that host's own file, which
+  nothing read: the agent now ships the spool's new lines on its heartbeat, the
+  way it ships admission lines, and fleetd inserts them and acknowledges by
+  count (`testOutcomesAccepted`).
+- **The swap-in rate test no longer flakes under load.** "held on the swap-in
+  rate" expected exactly 5000/s, but its `vm_stat` stub counts by one `date`
+  and the hook times by another, so on a loaded host the two samples can be
+  a second apart on one clock and not the other (3333 to 6000/s seen). It now
+  checks the reason's words and a rate of at least twice the limit.
+- **The priority test no longer flakes.** `hooks/tests/run.sh` "...and so does
+  the next one" waited for two `hold-reason` lines. When h-2's second poll came
+  before h-p's priority mark it first logged, rightly, that it waited behind
+  h-1, so the second line could be h-1's priority line with h-2's still to
+  come. The test now waits for each waiter's newest reason.
+
+- **A signing runner is its own role, not configuration drift.** `apple-release`
+  (the build hosts' signing runners) and `release` (the Launch Kit's default
+  `runs_on`) are now role labels beside `ci` and `ui-web`. From about 21:43Z on
+  12-01 forge-homelake-release [apple-release,xcode-27] was grouped with
+  forge-homelake [handoff,homelake] and raised a false label-mismatch for
+  addisdev/homelake. Sizing, the duplicate action and the queue cause read the
+  same roles, so a signing runner no longer counts as capacity for CI jobs.
+  Tiers still sheds signing runners with the build lane: their jobs are heavy
+  (`*:release*`), so a full lane would hold them in the hook anyway.
+- `scripts/nightly-dispatch.sh` and its test are executable.
+- **Wide runs are stored whole.** The collector asked GitHub for one page of a
+  run's jobs at the default 30, so a run of more jobs (an agents kit change is
+  about 47) was cut off and its repo undercounted. It now asks for 100 a page
+  and follows every page; a run of up to 100 jobs is still one call.
+- **Every job keeps its setup steps.** "Set up runner" (where the admission
+  hook holds a job) and "Set up job" are stored from the job lists the
+  collector already fetches, at no extra call, so a job's work and its wait can
+  be told apart. Before, `steps` had them for about 3% of jobs.
+- **Slot totals no longer count the 2026-11 duplicates twice.** Until 11-25 the
+  slot log wrote every event twice. A view, `admission_events_dedup`, keeps the
+  first of any pair with the same event, repo, job, run and runner within 5 s;
+  the admission summary, the job-class samples, the day timeline and
+  `cockpit speed` read it. No row is deleted.
+- **The day timeline's "held today" summed every wait ever logged.** It
+  compared millisecond timestamps with midnight in seconds.
 
 - **`health.sh --repair` no longer stops runners that are running a job.**
   GitHub's runner list showed every live runner on forge and ultra offline at

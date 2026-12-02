@@ -314,7 +314,9 @@ if [ "$_runner_count" -gt 1 ] && [ -d "$HOME/Library/Caches/ms-playwright" ]; th
 fi
 
 _pw_stale=0 _pw_locks=0
-for c in "${_pw_caches[@]}"; do
+# ${arr[@]+...}: macOS's bash 3.2 calls an empty array unbound under set -u,
+# and a host with no browser cache yet has none.
+for c in ${_pw_caches[@]+"${_pw_caches[@]}"}; do
   [ -d "$c" ] || continue
   while IFS= read -r lock; do
     [ -n "$lock" ] || continue

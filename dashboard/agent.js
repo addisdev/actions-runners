@@ -78,6 +78,12 @@ const CONFIG = {
     ?? join(process.env.FLEET_ROOT ?? join(os.homedir(), 'actions-runners'), 'dashboard', 'logs', 'admission.ndjson'),
   admissionOffsetFile: process.env.FLEET_AGENT_ADMISSION_OFFSET_FILE
     ?? join(HERE, '.fleet-agent-admission-offset'),
+  // The Playwright outcomes this host's job hooks spool (hooks/job-completed.sh),
+  // shipped the same way: the coordinator's daemon reads only its own spool.
+  testOutcomesSpool: process.env.FLEET_TEST_OUTCOMES_SPOOL
+    ?? join(process.env.FLEET_ROOT ?? join(os.homedir(), 'actions-runners'), '.playwright-outcomes.ndjson'),
+  testOutcomesOffsetFile: process.env.FLEET_AGENT_TEST_OUTCOMES_OFFSET_FILE
+    ?? join(HERE, '.fleet-agent-test-outcomes-offset'),
   // hooks/shm-reap.sh's log. Summarised into the vitals (lib/shm.js), not
   // shipped line by line: the coordinator needs counts, not rows.
   shmLog: process.env.FLEET_SHM_LOG
@@ -690,6 +696,23 @@ async function heartbeat() {
     pending = null;
   }
 
+  // Test outcomes ride along too, smaller per beat so the two together stay
+  // well inside the coordinator's 512 KB heartbeat limit. First start reads
+  // from the end of the spool: what is already there went to the database of
+  // whichever host was the coordinator when it was written.
+  let outcomes = null;
+  try {
+    outcomes = readPending(
+      CONFIG.testOutcomesSpool,
+      loadOffset(CONFIG.testOutcomesOffsetFile, CONFIG.testOutcomesSpool),
+      { maxLines: 300, maxBytes: 96 * 1024 },
+    );
+    if (outcomes.lines.length) payload.testOutcomeLines = outcomes.lines;
+  } catch (err) {
+    warn('test outcomes spool:', err.message);
+    outcomes = null;
+  }
+
   try {
     const { res, base } = await postToCoordinator('/api/host/heartbeat', payload);
     lastHeartbeatOkAt = Date.now();
@@ -709,6 +732,13 @@ async function heartbeat() {
         saveOffset(CONFIG.admissionOffsetFile, advance(pending, body.admissionAccepted));
       } catch (err) {
         warn('admission offset:', err.message);
+      }
+    }
+    if (outcomes && typeof body.testOutcomesAccepted === 'number') {
+      try {
+        saveOffset(CONFIG.testOutcomesOffsetFile, advance(outcomes, body.testOutcomesAccepted));
+      } catch (err) {
+        warn('test outcomes offset:', err.message);
       }
     }
     const commands = Array.isArray(body.commands) ? body.commands : [];

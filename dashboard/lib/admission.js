@@ -30,6 +30,9 @@ export const ADMISSION_EVENTS = ['admitted', 'held', 'timeout', 'released', 'wou
 // event that ends the wait.
 export const WAITING_EVENTS = ['held', 'continued-hold', 'hold-reason', 'promoted'];
 
+// A runner whose newest event is one of these is running the job it admitted.
+export const RUNNING_EVENTS = ['admitted', 'timeout', 'observed', 'would-hold'];
+
 // One NDJSON line from hooks/ → the row's values, or null for a line that is
 // not an object. Shared by the local file ingest and lines an agent host ships
 // in its heartbeat, so both hosts' events are read identically.
@@ -71,6 +74,8 @@ function rowFrom(line) {
     // Priority lane, present only on lines of a job with priority.
     e.priority || null,
     e.pr != null && e.pr !== '' ? String(e.pr) : null,
+    // The workflow's trigger (GITHUB_EVENT_NAME), on lines from hooks that send it.
+    e.gh_event || null,
   ];
 }
 
@@ -90,8 +95,8 @@ export function createAdmission({ db, logPath, warn = () => {}, hostId = null })
                                   lanes, lane, lane_source, heavy_busy, light_busy,
                                   heavy_limit, light_limit, total_limit,
                                   lane_would_hold, lane_wait_s, lane_reason,
-                                  priority, pr, host_id)
-    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`);
+                                  priority, pr, gh_event, host_id)
+    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`);
   // Rows from before host_id existed were all written by this host's hooks.
   if (hostId) {
     try {
@@ -110,7 +115,7 @@ export function createAdmission({ db, logPath, warn = () => {}, hostId = null })
     // live rather than after the fact, because an unexplained pause before a
     // job's first step is otherwise invisible.
     latestPerRunner: db.prepare(`
-      SELECT runner, repo, event, ts, reason, busy, limit_n, host_id, lane, lanes,
+      SELECT runner, repo, run_id, event, ts, reason, busy, limit_n, host_id, lane, lanes,
              lane_would_hold, lane_reason, waited_s, priority, pr
       FROM admission_events
       WHERE id IN (
@@ -118,7 +123,7 @@ export function createAdmission({ db, logPath, warn = () => {}, hostId = null })
       )`),
     countsSince: db.prepare(`
       SELECT event, COUNT(*) AS n, SUM(COALESCE(waited_s, 0)) AS waited
-      FROM admission_events WHERE ts >= ? GROUP BY event`),
+      FROM admission_events_dedup WHERE ts >= ? GROUP BY event`),
     recent: db.prepare(`
       SELECT ts, event, mode, runner, repo, job, waited_s, ran_s, busy, limit_n,
              owner_kind, owner_pid, reason, host_id,
@@ -134,7 +139,7 @@ export function createAdmission({ db, logPath, warn = () => {}, hostId = null })
       SELECT event, lane, lane_would_hold AS would, COUNT(*) AS n,
              SUM(COALESCE(waited_s, 0)) AS waited, SUM(COALESCE(lane_wait_s, 0)) AS lane_waited,
              SUM(CASE WHEN lane_wait_s IS NOT NULL THEN 1 ELSE 0 END) AS lane_wait_n
-      FROM admission_events WHERE ts >= @since AND lanes IS NOT NULL AND ${LOCAL}
+      FROM admission_events_dedup WHERE ts >= @since AND lanes IS NOT NULL AND ${LOCAL}
       GROUP BY event, lane, lane_would_hold`),
     // Restricted to rows that actually carry a mode. Reporting the newest row
     // unconditionally would let one event written without one — an older hook,
@@ -182,7 +187,7 @@ export function createAdmission({ db, logPath, warn = () => {}, hostId = null })
     const waiting = { heavy: 0, light: 0, simulator: 0 };
     for (const r of latest) {
       if (!isLocal(r) || !r.lane || !(r.lane in running)) continue;
-      if (['admitted', 'timeout', 'observed', 'would-hold'].includes(r.event)) running[r.lane] += 1;
+      if (RUNNING_EVENTS.includes(r.event)) running[r.lane] += 1;
       else if (WAITING_EVENTS.includes(r.event)) waiting[r.lane] += 1;
     }
     const day = {
@@ -353,6 +358,22 @@ export function createAdmission({ db, logPath, warn = () => {}, hostId = null })
         waiting,
         byHost,
       };
+    },
+
+    /**
+     * The lane the hook put each runner's current job in, for the standby
+     * tiers (lib/tiers.js): runner name → { lane, run }, from the runner's
+     * newest line while that line says its job is running or waiting.
+     * @param {string|null} [host] - the host's id; this host's own rows by default
+     */
+    currentLanes(host = hostId) {
+      const out = new Map();
+      for (const r of stmt.latestPerRunner.all()) {
+        if ((r.host_id ?? hostId) !== host || !r.lane) continue;
+        if (!RUNNING_EVENTS.includes(r.event) && !WAITING_EVENTS.includes(r.event)) continue;
+        out.set(r.runner, { lane: r.lane, run: r.run_id ?? null });
+      }
+      return out;
     },
 
     recent(limit = 60) {

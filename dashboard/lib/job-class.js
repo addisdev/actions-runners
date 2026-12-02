@@ -41,7 +41,7 @@ export function createJobClass({ db, now = () => Date.now(), shortJobS = () => D
   const cfg = { ...DEFAULTS, ...opts };
   const stmt = {
     released: db.prepare(`
-      SELECT ran_s FROM admission_events
+      SELECT ran_s FROM admission_events_dedup
       WHERE event = 'released' AND repo = ? AND job = ? AND ts >= ? AND ran_s IS NOT NULL
       ORDER BY ts DESC LIMIT ?`),
     jobs: db.prepare(`
@@ -94,4 +94,107 @@ export function createJobClass({ db, now = () => Date.now(), shortJobS = () => D
       return value;
     },
   };
+}
+
+// ---- the hook's lane order, for jobs the hook has not seen yet ---------------
+//
+// hooks/common.sh admit_classify_lane puts a job in a lane in this order: a
+// Simulator runner's job is `simulator`; then an exact FLEET_ADMIT_HEAVY_PATTERNS
+// entry, an exact FLEET_ADMIT_LIGHT_PATTERNS entry, a heavy wildcard, a light
+// wildcard; then the history above (lookup), where `unknown` and no answer are
+// both heavy. The standby-tiers controller (lib/tiers.js) has to know a QUEUED
+// job's lane before any hook runs, to release a parked runner only into a lane
+// with room, so the same order is kept here. The Simulator rule is the
+// controller's own: it depends on the runner, which GitHub has not picked yet.
+//
+// The hook matches `owner/repo:GITHUB_JOB` and `repo:GITHUB_JOB`, where
+// GITHUB_JOB is the job's YAML id. GitHub's job list carries the display name
+// instead, so admitJobId() reads the id out of it the way it is usually built:
+// the last " / " part of a reusable workflow's name, without a matrix's
+// " (a, b)". A job with its own `name:` keeps that name, matches no pattern,
+// and falls to its history, which lookup() matches on the display name too.
+
+/** FLEET_ADMIT_HEAVY_PATTERNS and FLEET_ADMIT_LIGHT_PATTERNS, split as the hook splits them. */
+export function admitLaneSettings(env = {}) {
+  const list = (v) => String(v ?? '').split(/[,\s]+/).filter(Boolean);
+  return {
+    heavyPatterns: list(env.FLEET_ADMIT_HEAVY_PATTERNS),
+    lightPatterns: list(env.FLEET_ADMIT_LIGHT_PATTERNS),
+  };
+}
+
+// A shell `case` pattern: `*`, `?` and bracket expressions, the rest literal.
+function shellGlob(pattern) {
+  let re = '';
+  for (let i = 0; i < pattern.length; i += 1) {
+    const c = pattern[i];
+    if (c === '*') re += '.*';
+    else if (c === '?') re += '.';
+    else if (c === '[') {
+      const end = pattern.indexOf(']', i + 2);
+      if (end < 0) {
+        re += '\\[';
+        continue;
+      }
+      let body = pattern.slice(i + 1, end);
+      if (body.startsWith('!')) body = `^${body.slice(1)}`;
+      re += `[${body.replace(/\\/g, '\\\\')}]`;
+      i = end;
+    } else re += c.replace(/[.+^${}()|\\/]/g, '\\$&');
+  }
+  return new RegExp(`^${re}$`);
+}
+
+const WILD = /[*?[]/;
+
+/** hooks/common.sh admit_job_matches: `which` is 'exact' or 'wild'. */
+export function admitJobMatches(patterns, which, repo, job) {
+  const full = `${repo}:${job}`;
+  const short = `${String(repo).split('/').pop()}:${job}`;
+  return (patterns ?? []).some((p) => {
+    if ((which === 'exact') === WILD.test(p)) return false;
+    let re;
+    try {
+      re = shellGlob(p);
+    } catch {
+      return false;
+    }
+    return re.test(full) || re.test(short);
+  });
+}
+
+/** The YAML job id a display name most likely carries. */
+export function admitJobId(name) {
+  const last = String(name ?? '').split(' / ').pop().trim();
+  return last.replace(/\s+\([^()]*\)$/, '').trim();
+}
+
+/**
+ * The lane the hook would give this job, short of the Simulator rule.
+ * @param {object} o
+ * @param {string} o.repo   - owner/name
+ * @param {string} o.job    - GitHub's job name (display name)
+ * @param {string[]} o.heavyPatterns
+ * @param {string[]} o.lightPatterns
+ * @param {(repo: string, job: string) => (string|null)} [o.history] - the class
+ *   lookup() gives ('light', 'heavy', 'unknown'), or null for no answer
+ * @returns {{ lane: 'heavy'|'light', source: string }}
+ */
+export function admitLaneOf({ repo, job, heavyPatterns = [], lightPatterns = [], history = null }) {
+  const id = admitJobId(job);
+  if (admitJobMatches(heavyPatterns, 'exact', repo, id)) return { lane: 'heavy', source: 'pattern' };
+  if (admitJobMatches(lightPatterns, 'exact', repo, id)) return { lane: 'light', source: 'pattern' };
+  if (admitJobMatches(heavyPatterns, 'wild', repo, id)) return { lane: 'heavy', source: 'pattern' };
+  if (admitJobMatches(lightPatterns, 'wild', repo, id)) return { lane: 'light', source: 'pattern' };
+  let cls = null;
+  try {
+    // Without the matrix suffix: lookup() takes the id from the last " / "
+    // part itself and also matches the display name in the jobs table.
+    cls = history ? history(repo, String(job ?? '').replace(/\s+\([^()]*\)$/, '').trim()) : null;
+  } catch {
+    cls = null;
+  }
+  if (cls === 'light') return { lane: 'light', source: 'history' };
+  if (cls === 'heavy') return { lane: 'heavy', source: 'history' };
+  return { lane: 'heavy', source: cls === 'unknown' ? 'unknown' : 'fallback' };
 }

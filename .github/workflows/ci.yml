@@ -162,6 +162,8 @@ jobs:
         run: bash scripts/test-ps-shim.sh
       - name: Build box bootstrap (dry run)
         run: bash scripts/test-bootstrap.sh
+      - name: Nightly dispatcher — slots, idle rule, retries, missed nights
+        run: bash scripts/test-nightly-dispatch.sh
 
   # ---------------------------------------------------------------------------
   # Offline release check (no network, checks tracked files for private data)
@@ -206,7 +208,8 @@ jobs:
           echo "ok: no CRLF line endings found"
 
   # ---------------------------------------------------------------------------
-  # macOS preflight smoke test — verify node >= 22.5 check works
+  # macOS preflight smoke test: preflight.sh runs to the end without a shell
+  # error, and its node >= 22.5 check passes on Node 22 and fails on 22.4.
   # ---------------------------------------------------------------------------
   preflight-smoke:
     name: Preflight smoke test (macOS)
@@ -218,14 +221,54 @@ jobs:
         with:
           node-version: '22'
 
-      - name: Run preflight --explain (should succeed on GitHub-hosted mac)
-        # Use --all to check everything rather than reading workflow history
-        # (there is no fleet.db on a fresh CI runner).
-        # On GitHub-hosted macOS there is no gh auth and no Homebrew at
-        # /opt/homebrew — we just verify preflight runs without crashing.
+      - name: preflight --explain, a bad argument, and --all run to the end
+        # --all checks everything rather than reading workflow history (there
+        # is no fleet.db on a fresh CI runner). A GitHub-hosted Mac has no gh
+        # login and no Docker daemon, so --all reports misses and exits 1
+        # there: which checks miss is the host's business and is not asserted.
+        # What is asserted: the script reaches its summary line with no shell
+        # error and exits 0 or 1 (2 is a bad argument, anything else a crash),
+        # and the node >= 22.5.0 check passes on this Node 22.
+        shell: bash
         run: |
-          ./preflight.sh --all 2>&1 || true
-          echo "Exit code: $? (non-zero is expected without full prerequisites)"
+          set -uo pipefail
+          fail() { echo "::error::$*"; exit 1; }
+          ./preflight.sh --explain > "$RUNNER_TEMP/explain.out" || fail "preflight --explain exited $?"
+          grep -q '^source: ' "$RUNNER_TEMP/explain.out" || fail "preflight --explain printed no source line"
+          rc=0; ./preflight.sh --bogus 2>/dev/null || rc=$?
+          [ "$rc" = 2 ] || fail "an unknown argument exited $rc, expected 2"
+          rc=0; ./preflight.sh --all > "$RUNNER_TEMP/all.out" 2> "$RUNNER_TEMP/all.err" || rc=$?
+          cat "$RUNNER_TEMP/all.out" "$RUNNER_TEMP/all.err"
+          echo "preflight --all exited $rc (1 is expected on a GitHub-hosted Mac: no gh login, no Docker daemon)"
+          case "$rc" in 0|1) ;; *) fail "preflight --all exited $rc: a crash, not a miss" ;; esac
+          if grep -E 'preflight\.sh: line [0-9]+:|unbound variable|syntax error' "$RUNNER_TEMP/all.err"; then
+            fail "shell error in preflight --all"
+          fi
+          grep -Eq '^(all checks passed|one or more prerequisites missing)' "$RUNNER_TEMP/all.out" \
+            || fail "preflight --all stopped before its summary line"
+          grep -Eq 'ok.*node v2[2-9]\.[0-9]+\.[0-9]+ \(>= 22\.5\.0 required\)' "$RUNNER_TEMP/all.out" \
+            || fail "the node >= 22.5.0 check did not pass on Node 22"
+
+      - name: The node check fails on a Node older than 22.5
+        # A stand-in `node` that reports v22.4.0 and fails the version test,
+        # first on PATH: preflight must call it too old and exit 1.
+        shell: bash
+        run: |
+          set -uo pipefail
+          fail() { echo "::error::$*"; exit 1; }
+          shim="$RUNNER_TEMP/old-node"; mkdir -p "$shim"
+          cat > "$shim/node" <<'EOF'
+          #!/bin/sh
+          case "$1" in
+            -v) echo v22.4.0 ;;
+            -e) case "$2" in *process.version*) exit 1 ;; *) exit 0 ;; esac ;;
+          esac
+          EOF
+          chmod +x "$shim/node"
+          rc=0; PATH="$shim:$PATH" ./preflight.sh --all > "$RUNNER_TEMP/old.out" 2>&1 || rc=$?
+          grep -E 'node v22\.4\.0' "$RUNNER_TEMP/old.out" || echo "(preflight printed no node v22.4.0 line)"
+          [ "$rc" = 1 ] || fail "preflight --all exited $rc with node v22.4.0, expected 1"
+          grep -q 'node v22\.4\.0 is too old' "$RUNNER_TEMP/old.out" || fail "node v22.4.0 was not reported too old"
 
   # ---------------------------------------------------------------------------
   # Fleet Cockpit — the macOS menu bar client. Core tests with SwiftPM alone;

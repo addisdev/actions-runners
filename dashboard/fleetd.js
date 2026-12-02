@@ -37,8 +37,12 @@ import { RunSettler } from './lib/settle.js';
 import { createPrSweep, SWEEP_ACTION, SWEEP_DRY_ACTION } from './lib/pr-sweep.js';
 import { RunStatus } from './lib/run-status.js';
 import { JobPriority } from './lib/priority.js';
-import { createJobClass } from './lib/job-class.js';
+import { createJobClass, admitLaneSettings, admitLaneOf } from './lib/job-class.js';
 import { loadByBusy } from './lib/load-table.js';
+import { StepRecorder } from './lib/steps.js';
+import { speedMeasures } from './lib/speed.js';
+import { createLanePinCheck, lanePinAlert } from './lib/lane-pins.js';
+import { nightlyReport } from './lib/nightly.js';
 import { analytics, repoDetail } from './lib/analytics.js';
 import { buildActions, ActionError, ACTION_ARGS } from './lib/actions.js';
 import { handleApi, ApiError, API_PREFIX } from './lib/api.js';
@@ -79,7 +83,7 @@ import {
 } from './lib/forecast.js';
 import { planPrewarm } from './lib/prewarm.js';
 import { createAdmission } from './lib/admission.js';
-import { ingestTestOutcomes } from './lib/test-results.js';
+import { ingestTestOutcomes, ingestShippedOutcomes } from './lib/test-results.js';
 import { annotateActiveFromDb } from './lib/long-running.js';
 import { renderPrometheusMetrics } from './lib/metrics.js';
 import { classifyAnnotations, classifyCancelled, heldSeconds, HOLD_BLAME_MIN_S } from './lib/failures.js';
@@ -93,8 +97,8 @@ import { createDiskForecaster } from './lib/disk-forecast.js';
 import { checkPosture } from './lib/posture.js';
 import { timeline } from './lib/timeline.js';
 import { TickGuard, stage } from './lib/tick-guard.js';
-import { decideTiers, tiersConfigFromEnv, primaryRungs, DRAIN_OWNER } from './lib/tiers.js';
-import { admissionSettings, admissionBlocker } from './lib/admit-gate.js';
+import { decideTiers, tiersConfigFromEnv, tiersLaneCaps, primaryRungs, DRAIN_OWNER } from './lib/tiers.js';
+import { admissionSettings, admissionBlocker, parseEnvFile } from './lib/admit-gate.js';
 import { switchOffImpact, drainsToReassert, reassertArgs, markerStillHeld } from './lib/host-switch.js';
 import { handleArtifacts, ARTIFACTS_PREFIX } from './lib/artifacts.js';
 import { runBillingGuard, guardDue, guardAccount, statusEntry } from './lib/billing-guard.js';
@@ -179,6 +183,10 @@ const CONFIG = {
   // a second daemon run for testing must not ingest into the real database from
   // the real log.
   admissionLog: process.env.FLEET_ADMISSION_LOG ?? join(HERE, 'logs', 'admission.ndjson'),
+  // The nightly dispatcher (scripts/nightly-dispatch.sh): its manifest and log.
+  nightlyManifest: process.env.FLEET_NIGHTLY_MANIFEST
+    ?? join(process.env.FLEET_ROOT ?? join(os.homedir(), 'actions-runners'), 'nightly-dispatch.tsv'),
+  nightlyLog: process.env.FLEET_NIGHTLY_LOG ?? join(HERE, 'logs', 'nightly-dispatch.ndjson'),
   // hooks/shm-reap.sh's log of orphaned shared memory it removed (lib/shm.js).
   shmLog: process.env.FLEET_SHM_LOG ?? join(HERE, 'logs', 'shm.ndjson'),
   testOutcomesSpool: process.env.FLEET_TEST_OUTCOMES_SPOOL ?? join(HERE, '..', '.playwright-outcomes.ndjson'),
@@ -412,6 +420,29 @@ const ACTIONS = buildActions({
     (result.ok ? log : warn)(`orphan recovery: ${result.command}: ${result.output}`);
   },
 });
+// Lane pins that rotted (lib/lane-pins.js): checked once a week from the slot log.
+const lanePins = createLanePinCheck({ db, warn });
+
+const nightly = (now = Date.now()) => nightlyReport({
+  manifestPath: CONFIG.nightlyManifest, logPath: CONFIG.nightlyLog, db, now,
+});
+
+function periodicAlerts(now = Date.now()) {
+  const out = [];
+  try {
+    out.push(...nightly(now).alerts);
+  } catch (err) {
+    warn('nightly dispatch report:', err.message);
+  }
+  try {
+    const pins = lanePinAlert(lanePins.current(now));
+    if (pins) out.push(pins);
+  } catch (err) {
+    warn('lane pins:', err.message);
+  }
+  return out;
+}
+
 const alerts = CONFIG.alertsEnabled
   ? new Alerts({
     db,
@@ -749,6 +780,8 @@ const API_CONTEXT = {
 
 // ---------------------------------------------------------------- persistence
 
+const stepRecorder = new StepRecorder(db);
+
 const stmt = {
   upsertRun: db.prepare(`
     INSERT INTO runs (id, repo, workflow_id, workflow_name, run_number, event, status,
@@ -907,7 +940,13 @@ function persistRun(run) {
     run.prNumber ?? null, run.actor ?? null, run.headCommitMsg ?? null);
 }
 
-function persistJob(job) {
+// `steps` is the job's step list as GitHub sent it, where the caller has it:
+// its setup steps are kept so a job's admission wait can be told from its work
+// (lib/steps.js). Costs no call: every job list already carries them.
+function persistJob(job, steps = null) {
+  if (steps) {
+    try { stepRecorder.record(job.id, steps); } catch (err) { warn('steps:', err.message); }
+  }
   stmt.upsertJob.run(job.id, job.runId, job.repo, job.name ?? null, job.status ?? null,
     job.conclusion ?? null, job.createdAt ?? null, job.startedAt ?? null, job.completedAt ?? null,
     job.runnerName, job.runnerId, JSON.stringify(job.labels ?? []), job.queuedMs, job.durationMs,
@@ -1971,7 +2010,7 @@ async function classifyRecentFailures(runs, maxCalls = 4) {
       try {
         const jobs = await gh.jobsForRun(run.repo, run.id);
         calls++;
-        for (const raw of jobs) persistJob(shapeJob(run.repo, raw));
+        for (const raw of jobs) persistJob(shapeJob(run.repo, raw), raw.steps);
       } catch (err) {
         warn(`fast failure jobs ${run.repo}#${run.id}:`, err.message);
         continue;
@@ -2010,7 +2049,7 @@ async function classifyRecentFailures(runs, maxCalls = 4) {
       try {
         const jobs = await gh.jobsForRun(run.repo, run.id);
         calls++;
-        for (const raw of jobs) persistJob(shapeJob(run.repo, raw));
+        for (const raw of jobs) persistJob(shapeJob(run.repo, raw), raw.steps);
       } catch (err) {
         warn(`fast held jobs ${run.repo}#${run.id}:`, err.message);
         continue;
@@ -2244,7 +2283,7 @@ async function fastTick(progress = null) {
         stepsByRun.set(run.id, { repo: run.repo, runId: run.id, jobs: raw.map(trimJob) });
         const jobs = raw.map((j) => shapeJob(run.repo, j));
         run.jobs = jobs;
-        for (const j of jobs) persistJob(j);
+        jobs.forEach((j, i) => persistJob(j, raw[i].steps));
         const claimed = jobs.find((j) => j.runnerName);
         run.runnerName = claimed?.runnerName ?? null;
         run.onThisHost = jobs.some((j) => runners.some((r) => r.name === j.runnerName));
@@ -2613,6 +2652,9 @@ async function fastTick(progress = null) {
   }
   publish();
 
+  // Checks on their own clock, raised as alert rows (lib/alerts.js).
+  snapshot.periodicAlerts = periodicAlerts(started);
+
   if (alerts) {
     if (CONFIG.databaseUrl) {
       try {
@@ -2671,13 +2713,61 @@ async function runTiers(snap, localRunners, now) {
       }
       : { id, name: id, lastHeartbeat: null, memPressure: null, off: false, cannotAdmit: null };
   });
+  // The hook's lanes (FLEET_ADMIT_LANES and their caps and patterns) are read
+  // from fleet.env on every step, as the hook reads them for every job: they
+  // are not in the plist. A remote primary's are taken to be the same.
+  let fleetEnv = {};
+  try { fleetEnv = parseEnvFile(readFileSync(join(CONFIG.root, 'fleet.env'), 'utf8')); } catch { /* none */ }
+  const laneEnv = { ...process.env, ...fleetEnv };
+  const laneCaps = tiersLaneCaps(laneEnv);
+  const config = laneCaps ? { ...TIERS, caps: { ...TIERS.caps, ...laneCaps } } : TIERS;
+  const lanePatterns = admitLaneSettings(laneEnv);
+  const laneCache = new Map();
+  const laneOf = (repo, job) => {
+    const key = `${repo}\u0000${job}`;
+    if (!laneCache.has(key)) {
+      laneCache.set(key, admitLaneOf({
+        repo, job, ...lanePatterns,
+        history: (r, j) => jobClass.lookup({ repo: r, job: j }).class,
+      }).lane);
+    }
+    return laneCache.get(key);
+  };
+  // Each primary runner's current job: the hook's own lane for it while its
+  // newest line is about that run, else GitHub's job on that runner put
+  // through the hook's order, else none (heavy in tiers, as in the hook).
+  const hookLanes = laneCaps ? admission.currentLanes(primaryIsLocal ? undefined : primaryId) : new Map();
+  const jobOn = new Map();
+  const runsById = new Map();
+  for (const run of snap.active ?? []) {
+    runsById.set(run.id, run);
+    for (const j of run.jobs ?? []) {
+      if (j.runnerName && j.status !== 'completed') jobOn.set(j.runnerName, { repo: run.repo, name: j.name, runId: run.id });
+    }
+  }
+  const runnerLane = (r) => {
+    if (!laneCaps || r.hostId !== primaryId || !(r.workingLocally || r.ghBusy)) return null;
+    const hook = hookLanes.get(r.name);
+    const gh = jobOn.get(r.name);
+    if (hook && (!gh || !hook.run || String(hook.run) === String(gh.runId))) return hook.lane === 'light' ? 'light' : 'heavy';
+    return gh?.name ? laneOf(gh.repo, gh.name) : null;
+  };
+  // A queued run's lanes: those of its queued self-hosted jobs.
+  const queueLanes = (q) => {
+    if (!laneCaps) return null;
+    const jobs = (runsById.get(q.id)?.jobs ?? []).filter((j) => j.status === 'queued' && j.name);
+    const selfHosted = jobs.filter((j) => (j.labels ?? []).some((l) => String(l).toLowerCase() === 'self-hosted'));
+    const lanes = [...new Set((selfHosted.length ? selfHosted : jobs).map((j) => laneOf(q.repo, j.name)))];
+    return lanes.length ? lanes : null;
+  };
+
   // The coordinator's own hook reads its own fleet.env; so does this.
   const primaryAdmission = primaryIsLocal
     ? admissionBlocker(snap.host ?? {}, admissionSettings({ root: CONFIG.root }))
     : primaryHost?.admission?.blocked ?? null;
 
   const { state, decision } = decideTiers({
-    config: TIERS,
+    config,
     now,
     state: tiersState,
     primary: {
@@ -2705,9 +2795,11 @@ async function runTiers(snap, localRunners, now) {
       drainState: r.drainState ?? null,
       drainBy: r.drainBy ?? null,
       ephemeral: Boolean(r.ephemeral),
+      lane: runnerLane(r),
     })),
     queue: (snap.queue ?? []).map((q) => ({
       id: q.id, repo: q.repo, labels: q.labels ?? [], queuedSinceMs: q.queuedSinceMs ?? 0, cause: q.cause ?? null,
+      lanes: queueLanes(q),
     })),
   });
 
@@ -2723,7 +2815,9 @@ async function runTiers(snap, localRunners, now) {
     const what = decision.actions.length
       ? decision.actions.map((a) => `${a.action} ${a.name}`).join(', ')
       : 'no runner changes';
-    log(`tiers[${decision.mode}${act || !decision.actions.length ? '' : ', not applied'}]: overflow ${decision.overflow} — ${decision.reason}; ${what}`);
+    const laneLine = Object.entries(decision.lanes).map(([k, l]) => `${k} ${l.busy}/${l.cap}`).join(', ');
+    const released = decision.release ? Object.keys(decision.release.runners).length : 0;
+    log(`tiers[${decision.mode}${act || !decision.actions.length ? '' : ', not applied'}]: overflow ${decision.overflow} — ${decision.reason}; lanes ${laneLine || 'none'}; ${released} slotted; ${what}`);
     tiersSignature = signature;
   }
   if (transition && TIERS.mode !== 'off') {
@@ -3673,6 +3767,34 @@ const server = http.createServer(async (req, res) => {
     }
   }
 
+  // Tonight's nightly dispatches and their runs (lib/nightly.js).
+  if (url.pathname === '/api/nightly') {
+    try {
+      return json(res, nightly());
+    } catch (err) {
+      warn('nightly api:', err.message);
+      return json(res, { error: err.message }, 500);
+    }
+  }
+
+  // The CI speed plan's measures over a window (lib/speed.js): `cockpit speed`.
+  if (url.pathname === '/api/speed') {
+    try {
+      const until = url.searchParams.get('until');
+      const pins = url.searchParams.get('refresh') === '1' ? lanePins.refresh() : lanePins.current();
+      return json(res, {
+        ...speedMeasures(db, {
+          days: url.searchParams.get('days') ?? 14,
+          until: until ? (Date.parse(until) || Number(until) || Date.now()) : Date.now(),
+        }),
+        lanePins: pins,
+      });
+    } catch (err) {
+      warn('speed api:', err.message);
+      return json(res, { error: err.message }, 500);
+    }
+  }
+
   if (url.pathname === '/api/run-status') {
     try {
       return json(res, await runStatus.lookup(url.searchParams.get('repo'), url.searchParams.get('run')));
@@ -4039,7 +4161,24 @@ const server = http.createServer(async (req, res) => {
       }
     }
 
-    return json(res, { ok: true, commands, ...(admissionAccepted != null ? { admissionAccepted } : {}) });
+    // Playwright outcomes that host's job hooks spooled (hooks/job-completed.sh),
+    // acknowledged by count the same way. Without this, a test run on any host
+    // but the coordinator never reached test_outcomes.
+    let testOutcomesAccepted;
+    if (Array.isArray(body.testOutcomeLines)) {
+      try {
+        testOutcomesAccepted = ingestShippedOutcomes(db, body.testOutcomeLines).accepted;
+      } catch (err) {
+        warn(`test outcomes from ${hostId}:`, err.message);
+      }
+    }
+
+    return json(res, {
+      ok: true,
+      commands,
+      ...(admissionAccepted != null ? { admissionAccepted } : {}),
+      ...(testOutcomesAccepted != null ? { testOutcomesAccepted } : {}),
+    });
   }
 
   if (url.pathname === '/api/host/results' && req.method === 'POST') {

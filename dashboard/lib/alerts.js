@@ -540,6 +540,14 @@ export class Alerts {
     // the condition closes exactly when a newer green run appears.
     for (const f of this.newlyFailing(now)) found.set(f.key, f);
 
+    // Checks fleetd runs on its own clock rather than every tick (the weekly
+    // lane-pin check, the nightly dispatcher's report): each hands over a
+    // finished { key, rule, severity, title, body } and stays open while it is
+    // handed over.
+    for (const f of snapshot.periodicAlerts ?? []) {
+      if (f?.key && f.rule && f.title) found.set(f.key, { severity: 'info', body: '', ...f });
+    }
+
     return this.reconcile(found, now, superseded);
   }
 

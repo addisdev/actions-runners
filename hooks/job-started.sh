@@ -270,6 +270,8 @@ while :; do
       [ -n "$ADMIT_LANE_BLOCKER" ] || [ -n "$ADMIT_LANE_WAIT" ] || ADMIT_LANE_WAIT="$WAITED"
     fi
     if [ -z "$BLOCKER" ]; then
+      # Short jobs first: what the order picks at this admission, for the log.
+      admit_order_view "$SIMULATOR_BUSY"
       admit_claim_slot "$KEY"
       admit_leave_waiters
       admit_unlock

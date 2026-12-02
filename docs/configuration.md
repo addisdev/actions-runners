@@ -355,8 +355,8 @@ judge the host by the limits the hooks actually enforce. After changing any of t
 | `FLEET_ADMIT_TOTAL_MAX_CONCURRENT` | `FLEET_ADMIT_MAX_CONCURRENT` | The total cap the lanes apply. |
 | `FLEET_ADMIT_HEAVY_MAX_CONCURRENT` | `4` | Heavy jobs at once; Simulator jobs count here too. |
 | `FLEET_ADMIT_LIGHT_MAX_CONCURRENT` | `12` | Light jobs at once. `FLEET_ADMIT_SHORT_MAX_CONCURRENT` is accepted as an alias. |
-| `FLEET_ADMIT_HEAVY_PATTERNS` | (none) | Space-separated `repo:job` shell patterns that are always heavy. `job` is `GITHUB_JOB`, the job's YAML id; `repo` may omit the owner. Checked before the light patterns. |
-| `FLEET_ADMIT_LIGHT_PATTERNS` | (none) | The same, always light. |
+| `FLEET_ADMIT_HEAVY_PATTERNS` | (none) | Space-separated `repo:job` shell patterns that are always heavy. `job` is `GITHUB_JOB`, the job's YAML id; `repo` may omit the owner. Exact entries (no `*`, `?` or `[`) are checked before exact light ones; wildcard entries after every exact entry, before wildcard light ones. |
+| `FLEET_ADMIT_LIGHT_PATTERNS` | (none) | The same, always light. An exact entry (`repo:job` or `owner/repo:job`) beats a heavy wildcard. |
 | `FLEET_ADMIT_SHORT_JOB_S` | `90` | A job the patterns do not name is light when its recent median run (`/api/job-class`) is under this many seconds, with at least 5 runs; otherwise heavy. |
 | `FLEET_ADMIT_CLASS_CACHE_S` | `300` | How long the hook reuses the daemon's answer for one repo and job. |
 | `FLEET_ADMIT_CLASS_URL` | `/api/job-class` beside `FLEET_ADMIT_STATUS_URL` | Where the hook asks a job's class. Empty, or an empty `FLEET_ADMIT_STATUS_URL`, skips it: unnamed jobs are then heavy. |
@@ -367,6 +367,8 @@ judge the host by the limits the hooks actually enforce. After changing any of t
 
 | Variable | Default | What it does |
 |---|---|---|
+| `FLEET_ADMIT_ORDER` | `off` | Short jobs first in the heavy line (with `FLEET_ADMIT_LANES=enforce` only): `observe` keeps arrival order and logs what the order would pick at each heavy admission; `enforce` lets the waiting job with the shortest median run (`/api/job-class`) go first. See [admission](admission-and-scaling.md#short-jobs-first). |
+| `FLEET_ADMIT_ORDER_AGE_S` | `600` | A heavy job that has waited this long goes back to arrival order, ahead of every job that has not, so a shorter job can only pass it before then. |
 | `FLEET_ADMIT_PRIORITY` | `on` | `off` turns the priority lane off: arrival order only, and the daemon is never asked. |
 | `FLEET_ADMIT_PRIORITY_LABEL` | `priority` | The PR label that gives its jobs priority (matched without regard to case). `cockpit priority --label <name>` if you change it. |
 | `FLEET_ADMIT_PRIORITY_STARVE_MIN` | `45` | Starvation guard: a job held this many minutes while a priority job was ahead of it stops yielding and goes by arrival. `0` = never. |
@@ -527,6 +529,10 @@ host and referenced from the LaunchAgent plist written by `agentctl.sh install`.
 | `FLEET_MAX_INSTANCES_PER_REPO` | `4` | Agent-side per-repository cap; keep aligned with the Capacity setting. |
 | `FLEET_HOST_ONLY_LABELS` | `handoff` | Labels that route jobs to the one host whose runners carry them (jobs that hand files to each other through that host's `~/ci-artifacts`). `scripts/mirror-runners.sh` drops them from the runners it copies, instead of skipping those runners, unless this host lists the label in `FLEET_HOST_LABELS`. Empty turns the rule off. See [`scripts/handoff-label.sh`](reference/scripts.md#scriptshandoff-labelsh). |
 | `FLEET_MIRROR_SKIP_REPOS` | (empty) | Repos `scripts/mirror-runners.sh` never copies to this host, for jobs whose needs no label states (an iOS lane on a plain `ci` runner, a suite that expects a local database). Bare names or `owner/repo`, space- or comma-separated. |
+| `FLEET_NIGHTLY_MANIFEST` | `$FLEET_ROOT/nightly-dispatch.tsv` | The nightly dispatcher's manifest ([`scripts/nightly-dispatch.sh`](reference/scripts.md#scriptsnightly-dispatchsh)); fleetd reads it too. No file, no dispatches and no `nightly-dispatch` alerts. |
+| `FLEET_NIGHTLY_LOG` | `dashboard/logs/nightly-dispatch.ndjson` | Where the dispatcher logs each decision and fleetd reads them. |
+| `FLEET_NIGHTLY_CUTOFF` | `0600` | Eastern HHMM after which the dispatcher starts nothing; slots it did not reach are logged `missed`. |
+| `FLEET_NIGHTLY_MAX_HEAVY` | `3` | Heavy entries one run of the dispatcher may start. |
 | `FLEET_XCODE_CHECK_HOURS` | `24` | How often fleetd and the agent read this host's Xcode (`scripts/xcode-label.sh facts`) to re-check every runner's `xcode-*` labels and `FLEET_HOST_LABELS` against it. A label that names an Xcode the host does not give its jobs opens the `config-drift` verdict (drift kind `xcode-label`). The labels come from fleetd's runner polling, so the check makes no GitHub call. |
 | `FLEET_RUNNER_DEVELOPER_DIR` | (unset) | `register.sh` only: give the new runner an Xcode other than the selected one (`DEVELOPER_DIR` in its `.env`); its `xcode-*` label is checked against that Xcode. |
 | `FLEET_XCODE_VERSION` | (unset) | The Xcode every runner host builds with, e.g. `27.0`. `scripts/join-host.sh` fails preflight when this host's `xcodebuild -version` differs, because with runners on two hosts a job's SDK would otherwise depend on which host GitHub picked. |
@@ -538,6 +544,8 @@ host and referenced from the LaunchAgent plist written by `agentctl.sh install`.
 | `FLEET_HEARTBEAT_MS` | `30000` | Heartbeat interval, ms. |
 | `FLEET_ADMISSION_LOG` | `<FLEET_ROOT>/dashboard/logs/admission.ndjson` | The hooks' admission log the agent ships to the coordinator. Same default as `hooks/common.sh`. |
 | `FLEET_AGENT_ADMISSION_OFFSET_FILE` | `dashboard/.fleet-agent-admission-offset` | How far the coordinator has accepted that log. Created at the log's end on first start; seed it to continue an existing history (see [Federation](federation.md#moving-the-coordinator-to-another-mac)). |
+| `FLEET_TEST_OUTCOMES_SPOOL` | `<FLEET_ROOT>/.playwright-outcomes.ndjson` | The Playwright outcomes `hooks/job-completed.sh` spools; the agent ships its new lines to the coordinator on the heartbeat (`testOutcomeLines`), which puts them in `test_outcomes`. |
+| `FLEET_AGENT_TEST_OUTCOMES_OFFSET_FILE` | `dashboard/.fleet-agent-test-outcomes-offset` | How far the coordinator has accepted that spool. Created at the spool's end on first start, as the admission offset is. |
 
 ## Secret variables
 

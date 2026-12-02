@@ -55,6 +55,7 @@
 # grouping. The example is tracked; the real file is not, because everything in
 # it is specific to one machine or one account.
 !fleet.env.example
+!nightly-dispatch.example.tsv
 
 # The documentation site's build config and its pinned dependencies.
 !mkdocs.yml
