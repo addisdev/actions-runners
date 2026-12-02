@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { openDb } from '../lib/db.js';
-import { createJobClass } from '../lib/job-class.js';
+import { createJobClass, admitLaneOf, admitLaneSettings, admitJobId, admitJobMatches } from '../lib/job-class.js';
 import { loadByBusy } from '../lib/load-table.js';
 
 const NOW = Date.parse('2026-10-22T20:00:00Z');
@@ -121,5 +121,53 @@ describe('load by busy runners', () => {
       { busy: 0, n: 2, p50: 3, p90: 4 },
       { busy: 2, n: 4, p50: 12, p90: 30 },
     ]);
+  });
+});
+
+describe('admitLaneOf: the hook\'s lane order (hooks/common.sh admit_classify_lane)', () => {
+  // forge's fleet.env on 12-02, trimmed.
+  const env = {
+    FLEET_ADMIT_HEAVY_PATTERNS: '*:test *:build *:e2e *:release* homelake:agent-shots',
+    FLEET_ADMIT_LIGHT_PATTERNS: 'kitproof:e2e greenfolio-web:test homelake:docs',
+  };
+  const p = admitLaneSettings(env);
+  const lane = (repo, job, history = null) => admitLaneOf({ repo, job, ...p, history });
+
+  test('patterns split on spaces and commas', () => {
+    assert.deepEqual(admitLaneSettings({ FLEET_ADMIT_LIGHT_PATTERNS: 'a:b, c:d' }).lightPatterns, ['a:b', 'c:d']);
+  });
+
+  test('an exact light pin beats a heavy wildcard; an exact heavy pin beats everything', () => {
+    assert.deepEqual(lane('addisdev/kitproof', 'e2e'), { lane: 'light', source: 'pattern' });
+    assert.deepEqual(lane('addisdev/greenfolio-web', 'test'), { lane: 'light', source: 'pattern' });
+    assert.deepEqual(lane('addisdev/homelake', 'agent-shots', () => 'light'), { lane: 'heavy', source: 'pattern' });
+    assert.deepEqual(lane('addisdev/homelake', 'test'), { lane: 'heavy', source: 'pattern' });
+    assert.deepEqual(lane('addisdev/jerv', 'release-ios'), { lane: 'heavy', source: 'pattern' });
+  });
+
+  test('a display name is matched by the id in it: reusable workflow and matrix', () => {
+    assert.equal(admitJobId('ci / test'), 'test');
+    assert.equal(admitJobId('build (ios, 17)'), 'build');
+    assert.equal(lane('addisdev/homelake', 'ci / docs').lane, 'light');
+    assert.equal(lane('addisdev/aliquant', 'test (web)').lane, 'heavy');
+  });
+
+  test('no pattern: the history decides, and unknown or no answer is heavy', () => {
+    let asked = null;
+    assert.deepEqual(lane('addisdev/agents', 'lint (node 22)', (r, j) => { asked = [r, j]; return 'light'; }),
+      { lane: 'light', source: 'history' });
+    assert.deepEqual(asked, ['addisdev/agents', 'lint'], 'asked without the matrix suffix');
+    assert.deepEqual(lane('addisdev/agents', 'lint', () => 'unknown'), { lane: 'heavy', source: 'unknown' });
+    assert.deepEqual(lane('addisdev/agents', 'lint', () => { throw new Error('400'); }), { lane: 'heavy', source: 'fallback' });
+    assert.deepEqual(lane('addisdev/agents', 'lint'), { lane: 'heavy', source: 'fallback' });
+  });
+
+  test('shell globs: ? and brackets, and the full owner/repo form', () => {
+    assert.ok(admitJobMatches(['o/app:t?st'], 'wild', 'o/app', 'test'));
+    assert.ok(admitJobMatches(['app:[bt]est'], 'wild', 'o/app', 'best'));
+    assert.ok(!admitJobMatches(['app:[!bt]est'], 'wild', 'o/app', 'best'));
+    assert.ok(admitJobMatches(['o/app:test'], 'exact', 'o/app', 'test'));
+    assert.ok(!admitJobMatches(['o/app:test'], 'wild', 'o/app', 'test'), 'an exact entry is not a wildcard');
+    assert.ok(!admitJobMatches(['other:test'], 'exact', 'o/app', 'test'));
   });
 });

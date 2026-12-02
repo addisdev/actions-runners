@@ -37,7 +37,7 @@ import { RunSettler } from './lib/settle.js';
 import { createPrSweep, SWEEP_ACTION, SWEEP_DRY_ACTION } from './lib/pr-sweep.js';
 import { RunStatus } from './lib/run-status.js';
 import { JobPriority } from './lib/priority.js';
-import { createJobClass } from './lib/job-class.js';
+import { createJobClass, admitLaneSettings, admitLaneOf } from './lib/job-class.js';
 import { loadByBusy } from './lib/load-table.js';
 import { StepRecorder } from './lib/steps.js';
 import { speedMeasures } from './lib/speed.js';
@@ -97,8 +97,8 @@ import { createDiskForecaster } from './lib/disk-forecast.js';
 import { checkPosture } from './lib/posture.js';
 import { timeline } from './lib/timeline.js';
 import { TickGuard, stage } from './lib/tick-guard.js';
-import { decideTiers, tiersConfigFromEnv, primaryRungs, DRAIN_OWNER } from './lib/tiers.js';
-import { admissionSettings, admissionBlocker } from './lib/admit-gate.js';
+import { decideTiers, tiersConfigFromEnv, tiersLaneCaps, primaryRungs, DRAIN_OWNER } from './lib/tiers.js';
+import { admissionSettings, admissionBlocker, parseEnvFile } from './lib/admit-gate.js';
 import { switchOffImpact, drainsToReassert, reassertArgs, markerStillHeld } from './lib/host-switch.js';
 import { handleArtifacts, ARTIFACTS_PREFIX } from './lib/artifacts.js';
 import { runBillingGuard, guardDue, guardAccount, statusEntry } from './lib/billing-guard.js';
@@ -2713,13 +2713,61 @@ async function runTiers(snap, localRunners, now) {
       }
       : { id, name: id, lastHeartbeat: null, memPressure: null, off: false, cannotAdmit: null };
   });
+  // The hook's lanes (FLEET_ADMIT_LANES and their caps and patterns) are read
+  // from fleet.env on every step, as the hook reads them for every job: they
+  // are not in the plist. A remote primary's are taken to be the same.
+  let fleetEnv = {};
+  try { fleetEnv = parseEnvFile(readFileSync(join(CONFIG.root, 'fleet.env'), 'utf8')); } catch { /* none */ }
+  const laneEnv = { ...process.env, ...fleetEnv };
+  const laneCaps = tiersLaneCaps(laneEnv);
+  const config = laneCaps ? { ...TIERS, caps: { ...TIERS.caps, ...laneCaps } } : TIERS;
+  const lanePatterns = admitLaneSettings(laneEnv);
+  const laneCache = new Map();
+  const laneOf = (repo, job) => {
+    const key = `${repo}\u0000${job}`;
+    if (!laneCache.has(key)) {
+      laneCache.set(key, admitLaneOf({
+        repo, job, ...lanePatterns,
+        history: (r, j) => jobClass.lookup({ repo: r, job: j }).class,
+      }).lane);
+    }
+    return laneCache.get(key);
+  };
+  // Each primary runner's current job: the hook's own lane for it while its
+  // newest line is about that run, else GitHub's job on that runner put
+  // through the hook's order, else none (heavy in tiers, as in the hook).
+  const hookLanes = laneCaps ? admission.currentLanes(primaryIsLocal ? undefined : primaryId) : new Map();
+  const jobOn = new Map();
+  const runsById = new Map();
+  for (const run of snap.active ?? []) {
+    runsById.set(run.id, run);
+    for (const j of run.jobs ?? []) {
+      if (j.runnerName && j.status !== 'completed') jobOn.set(j.runnerName, { repo: run.repo, name: j.name, runId: run.id });
+    }
+  }
+  const runnerLane = (r) => {
+    if (!laneCaps || r.hostId !== primaryId || !(r.workingLocally || r.ghBusy)) return null;
+    const hook = hookLanes.get(r.name);
+    const gh = jobOn.get(r.name);
+    if (hook && (!gh || !hook.run || String(hook.run) === String(gh.runId))) return hook.lane === 'light' ? 'light' : 'heavy';
+    return gh?.name ? laneOf(gh.repo, gh.name) : null;
+  };
+  // A queued run's lanes: those of its queued self-hosted jobs.
+  const queueLanes = (q) => {
+    if (!laneCaps) return null;
+    const jobs = (runsById.get(q.id)?.jobs ?? []).filter((j) => j.status === 'queued' && j.name);
+    const selfHosted = jobs.filter((j) => (j.labels ?? []).some((l) => String(l).toLowerCase() === 'self-hosted'));
+    const lanes = [...new Set((selfHosted.length ? selfHosted : jobs).map((j) => laneOf(q.repo, j.name)))];
+    return lanes.length ? lanes : null;
+  };
+
   // The coordinator's own hook reads its own fleet.env; so does this.
   const primaryAdmission = primaryIsLocal
     ? admissionBlocker(snap.host ?? {}, admissionSettings({ root: CONFIG.root }))
     : primaryHost?.admission?.blocked ?? null;
 
   const { state, decision } = decideTiers({
-    config: TIERS,
+    config,
     now,
     state: tiersState,
     primary: {
@@ -2747,9 +2795,11 @@ async function runTiers(snap, localRunners, now) {
       drainState: r.drainState ?? null,
       drainBy: r.drainBy ?? null,
       ephemeral: Boolean(r.ephemeral),
+      lane: runnerLane(r),
     })),
     queue: (snap.queue ?? []).map((q) => ({
       id: q.id, repo: q.repo, labels: q.labels ?? [], queuedSinceMs: q.queuedSinceMs ?? 0, cause: q.cause ?? null,
+      lanes: queueLanes(q),
     })),
   });
 
@@ -2765,7 +2815,9 @@ async function runTiers(snap, localRunners, now) {
     const what = decision.actions.length
       ? decision.actions.map((a) => `${a.action} ${a.name}`).join(', ')
       : 'no runner changes';
-    log(`tiers[${decision.mode}${act || !decision.actions.length ? '' : ', not applied'}]: overflow ${decision.overflow} — ${decision.reason}; ${what}`);
+    const laneLine = Object.entries(decision.lanes).map(([k, l]) => `${k} ${l.busy}/${l.cap}`).join(', ');
+    const released = decision.release ? Object.keys(decision.release.runners).length : 0;
+    log(`tiers[${decision.mode}${act || !decision.actions.length ? '' : ', not applied'}]: overflow ${decision.overflow} — ${decision.reason}; lanes ${laneLine || 'none'}; ${released} slotted; ${what}`);
     tiersSignature = signature;
   }
   if (transition && TIERS.mode !== 'off') {

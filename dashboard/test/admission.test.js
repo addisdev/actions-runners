@@ -249,6 +249,22 @@ describe('lanes', () => {
     assert.equal(s.waiting[0].lane, 'light');
     assert.equal(s.waiting[0].laneWouldHold, false);
   });
+
+  test('currentLanes: each runner\'s lane while its newest line is a running or waiting job', () => {
+    const { admission } = fresh([
+      lane({ event: 'admitted', runner: 'h1', lane: 'heavy', run: '11' }),
+      lane({ event: 'held', runner: 'h2', lane: 'heavy', run: '12' }),
+      lane({ event: 'admitted', runner: 'l1', lane: 'light', run: '13' }),
+      lane({ event: 'admitted', runner: 'x', lane: 'light' }),
+      lane({ event: 'released', runner: 'x', lane: 'light' }),
+      line({ event: 'admitted', runner: 'nolane' }),
+    ]);
+    const m = admission.currentLanes();
+    assert.deepEqual([...m.keys()].sort(), ['h1', 'h2', 'l1']);
+    assert.deepEqual(m.get('h2'), { lane: 'heavy', run: '12' });
+    assert.equal(m.get('l1').lane, 'light');
+    assert.equal(admission.currentLanes('elsewhere').size, 0, 'another host\'s runners are not this host\'s');
+  });
 });
 
 describe('priority lane', () => {
