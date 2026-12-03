@@ -83,6 +83,27 @@ describe('sizeFleet — per-role rows', () => {
     assert.equal(ui.delta, 1);
   });
 
+  test('a signing runner is sized as its own role, not counted as CI capacity', () => {
+    const out = sizeFleet({
+      runners: [
+        makeRunner({ extraLabels: [] }),
+        makeRunner({ extraLabels: ['apple-release', 'xcode-27'], name: 'host-release', dirName: 'app-ios-release' }),
+      ],
+      active: [{
+        repo: REPO,
+        status: 'queued',
+        jobs: [{ status: 'queued', labels: ['self-hosted', 'macos', 'arm64'] }],
+      }],
+    });
+    const ci = out.find((r) => r.role === null);
+    const signing = out.find((r) => r.role === 'apple-release');
+    assert.equal(ci.have, 1, 'the signing runner cannot take the queued CI job');
+    assert.equal(ci.delta, 1);
+    assert.equal(signing.have, 1);
+    assert.equal(signing.delta, 0);
+    assert.equal(roleFromJobLabels(['self-hosted', 'macOS', 'apple-release']), 'apple-release');
+  });
+
   test('roleFromJobLabels strips platform labels', () => {
     assert.equal(roleFromJobLabels(['self-hosted', 'macos', 'arm64', 'ci']), 'ci');
     assert.equal(sizingKey(REPO, 'ci'), `${REPO}\0ci`);

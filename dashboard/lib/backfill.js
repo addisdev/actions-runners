@@ -17,6 +17,8 @@
 import { shapeRun, shapeJob } from './state.js';
 import { classifyAnnotations } from './failures.js';
 import { JobSettler } from './settle.js';
+import { JOB_PAGES_MAX } from './github.js';
+import { UPSERT_STEP_SQL, writeSteps } from './steps.js';
 
 // Stands in for a run GitHub will never return job detail for, so the pending
 // query stops offering it. The negative id keeps it out of the cause phase,
@@ -42,12 +44,7 @@ export class Backfill {
     this.settler = new JobSettler({ db, gh, warn });
 
     this.hasJobs = db.prepare('SELECT 1 FROM jobs WHERE run_id = ? LIMIT 1');
-    this.insertStep = db.prepare(`
-      INSERT INTO steps (job_id, number, name, status, conclusion, started_at, completed_at, duration_ms)
-      VALUES (?,?,?,?,?,?,?,?)
-      ON CONFLICT(job_id, number) DO UPDATE SET
-        status=excluded.status, conclusion=excluded.conclusion,
-        completed_at=excluded.completed_at, duration_ms=excluded.duration_ms`);
+    this.insertStep = db.prepare(UPSERT_STEP_SQL);
     // Runs whose jobs were never fetched. Completed only: an in-progress run's
     // jobs are still moving, and the fast loop is already watching those.
     this.pendingRuns = db.prepare(`
@@ -122,22 +119,20 @@ export class Backfill {
   async jobsFor(repo, runId, persistJob) {
     // No ETag: these are one-shot historical fetches, and caching 1,100 full job
     // payloads in memory to serve 304s nobody will ask for is pure waste.
-    const { data } = await this.gh.get(`repos/${repo}/actions/runs/${runId}/jobs?per_page=100`, {
-      etag: false,
-    });
-    this.progress.calls++;
-    const jobs = data?.jobs ?? [];
+    // Every page: one page of 100 cut wide runs off (CI speed plan S3).
+    const base = `repos/${repo}/actions/runs/${runId}/jobs?per_page=100`;
+    const jobs = [];
+    for (let page = 1; page <= JOB_PAGES_MAX; page++) {
+      const { data } = await this.gh.get(page === 1 ? base : `${base}&page=${page}`, { etag: false });
+      this.progress.calls++;
+      const list = data?.jobs ?? [];
+      jobs.push(...list);
+      if (!list.length || jobs.length >= (Number(data?.total_count) || 0)) break;
+    }
     for (const raw of jobs) {
       const job = shapeJob(repo, raw);
       persistJob(job);
-      for (const s of raw.steps ?? []) {
-        const ms =
-          s.started_at && s.completed_at
-            ? Math.max(0, new Date(s.completed_at) - new Date(s.started_at))
-            : null;
-        this.insertStep.run(job.id, s.number, s.name ?? null, s.status ?? null,
-          s.conclusion ?? null, s.started_at ?? null, s.completed_at ?? null, ms);
-      }
+      writeSteps(this.insertStep, job.id, raw.steps);
     }
     return jobs.length;
   }

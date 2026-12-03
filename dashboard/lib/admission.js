@@ -23,6 +23,16 @@ import { join } from 'node:path';
 // future hook change cannot break this ingest.
 export const ADMISSION_EVENTS = ['admitted', 'held', 'timeout', 'released', 'would-hold', 'observed'];
 
+// A runner whose newest event is one of these is waiting at the hook now.
+// `continued-hold` (a strict hold past FLEET_ADMIT_MAX_WAIT_S), `hold-reason`
+// (the reason changed, e.g. a priority PR is now ahead) and `promoted` (the
+// priority lane's starvation guard) all come after a `held` and before the
+// event that ends the wait.
+export const WAITING_EVENTS = ['held', 'continued-hold', 'hold-reason', 'promoted'];
+
+// A runner whose newest event is one of these is running the job it admitted.
+export const RUNNING_EVENTS = ['admitted', 'timeout', 'observed', 'would-hold'];
+
 // One NDJSON line from hooks/ → the row's values, or null for a line that is
 // not an object. Shared by the local file ingest and lines an agent host ships
 // in its heartbeat, so both hosts' events are read identically.
@@ -52,8 +62,24 @@ function rowFrom(line) {
     e.owner_kind || e.owner || null,
     e.owner_pid || null,
     e.reason || null,
+    // Lanes, present only on lines from a hook with FLEET_ADMIT_LANES on.
+    e.lanes || null,
+    e.lane || null,
+    e.lane_source || null,
+    num(e.heavy_busy), num(e.light_busy),
+    num(e.heavy_limit), num(e.light_limit), num(e.total_limit),
+    e.lane_would_hold === true ? 1 : e.lane_would_hold === false ? 0 : null,
+    num(e.lane_wait_s),
+    e.lane_reason || null,
+    // Priority lane, present only on lines of a job with priority.
+    e.priority || null,
+    e.pr != null && e.pr !== '' ? String(e.pr) : null,
+    // The workflow's trigger (GITHUB_EVENT_NAME), on lines from hooks that send it.
+    e.gh_event || null,
   ];
 }
+
+const num = (v) => (v != null && v !== '' && Number.isFinite(Number(v)) ? Number(v) : null);
 
 /**
  * @param {object} opts
@@ -65,8 +91,12 @@ export function createAdmission({ db, logPath, warn = () => {}, hostId = null })
   const insert = db.prepare(`
     INSERT INTO admission_events (ts, event, mode, runner, repo, run_id, job,
                                   waited_s, ran_s, busy, limit_n, owner_kind,
-                                  owner_pid, reason, host_id)
-    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`);
+                                  owner_pid, reason,
+                                  lanes, lane, lane_source, heavy_busy, light_busy,
+                                  heavy_limit, light_limit, total_limit,
+                                  lane_would_hold, lane_wait_s, lane_reason,
+                                  priority, pr, gh_event, host_id)
+    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`);
   // Rows from before host_id existed were all written by this host's hooks.
   if (hostId) {
     try {
@@ -85,18 +115,32 @@ export function createAdmission({ db, logPath, warn = () => {}, hostId = null })
     // live rather than after the fact, because an unexplained pause before a
     // job's first step is otherwise invisible.
     latestPerRunner: db.prepare(`
-      SELECT runner, repo, event, ts, reason, busy, limit_n, host_id
+      SELECT runner, repo, run_id, event, ts, reason, busy, limit_n, host_id, lane, lanes,
+             lane_would_hold, lane_reason, waited_s, priority, pr
       FROM admission_events
       WHERE id IN (
         SELECT MAX(id) FROM admission_events WHERE runner IS NOT NULL GROUP BY host_id, runner
       )`),
     countsSince: db.prepare(`
       SELECT event, COUNT(*) AS n, SUM(COALESCE(waited_s, 0)) AS waited
-      FROM admission_events WHERE ts >= ? GROUP BY event`),
+      FROM admission_events_dedup WHERE ts >= ? GROUP BY event`),
     recent: db.prepare(`
       SELECT ts, event, mode, runner, repo, job, waited_s, ran_s, busy, limit_n,
-             owner_kind, owner_pid, reason, host_id
+             owner_kind, owner_pid, reason, host_id,
+             lanes, lane, lane_source, heavy_busy, light_busy, heavy_limit, light_limit,
+             total_limit, lane_would_hold, lane_wait_s, lane_reason, priority, pr
       FROM admission_events ORDER BY ts DESC LIMIT ?`),
+    // The newest line from a hook with lanes on: their mode and limits.
+    lastLanes: db.prepare(`
+      SELECT ts, lanes, heavy_limit, light_limit, total_limit FROM admission_events
+      WHERE lanes IS NOT NULL AND ${LOCAL} ORDER BY id DESC LIMIT 1`),
+    // What the lanes did, or in observe would have done, over a window.
+    laneCountsSince: db.prepare(`
+      SELECT event, lane, lane_would_hold AS would, COUNT(*) AS n,
+             SUM(COALESCE(waited_s, 0)) AS waited, SUM(COALESCE(lane_wait_s, 0)) AS lane_waited,
+             SUM(CASE WHEN lane_wait_s IS NOT NULL THEN 1 ELSE 0 END) AS lane_wait_n
+      FROM admission_events_dedup WHERE ts >= @since AND lanes IS NOT NULL AND ${LOCAL}
+      GROUP BY event, lane, lane_would_hold`),
     // Restricted to rows that actually carry a mode. Reporting the newest row
     // unconditionally would let one event written without one — an older hook,
     // a hand-appended line — read as "installed but switched off" while the
@@ -130,6 +174,52 @@ export function createAdmission({ db, logPath, warn = () => {}, hostId = null })
   // completely different responses, so the distinction is worth 29 file reads
   // on the slow loop.
   let installed = { installed: 0, total: 0, checkedAt: null };
+
+  // Lanes on this host: their mode and limits from the newest line that has
+  // them, jobs running and waiting per lane from each runner's newest event
+  // (a runner whose newest line admitted a job is running it), and, over 24 h,
+  // what the lanes did or would have done. null while no hook has lanes on.
+  function lanesSummary(latest, since) {
+    const last = stmt.lastLanes.get(local);
+    if (!last) return null;
+    const isLocal = (r) => r.host_id == null || r.host_id === hostId;
+    const running = { heavy: 0, light: 0, simulator: 0 };
+    const waiting = { heavy: 0, light: 0, simulator: 0 };
+    for (const r of latest) {
+      if (!isLocal(r) || !r.lane || !(r.lane in running)) continue;
+      if (RUNNING_EVENTS.includes(r.event)) running[r.lane] += 1;
+      else if (WAITING_EVENTS.includes(r.event)) waiting[r.lane] += 1;
+    }
+    const day = {
+      // observe: held by the single lane, where the lanes would have admitted
+      // at once (lane_wait_s 0) or sooner; and admitted by it where the lanes
+      // would have held.
+      heldLanesWouldAdmit: 0, admittedLanesWouldHold: 0,
+      // observe: summed waits of jobs that finished waiting, under each policy.
+      waitedS: 0, laneWaitS: 0, finishedWaits: 0,
+      byLane: {},
+    };
+    for (const row of stmt.laneCountsSince.all({ since, local: local.local })) {
+      const lane = row.lane ?? 'unknown';
+      day.byLane[lane] ??= {};
+      day.byLane[lane][row.event] = (day.byLane[lane][row.event] ?? 0) + row.n;
+      if (row.event === 'held' && row.would === 0) day.heldLanesWouldAdmit += row.n;
+      if ((row.event === 'admitted' || row.event === 'observed') && row.would === 1) day.admittedLanesWouldHold += row.n;
+      if ((row.event === 'admitted' || row.event === 'timeout') && row.lane_wait_n > 0) {
+        day.waitedS += row.waited ?? 0;
+        day.laneWaitS += row.lane_waited ?? 0;
+        day.finishedWaits += row.lane_wait_n;
+      }
+    }
+    return {
+      mode: last.lanes,
+      limits: { heavy: last.heavy_limit, light: last.light_limit, total: last.total_limit },
+      running,
+      waiting,
+      last24h: day,
+      lastDecisionAt: last.ts,
+    };
+  }
 
   return {
     /**
@@ -217,17 +307,28 @@ export function createAdmission({ db, logPath, warn = () => {}, hostId = null })
         if (row.event === 'admitted' || row.event === 'timeout') heldSeconds += row.waited ?? 0;
       }
       const last = stmt.last.get(local);
-      const waiting = stmt.latestPerRunner
-        .all()
-        .filter((r) => r.event === 'held')
+      const latest = stmt.latestPerRunner.all();
+      const waiting = latest
+        .filter((r) => WAITING_EVENTS.includes(r.event))
         .map((r) => ({
           runner: r.runner,
           repo: r.repo,
-          since: r.ts,
+          // When the wait began: a later line (continued-hold, hold-reason,
+          // promoted) carries the seconds waited so far.
+          since: r.event !== 'held' && Number(r.waited_s) > 0 ? r.ts - Number(r.waited_s) * 1000 : r.ts,
           reason: r.reason,
           busy: r.busy,
           limit: r.limit_n,
           host: r.host_id ?? hostId,
+          lane: r.lane ?? null,
+          laneWouldHold: r.lane_would_hold == null ? null : r.lane_would_hold === 1,
+          laneReason: r.lane_reason ?? null,
+          // label: its PR carries the priority label; starved: promoted by
+          // the starvation guard; null: no priority.
+          priority: r.priority ?? null,
+          pr: r.pr != null ? Number(r.pr) || null : null,
+          // Waiting because a priority PR is ahead of it.
+          yieldingToPriority: typeof r.reason === 'string' && r.reason.startsWith('a priority PR is next'),
         }));
       // Mode and limit per host, newest decision each. A fleet where one host
       // enforces 2 and another 6 is not described by a single number.
@@ -239,6 +340,7 @@ export function createAdmission({ db, logPath, warn = () => {}, hostId = null })
         if (w.host && byHost[w.host]) byHost[w.host].waiting += 1;
       }
       return {
+        lanes: lanesSummary(latest, since),
         // Reported from the events rather than from configuration. fleet.env is
         // read by the hooks inside a job, not by this process, so the events are
         // the only honest source for what mode is actually in force.
@@ -256,6 +358,22 @@ export function createAdmission({ db, logPath, warn = () => {}, hostId = null })
         waiting,
         byHost,
       };
+    },
+
+    /**
+     * The lane the hook put each runner's current job in, for the standby
+     * tiers (lib/tiers.js): runner name → { lane, run }, from the runner's
+     * newest line while that line says its job is running or waiting.
+     * @param {string|null} [host] - the host's id; this host's own rows by default
+     */
+    currentLanes(host = hostId) {
+      const out = new Map();
+      for (const r of stmt.latestPerRunner.all()) {
+        if ((r.host_id ?? hostId) !== host || !r.lane) continue;
+        if (!RUNNING_EVENTS.includes(r.event) && !WAITING_EVENTS.includes(r.event)) continue;
+        out.set(r.runner, { lane: r.lane, run: r.run_id ?? null });
+      }
+      return out;
     },
 
     recent(limit = 60) {

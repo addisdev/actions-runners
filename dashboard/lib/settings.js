@@ -111,6 +111,17 @@ export const SCHEMA = {
   provisionUnserved: { type: 'bool', default: false,
     label: 'Register a first runner when a repo has queued work and none' },
 
+  // ---- closed-PR sweep (lib/pr-sweep.js) ----------------------------------
+  // Cancels QUEUED pull_request runs whose PR has already merged or closed,
+  // in the allow-listed repos only. Off by default; once on it is a dry run
+  // (logs what it would cancel) until sweepClosedPrDryRun is turned off.
+  sweepClosedPr: { type: 'bool', default: false,
+    label: 'Cancel queued runs of merged or closed PRs' },
+  sweepClosedPrDryRun: { type: 'bool', default: true,
+    label: 'List what the closed-PR sweep would cancel, but cancel nothing' },
+  sweepClosedPrRepos: { type: 'list', default: [],
+    label: 'Repos the closed-PR sweep may touch (names, e.g. homelake)' },
+
   // ---- pre-warming (forecast-driven) --------------------------------------
   // Off by default. Shadow evaluation must pass before fleetd may call
   // planPrewarm with enabled=true; the planner itself also refuses when the
@@ -131,6 +142,19 @@ export const SCHEMA = {
   // "unavailable" — it is never treated as an error.
   billingOrg: { type: 'string', default: '', env: 'FLEET_BILLING_ORG',
     label: 'GitHub org or user to check billing for (leave blank to disable)' },
+
+  // ---- billing guard (lib/billing-guard.js) ------------------------------
+  // Once a day: no GitHub-hosted minutes outside the exempt repos, Actions
+  // storage under the floor, and no GitHub artifacts or caches in a private
+  // repo. Reads the user billing API, so the token needs the `user` scope.
+  billingGuard: { type: 'bool', default: true, env: 'FLEET_BILLING_GUARD',
+    label: 'Check once a day that nothing runs or is kept at GitHub' },
+  billingGuardAccount: { type: 'string', default: '', env: 'FLEET_BILLING_GUARD_ACCOUNT',
+    label: 'GitHub user whose Actions billing must stay at zero (blank: the owner of every repo the fleet serves)' },
+  billingGuardExempt: { type: 'list', default: ['actions-runners', 'fleet-runner'], env: 'FLEET_BILLING_GUARD_EXEMPT',
+    label: 'Repos allowed GitHub-hosted runners (public, free minutes)' },
+  billingGuardStorageFloorGbh: { type: 'float', default: 1, min: 0, max: 10000, env: 'FLEET_BILLING_GUARD_STORAGE_FLOOR_GBH',
+    label: 'Actions storage a day, in GB-hours, the other repos may hold between them' },
 };
 
 function parseValue(type, raw, def) {

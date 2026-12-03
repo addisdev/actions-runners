@@ -21,6 +21,14 @@ commands:
                       --recover (with --pr): recover this PR's orphaned runs (force-cancel,
                       then re-run) instead of stopping; recorded in the dashboard's action log
   top                 the host's top CPU users, naming Spotlight when it is the culprit
+  priority <repo> <pr>  put the priority label on a PR (--off takes it off): its CI jobs take the
+                      next free admission slot on the host, ahead of jobs without it
+                      (--label <name> if the host's FLEET_ADMIT_PRIORITY_LABEL is not "priority")
+  load                host load1 p50/p90 by number of busy runners (--days N, default 7),
+                      to re-tune the admission lanes' heavy limit
+  speed               the CI speed plan's measures (--days N, default 14; --until YYYY-MM-DD):
+                      heavy slot-hours, hours waited and wait p90 (slot log, deduplicated),
+                      scheduled job-hours in the Eastern day, push job-hours, tag-push release runs
   sentinel            check the host out of band (SSH, GitHub, the other machine) —
                       what the app does when the dashboard does not answer
   brief               a markdown incident brief of the current state
@@ -30,13 +38,15 @@ commands:
                       anything but a read needs --yes
   mcp                 the dashboard's MCP tools over stdio (fleet_status, diagnose_repo,
                       wait_for_checks, list_queue, …). Read-only unless FLEET_API_TOKEN
-                      holds a scoped token (./fleetctl.sh api-token <name> --scopes read,act)
+                      holds a scoped token (./fleetctl.sh api-token <name> --scopes read,act).
+                      The tunnel opens when a call needs it and closes after --idle seconds
+                      with none (default 90; 0 holds it for the whole session)
   fixtures            list the bundled fixture names
 
 options:
   --json              machine-readable output
   --fixture <name>    use a bundled fixture instead of the live fleet
-  --via <alias>       ssh alias to tunnel through (repeatable; default: runner-host, runner-ts)
+  --via <alias>       ssh alias to tunnel through (repeatable; default: \(TransportConfig.defaultAliases.joined(separator: ", ")))
   --url <url>         reach the dashboard directly
   --fresh             ignore the app's snapshot and connect now
   --port <n>          the dashboard's port on the host (default 7878)
@@ -125,11 +135,16 @@ func obtain(_ o: Options) async -> Source {
             return Source(glance: g, verdict: g.verdict, route: "fixture: \(name)")
         } catch { fail("no fixture named \(name) (try: cockpit fixtures)") }
     }
-    if !o.fresh, o.url == nil, o.via.isEmpty, let snap = try? SnapshotFile.read(), snap.ageMs() < 90_000 {
-        return Source(glance: snap.glance, verdict: trusted(snap.verdict, snap.glance), route: "app (\(snap.route ?? "?"), \(Format.ago(snap.writtenAt, now: Format.nowMs())))")
+    // The app's view when it is fresh. If the app is not connected right now,
+    // try our own route first and keep its view (which may carry an
+    // out-of-band "host down") as the answer only when ours fails too.
+    let snap = (!o.fresh && o.url == nil && o.via.isEmpty) ? (try? SnapshotFile.read()).flatMap { $0.ageMs() < 90_000 ? $0 : nil } : nil
+    func fromApp(_ s: SnapshotFile) -> Source {
+        Source(glance: s.glance, verdict: trusted(s.verdict, s.glance), route: "app (\(s.route ?? "?"), \(Format.ago(s.writtenAt, now: Format.nowMs())))")
     }
+    if let snap, snap.isConnected { return fromApp(snap) }
     let transport: Transport = o.url.map { DirectTransport(url: $0) }
-        ?? TunnelTransport(aliases: o.via.isEmpty ? ["runner-host", "runner-ts"] : o.via)
+        ?? TunnelTransport(aliases: o.via.isEmpty ? defaultAliases : o.via)
     do {
         let route = try await transport.open()
         let client = FleetClient(base: route.baseURL)
@@ -137,36 +152,14 @@ func obtain(_ o: Options) async -> Source {
         return Source(glance: g, verdict: trusted(g.verdict, g), route: route.label, client: client, transport: transport)
     } catch {
         transport.close()
+        if let snap { return fromApp(snap) }
         let v = Verdict(id: "unreachable", tone: .unknown, title: "Dashboard unreachable",
                         sentence: "Could not reach the dashboard: \(error)", evidence: [], next: nil, rung: nil, open: [])
         return Source(glance: nil, verdict: v, route: "none")
     }
 }
 
-/// The dashboard route for a wait: opened on first use, reopened once the
-/// tunnel process has died.
-final class RouteCache: @unchecked Sendable {
-    private let transport: Transport
-    private var route: Route?
-    private let lock = NSLock()
-    init(_ t: Transport) { transport = t }
-
-    func base() async throws -> URL {
-        if let r = lock.withLock({ route }), transport.isAlive { return r.baseURL }
-        let r = try await transport.open()
-        lock.withLock { route = r }
-        return r.baseURL
-    }
-
-    /// The route answered nothing: drop it, so the next use opens a new tunnel
-    /// instead of reconnecting to a forward whose far end is gone.
-    func invalidate() {
-        lock.withLock { route = nil }
-        transport.close()
-    }
-}
-
-let defaultAliases = ["runner-host", "runner-ts"]
+let defaultAliases = TransportConfig.defaultAliases
 
 func transport(_ o: Options) -> Transport {
     o.url.map { DirectTransport(url: $0) } ?? TunnelTransport(aliases: o.via.isEmpty ? defaultAliases : o.via)
@@ -221,6 +214,7 @@ func printVerdict(_ v: Verdict, route: String, glance: Glance?) {
         print("  also open: " + others.map { "\($0.title) (\($0.tone.rawValue))" }.joined(separator: "; "))
     }
     if let t = glance?.tiers { print("  \(t.line)") }
+    if let n = glance?.nightCap { print("  \(n.line)") }
     if let g = glance {
         print("  \(g.counts.running) running, \(g.counts.queued) queued, \(g.counts.held) held, \(g.counts.runners) runners · via \(route)")
     } else {
@@ -242,7 +236,8 @@ let opts = parse(Array(CommandLine.arguments.dropFirst()))
 
 switch opts.command {
 case "mcp":
-    await MCPBridge.run(transport(opts))
+    let idle = opts.flags["idle"].flatMap(TimeInterval.init) ?? MCPBridge.idle
+    await MCPBridge.run(transport(opts), idle: idle > 0 ? idle : nil)
 case "fixtures":
     for n in Fixtures.names { print(n) }
 case "status":
@@ -257,7 +252,7 @@ case "status":
     src.transport?.close()
     exit(exitCode(src.verdict))
 case "sentinel":
-    let aliases = opts.via.isEmpty ? ["runner-host", "runner-ts"] : opts.via
+    let aliases = opts.via.isEmpty ? defaultAliases : opts.via
     let targets = (try? SnapshotFile.read())?.glance.flatMap { SentinelTargets.from($0) }
     var probe = SentinelProbe(aliases: aliases)
     if let port = opts.flags["port"].flatMap(Int.init) { probe.remotePort = port }
@@ -271,7 +266,7 @@ case "sentinel":
     }
     exit(exitCode(v))
 case "pair":
-    let alias = opts.via.first ?? "runner-host"
+    let alias = opts.via.first ?? defaultAliases[0]
     let src = await obtain(Options(command: "status", fresh: true, positional: [], flags: [:]).with(via: opts.via, url: opts.url))
     guard let client = src.client, let g = src.glance else { fail("cannot reach the dashboard to pair") }
     let account = "cli:" + (g.hosts.first { $0.local == true }?.id ?? alias)
@@ -353,7 +348,7 @@ case "wait":
     }()
     if opts.fixture != nil { fail("wait asks the live dashboard; fixtures cover status, queue and brief", code: 64) }
     let link = transport(opts)
-    let routes = RouteCache(link)
+    let routes = OnDemandRoute(link)
     // The last word on the deadline, outside Swift concurrency altogether: if
     // anything below still has not answered `timeout` + 30 s from now, say so
     // and exit (2026-10-09: waits ran 1.5 h past --timeout).
@@ -417,7 +412,7 @@ case "wait":
         fail("  recovery failed: \(why)", code: 2)
     case .github(let s):
         let mark = s.state == .green ? "✔" : "✖"
-        print("\(mark) \(target.label): \(s.progress) (from GitHub; the dashboard did not answer)")
+        print("\(mark) \(target.label): \(s.progress) (from GitHub)")
         for f in s.failed { print("  \(f.workflow ?? "?")\(f.cancelled ? " (cancelled)" : "")\(f.url.map { " — \($0)" } ?? "")") }
         exit(s.state == .green ? 0 : 1)
     case .timeout(let a, let raw, let reached):
@@ -429,8 +424,19 @@ case "wait":
     case .refused(let e):
         fail(e)
     }
+case "priority":
+    guard opts.positional.count == 2, let pr = PriorityLabel.prNumber(opts.positional[1]) else {
+        fail("usage: cockpit priority <repo> <pr> [--off] [--label <name>]", code: 64)
+    }
+    let label = opts.flags["label"].flatMap { $0 == "true" ? nil : $0 } ?? PriorityLabel.defaultName
+    let on = opts.flags["off"] == nil
+    guard let full = await GHChecksProbe.fullName(opts.positional[0], glance: nil) else {
+        fail("cannot tell which repository \(opts.positional[0]) is: give it as owner/name", code: 3)
+    }
+    if let err = await PriorityLabel.apply(repo: full, pr: pr, on: on, label: label) { fail(err) }
+    print(PriorityLabel.text(repo: full, pr: pr, on: on, label: label))
 case "top":
-    let alias = opts.via.first ?? "runner-host"
+    let alias = opts.via.first ?? defaultAliases[0]
     guard let top = await HostProbe.topCPU(alias: alias) else { fail("could not run ps on \(alias)", code: 3) }
     if opts.json {
         struct Top: Encodable { let verdict: String; let spotlightCPU: Double; let top: [String] }
@@ -440,6 +446,26 @@ case "top":
         for l in top.lines.prefix(10) { print(String(format: "  %5.1f%%  %@", l.cpu, (l.command as NSString).lastPathComponent)) }
     }
     exit(top.spotlightCPU >= 50 ? 1 : 0)
+case "load":
+    if opts.fixture != nil { fail("load asks the live dashboard", code: 64) }
+    let days = opts.flags["days"].flatMap(Int.init) ?? 7
+    let (client, link) = await connect(opts)
+    let raw: Data
+    do { raw = try await client.get("/api/load-by-busy", query: ["days": String(days)]) } catch { link.close(); fail(error) }
+    link.close()
+    if opts.json { printRaw(raw); exit(0) }
+    do { print(try LoadTable.decode(raw).text()) } catch { fail("the dashboard's answer did not parse: \(error)", code: 3) }
+case "speed":
+    if opts.fixture != nil { fail("speed asks the live dashboard", code: 64) }
+    let days = opts.flags["days"].flatMap(Int.init) ?? 14
+    var query = ["days": String(days)]
+    if let until = opts.flags["until"], until != "true" { query["until"] = until }
+    let (client, link) = await connect(opts)
+    let raw: Data
+    do { raw = try await client.get("/api/speed", query: query) } catch { link.close(); fail(error) }
+    link.close()
+    if opts.json { printRaw(raw); exit(0) }
+    do { print(try SpeedTable.decode(raw).text()) } catch { fail("the dashboard's answer did not parse: \(error)", code: 3) }
 case "brief":
     let src = await obtain(opts)
     print(IncidentBrief.markdown(verdict: src.verdict, glance: src.glance, route: src.route, connection: "cli"))

@@ -7,7 +7,7 @@
 // WHY A CLASSIFIER OVER A BOOLEAN FLAG
 //
 // The existing `stuck-queue` drift rule forks on a single question: is there an
-// idle runner or not? That answers two of seven causes. The others are invisible
+// idle runner or not? That answers two of ten causes. The others are invisible
 // — a label mismatch looks like a capacity problem when you can see only that
 // "all runners are busy", and host saturation looks like a capacity problem when
 // the headroom gate is refusing additions. Misreading the cause leads to the
@@ -21,8 +21,12 @@
 // 3. unserved               — no runner registered for this repo at all
 // 4. role-unserved          — repo has runners, but not for this known job role
 // 5. label-mismatch         — no runner matches the job's runs-on labels
-// 6. runner-down            — the repo's runner exists but is offline/dead/draining
+// 6. runner-down            — the repo's runner exists but is offline/dead/draining, and the
+//                             host agrees: GitHub's "offline" alone, for a runner the host
+//                             shows working, is not enough (lib/state.js ownLifeEvidence)
 // 7. concurrency-block      — workflow concurrency group limit reached, or account blocked
+//    night-cap              — the night cap (lib/night-cap.js) parked the runner, or every
+//                             runner for it is busy while the cap holds the host at its limit
 // 8. host-saturation        — the headroom gate is refusing additions
 // 9. repo-capacity          — all matching runners are busy; adding one would help
 // 10. github-delay          — eligible idle runner exists; probable GitHub dispatch lag
@@ -36,7 +40,7 @@
 // medium — corroborated but not definitive (busy + no capacity issues)
 // low    — indirect evidence only (everything looks fine, still queued)
 
-import { roleLabel } from './state.js';
+import { roleLabel, gitHubDisagreement } from './state.js';
 
 export const CAUSES = {
   TELEMETRY_UNAVAILABLE: 'telemetry-unavailable',
@@ -49,6 +53,7 @@ export const CAUSES = {
   HOST_SATURATION: 'host-saturation',
   REPO_CAPACITY: 'repo-capacity',
   GITHUB_DELAY: 'github-delay',
+  NIGHT_CAP: 'night-cap',
 };
 
 export const RECOMMENDED = {
@@ -62,7 +67,18 @@ export const RECOMMENDED = {
   [CAUSES.HOST_SATURATION]: 'Do not add another runner on this host. Let running jobs finish, reduce workflow fan-out, or add capacity on another host.',
   [CAUSES.REPO_CAPACITY]: 'Add a runner for this repo. The Capacity tab shows whether the host can take one.',
   [CAUSES.GITHUB_DELAY]: 'Probably fine — GitHub dispatch takes a few seconds. If the job is still queued in 2 minutes, check for GitHub API errors.',
+  [CAUSES.NIGHT_CAP]: 'Nothing to do, and not your code: the night cap starts this run when a slot frees or its window ends.',
 };
+
+// The night cap's words for one run, from the fast tick's context:
+// { active, until, maxBusy, window, busy, host }.
+function nightCapResult(nightCap, evidence) {
+  const host = nightCap.host ?? 'this host';
+  evidence.push(`Night cap: ${host} runs at most ${nightCap.maxBusy} CI jobs from ${String(nightCap.window).replace('-', ' to ')}; ${nightCap.busy} running now`);
+  return result(CAUSES.NIGHT_CAP, 'high', evidence, false, {
+    recommended: `Held by the night cap until ${nightCap.until}. It starts when a slot frees or the window ends. Not your code: do not re-run or change it.`,
+  });
+}
 
 /**
  * Classify why a single queued run has not been picked up.
@@ -77,9 +93,10 @@ export const RECOMMENDED = {
  * @param {boolean}  [opts.hasLintFindings] - Whether this run's own workflow job has a critical
  *                                            label finding (see lintFindingForRun)
  * @param {object}   [opts.lintFinding] - That finding, to cite in the evidence
+ * @param {object}   [opts.nightCap] - The night cap while it enforces: { active, until, maxBusy, window, busy, host }
  * @returns {{ cause, confidence, evidence: string[], recommended, actionEligible }}
  */
-export function classifyQueueCause({ run, runners, capacity, api = {}, collector = {}, runLabels = null, hasLintFindings = false, lintFinding = null } = {}) {
+export function classifyQueueCause({ run, runners, capacity, api = {}, collector = {}, runLabels = null, hasLintFindings = false, lintFinding = null, nightCap = null } = {}) {
   const evidence = [];
 
   // ---- telemetry availability -------------------------------------------
@@ -125,9 +142,9 @@ export function classifyQueueCause({ run, runners, capacity, api = {}, collector
   // ---- no runners at all -------------------------------------------------
   if (repoRunners.length === 0) {
     evidence.push('No runner is registered for this repo');
-    // Action-eligible, unlike every other non-capacity cause here. The field
-    // means "adding a runner would help", and for the six causes marked false it
-    // genuinely would not — a second runner shares a label mismatch, and another
+    // Action-eligible, like role-unserved and repo-capacity and unlike the
+    // rest. The field means "adding a runner would help", and for the seven
+    // causes marked false it genuinely would not — a second runner shares a label mismatch, and another
     // runner on a saturated host makes the saturation worse. A repo with no
     // runner is the opposite case: one runner is the entire remedy, and
     // RECOMMENDED has said so all along.
@@ -141,25 +158,24 @@ export function classifyQueueCause({ run, runners, capacity, api = {}, collector
 
   // ---- label mismatch ----------------------------------------------------
   // Only run if we have label information from the job API call.
-  if (runLabels && runLabels.length > 0) {
-    const needsLabels = runLabels.filter((l) => !['self-hosted', 'macos', 'linux', 'windows', 'x64', 'arm64'].includes(l.toLowerCase()));
-    if (needsLabels.length > 0) {
-      const registered = repoRunners.filter((r) => r.registered && r.ghStatus === 'online');
-      const anyMatch = registered.some((r) =>
-        needsLabels.every((l) => r.labels.map((x) => x.toLowerCase()).includes(l.toLowerCase()))
-      );
-      if (!anyMatch && registered.length > 0) {
-        evidence.push(`Job needs labels [${needsLabels.join(', ')}]`);
-        evidence.push(`Runners carry [${[...new Set(registered.flatMap((r) => r.labels))].join(', ')}]`);
-        const role = roleLabel(needsLabels);
-        const roleExists = role
-          && registered.some((r) => roleLabel(r.extraLabels ?? r.labels) === role);
-        if (role && !roleExists) {
-          evidence.push(`No ${role} runner is registered for this repo`);
-          return result(CAUSES.ROLE_UNSERVED, 'high', evidence, true);
-        }
-        return result(CAUSES.LABEL_MISMATCH, 'high', evidence, false);
+  const needsLabels = (runLabels ?? []).filter((l) => !['self-hosted', 'macos', 'linux', 'windows', 'x64', 'arm64'].includes(l.toLowerCase()));
+  const fits = (r) => needsLabels.every((l) => (r.labels ?? []).map((x) => x.toLowerCase()).includes(l.toLowerCase()));
+  if (needsLabels.length > 0) {
+    const registered = repoRunners.filter((r) => r.registered && r.ghStatus === 'online');
+    // Any registered runner that fits, online or not: a fitting runner that
+    // is offline or parked (lib/tiers.js) is runner-down, not config drift.
+    const anyMatch = repoRunners.some((r) => r.registered && fits(r));
+    if (!anyMatch && registered.length > 0) {
+      evidence.push(`Job needs labels [${needsLabels.join(', ')}]`);
+      evidence.push(`Runners carry [${[...new Set(registered.flatMap((r) => r.labels))].join(', ')}]`);
+      const role = roleLabel(needsLabels);
+      const roleExists = role
+        && registered.some((r) => roleLabel(r.extraLabels ?? r.labels) === role);
+      if (role && !roleExists) {
+        evidence.push(`No ${role} runner is registered for this repo`);
+        return result(CAUSES.ROLE_UNSERVED, 'high', evidence, true);
       }
+      return result(CAUSES.LABEL_MISMATCH, 'high', evidence, false);
     }
   }
 
@@ -175,13 +191,36 @@ export function classifyQueueCause({ run, runners, capacity, api = {}, collector
   }
 
   // ---- runners exist but are down/draining --------------------------------
-  const onlineRunners = repoRunners.filter((r) => r.registered && r.ghStatus === 'online' && r.launchdState === 'running' && !r.drainState);
-  const downRunners = repoRunners.filter((r) => r.registered && (r.ghStatus !== 'online' || r.launchdState !== 'running' || r.drainState));
+  // Judged on the runners that can take this job. The repo's other runners say
+  // nothing about it: on 2026-10-16 one repo's `ci` runner was parked while
+  // its idle `release` runner on another host was online, and every parked run
+  // read "an idle runner exists, GitHub is holding this run" (concurrency-block),
+  // which also dropped it from the tiers controller's queue.
+  const serving = needsLabels.length > 0 && repoRunners.some(fits) ? repoRunners.filter(fits) : repoRunners;
+  // "Online" needs GitHub OR the host: a runner GitHub lists as offline while
+  // the host shows it working is up, and GitHub's list is behind
+  // (lib/state.js markGitHubDisagreement; 2026-11-24 homelake). Only a runner
+  // both sides call down can make this run runner-down.
+  const disagree = new Map(serving.map((r) => [r.name, r.registered ? gitHubDisagreement(r) : null]));
+  const up = (r) => r.ghStatus === 'online' || Boolean(disagree.get(r.name));
+  const onlineRunners = serving.filter((r) => r.registered && up(r) && r.launchdState === 'running' && !r.drainState);
+  const downRunners = serving.filter((r) => r.registered && !onlineRunners.includes(r));
+  // Busy by GitHub, by the host's Runner.Worker, or by the disagreement's own
+  // evidence (a job in progress on it).
+  const busyNow = (r) => r.ghBusy || r.workingLocally || Boolean(disagree.get(r.name)?.working);
+  const disagreeing = onlineRunners.filter((r) => disagree.get(r.name));
+  for (const r of disagreeing.slice(0, 3)) evidence.push(disagree.get(r.name).reason);
+  if (disagreeing.length > 3) evidence.push(`and ${disagreeing.length - 3} more runner(s) GitHub calls offline that the host shows alive`);
 
   if (onlineRunners.length === 0 && downRunners.length > 0) {
     for (const r of downRunners) {
       if (r.drainState && r.hostOff) {
         evidence.push(`${r.name} is ${r.drainState}: host ${r.hostName ?? r.hostId} is switched off`);
+      } else if (r.drainState && r.drainBy === 'night-cap' && !r.hostOff) {
+        evidence.push(`${r.name} is parked by the night cap${nightCap?.until ? ` until ${nightCap.until}` : ''}`);
+      } else if (r.drainState && r.drainBy === 'tiers') {
+        // No twin is serving the job either, or it would be online above.
+        evidence.push(`${r.name} is ${r.drainState} by the tiers controller: parked until a host slot frees, so the job waits here and not against its timeout`);
       } else if (r.drainState) {
         evidence.push(`${r.name} is ${r.drainState}`);
       } else if (r.launchdState !== 'running') {
@@ -190,6 +229,23 @@ export function classifyQueueCause({ run, runners, capacity, api = {}, collector
         evidence.push(`${r.name} GitHub status: ${r.ghStatus}`);
       }
     }
+    // A runner the tiers controller parked comes back when a lane slot frees,
+    // and this run is in the queue it reads to choose which. That is a wait for
+    // capacity, and runner-down would say the run never starts: a critical
+    // alert, a repair to run, and "pointless" to anyone waiting on its checks.
+    // The night cap parked it: a runner comes back for this run when a slot
+    // frees, and every one comes back when the window ends. Not runner-down,
+    // which says the run never starts on its own.
+    if (downRunners.some((r) => r.drainState && r.drainBy === 'night-cap' && !r.hostOff)) {
+      return nightCap?.active
+        ? nightCapResult(nightCap, evidence)
+        : result(CAUSES.NIGHT_CAP, 'medium', evidence, false);
+    }
+    if (downRunners.some((r) => r.drainState && r.drainBy === 'tiers' && !r.hostOff)) {
+      return result(CAUSES.HOST_SATURATION, 'high', evidence, false, {
+        recommended: 'Nothing to do: the tiers controller resumes a parked runner for this run when a build-lane slot frees.',
+      });
+    }
     return result(CAUSES.RUNNER_DOWN, 'high', evidence, false);
   }
 
@@ -197,7 +253,7 @@ export function classifyQueueCause({ run, runners, capacity, api = {}, collector
   // If an online idle runner exists but is not accepting work, the likely cause
   // is GitHub's workflow concurrency mechanism rather than anything on this host.
   // We have no API access to concurrency slot state, so this is inferential.
-  const idleOnline = onlineRunners.filter((r) => !r.ghBusy && !r.workingLocally);
+  const idleOnline = onlineRunners.filter((r) => !busyNow(r));
   if (idleOnline.length > 0) {
     // This is GitHub-delay if the wait is short, concurrency-block if it is not.
     // We'll distinguish by wait time: >3 min with an idle runner is a strong
@@ -239,6 +295,17 @@ export function classifyQueueCause({ run, runners, capacity, api = {}, collector
     return result(CAUSES.GITHUB_DELAY, 'low', evidence, false);
   }
 
+  // ---- the night cap --------------------------------------------------------
+  // Every runner that can take it is busy, and the cap is what keeps another
+  // from starting (and the headroom gate from adding one).
+  const capped = nightCap?.active
+    && serving.some((r) => nightCap.hostId == null || r.hostId == null || r.hostId === nightCap.hostId);
+  if (capped) {
+    const busyHere = onlineRunners.filter(busyNow);
+    if (busyHere.length) evidence.push(`All ${busyHere.length} runner(s) for this repo are executing a job`);
+    return nightCapResult(nightCap, evidence);
+  }
+
   // ---- host saturation ----------------------------------------------------
   if (capacity && !capacity.ok) {
     for (const reason of capacity.reasons ?? []) {
@@ -249,7 +316,7 @@ export function classifyQueueCause({ run, runners, capacity, api = {}, collector
   }
 
   // ---- repo capacity (all runners busy) ------------------------------------
-  const busyRunners = onlineRunners.filter((r) => r.ghBusy || r.workingLocally);
+  const busyRunners = onlineRunners.filter(busyNow);
   if (busyRunners.length > 0) {
     evidence.push(`All ${busyRunners.length} runner(s) for this repo are executing a job`);
     if (capacity?.ok) evidence.push('Host has headroom to accept a new runner');

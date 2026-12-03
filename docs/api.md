@@ -131,19 +131,36 @@ itself.
 open until the PR's checks finish, for at most `wait` seconds (300 at most).
 It returns one of four states:
 
-- `green`: every check passed. Only `success`, `skipped` and `neutral` count
-  as a pass.
+- `green`: every check passed, and GitHub agrees: every workflow run it has
+  for the head commit is completed, every job of each run passed, and nothing
+  new appeared for 30 seconds. Only `success`, `skipped` and `neutral` count
+  as a pass. `verified` says what GitHub's side covered
+  (`{ head, runs, jobs, checks }`).
 - `red`: a check finished without passing. `cancelled` is red, and `hint`
   says so.
-- `pending`: the wait ran out. Ask again.
+- `pending`: the wait ran out. Ask again. When the
+  [night cap](admission-and-scaling.md#night-cap) holds one of the checks, it
+  carries `heldBy: "night-cap"`, `notYourCode: true` and a `reason` that names
+  the cap and the hour it ends. Keep waiting.
 - `pointless`: waiting can't end well. `reason` says why: the host is down,
   the disk floor is holding jobs, GitHub is refusing the account's jobs, a
   queued check has a cause that never clears on its own, the repo's only
   runner is dead, or a job was orphaned (`orphans` lists them with their
   recovery).
 
-A PR's checks are its head commit's checks. An older commit's result never
-answers for the PR, even after a force-push.
+A PR's checks are its head commit's checks, and GitHub names the head (the
+PR's branch ref while it is open, since the PR's own `head.sha` catches up a
+moment after a push). An older commit's result never answers for the PR, even
+right after a push or a force-push.
+
+A green is never the fleet view's alone. The view rolls up the runs it has
+seen, and right after a push it has not seen them all: runs for `push` and
+`pull_request` register separately, a `workflow_run` run only after the run it
+follows completes, and a job behind `needs:` only when its needs finish. So
+before a green ends the wait the daemon reads `actions/runs?head_sha=` and each
+completed run's jobs, and holds the green (`pending`, with `reason`) until all
+of them are done and GitHub has been quiet for 30 seconds. If GitHub does not
+answer, the wait stays pending rather than trust the view.
 
 The answer comes from the fleet view (`source: "fleet"`) unless the view is
 stale, has no runs for the target, or is behind a re-run. In those cases the
@@ -210,6 +227,10 @@ The server is stateless. It answers each POST with one JSON response and
 opens no event stream, so `GET /mcp` is 405 and a daemon restart doesn't drop
 a client's session.
 
+For a chat tool's connector (claude.ai, ChatGPT), the same server is published
+through a tunnel on a separate listener that requires OAuth sign-in. See
+[Chat tools](remote-access.md#chat-tools-claudeai-chatgpt).
+
 ### Command line (`fleet`)
 
 `dashboard/bin/fleet.mjs` is `/api/v1` from a shell: one file, Node 22, no
@@ -270,6 +291,16 @@ tier, the `actions` this tick took (enforce) or would take (observe), what was
 `deferred` and why, and the recent `history`. The glance carries a compact
 `tiers` object (mode, overflow, since, reason, triggers, drainInMs, lanes,
 counts, lastAction) whenever the mode is not `off`.
+
+`nightCap` is the night cap's latest decision
+([Night cap](admission-and-scaling.md#night-cap)): `mode`, `active` (inside
+the window and not off), `window`, `timeZone`, `maxBusy`, `busy`, `slots`,
+`until`, `endsAt` or `startsAt`, `parked`, the runs `held` for a slot, the
+runners `slotted` to queued jobs, this tick's `actions`, `deferred`,
+`problems` with its settings, and the recent `history`. The glance carries a
+compact `nightCap` (mode, active only while enforcing, inWindow, window,
+timeZone, host, maxBusy, busy, until, endsAt, startsAt, parked, held, reason)
+whenever the mode is not `off`, and `diagnose_repo` repeats it.
 
 ### `GET /api/stream`
 
@@ -333,7 +364,8 @@ entries carry `etaStartMs` and `etaDoneMs` as `[p50, p90]` ranges and
 `etaBasis` saying what the estimate waits behind; both are absent when the
 cause never clears on its own. `failures` lists failed runs from the last two hours with their
 failure class (see `lib/failures.js`); `notYourCode` is true for `runner-lost`,
-`account-blocked`, `account-quota` and `no-runner`, the classes whose first move
+`host-broken`, `account-blocked`, `account-quota`, `no-runner` and
+`admission-hold`, the classes whose first move
 is not reading the diff. `schema` changes only on a breaking change; new fields may appear at
 any time and decoders should ignore what they do not know.
 
@@ -348,7 +380,7 @@ any time and decoders should ignore what they do not know.
 | 4 | `shm-low` | warning | fewer than `FLEET_SHM_LOW_FREE` System V shared memory segments are free on a reporting host, counting orphans the next job hook will remove as free, or that host's `hooks/shm-reap.sh` logged a `low` event in the last 30 min. Critical, titled "full", when none are free |
 | 5 | `saturated` | warning | two or more `runner-lost` jobs in an hour, sustained paging, or critical memory pressure. A run queued because the headroom gate is at capacity is `waiting`, not this |
 | 6 | `account-blocked` | warning | an `account-blocked` or `account-quota` job in the last 6 hours |
-| 7 | `config-drift` | warning | an orphan or label mismatch, or a queue cause that waiting cannot fix (`unserved`, `role-unserved`, `label-mismatch`, `github-hosted`) |
+| 7 | `config-drift` | warning | an orphan or label mismatch, a runner or host `xcode-*` label that names an Xcode its jobs do not get (`xcode-label`, checked daily), or a queue cause that waiting cannot fix (`unserved`, `role-unserved`, `label-mismatch`, `github-hosted`) |
 | 8 | `waiting` | ok | runs are queued or held for an admission slot, and nothing above explains them |
 | 9 | `clear` | ok | none of the above |
 
@@ -386,7 +418,17 @@ time, admission-held time and jobs lost to the host (`today`), the week's
 incident count, per-rung counts, mean time to clear and longest-waiting repos
 (`week`), runners that lost jobs (`flaky`), and two hours of host samples
 downsampled for sparklines (`samples`: `[ts, load per core, swap-ins/s, disk
-free GB, busy runners]`). `days` is 1–30.
+free GB, busy runners]`), and the runs the closed-PR sweep cancelled or, in dry
+run, would cancel (`sweeps`: `at`, `repo`, `runId`, `pr`, `merged`, `workflow`,
+`dryRun`, `ok`, `outcome`). `days` is 1–30.
+
+### `GET /api/sweeps/closed-prs`
+
+The closed-PR sweep's switches (`enabled`, `dryRun`, `repos`, `intervalMs`,
+`minQueuedMs`, `recheckMs`) and its last pass (`last`: `at`, `considered`, `skipped`, and
+`items`, one per run it cancelled, would cancel, or left because it had started
+since). `last` is null until a pass has run. See
+[Queued runs of merged or closed PRs](cockpit/verdict.md#queued-runs-of-merged-or-closed-prs).
 
 ### `GET /api/runner?name=<runner-name>`
 
@@ -426,7 +468,13 @@ Recent autoscale decisions.
 
 ### `GET /api/admission?limit=60`
 
-Job admission decisions. `limit` defaults to 60, max 500.
+Job admission decisions. `limit` defaults to 60, max 500. With
+[lanes](admission-and-scaling.md#lanes) on, rows carry `lanes`, `lane`,
+`lane_source`, `heavy_busy`, `light_busy`, `heavy_limit`, `light_limit`,
+`total_limit`, `lane_would_hold`, `lane_wait_s` and `lane_reason`, waiting
+entries carry `lane`, and the summary has a `lanes` block: `mode`, `limits`,
+`running` and `waiting` per lane, and over 24 h `heldLanesWouldAdmit`,
+`admittedLanesWouldHold`, `waitedS` against `laneWaitS` and `byLane`.
 
 ### `GET /api/run-status?repo=owner/name&run=123`
 
@@ -435,6 +483,53 @@ fetched with the daemon's token and cached for 20 s. Held admission hooks poll
 this to notice a run that ended while they waited: runner LaunchAgents set
 `SessionCreate`, so `gh` inside a job cannot read the keychain token. 400 for a
 malformed query, 404 for a repo this fleet does not serve.
+
+### `GET /api/job-class?repo=owner/name&job=<id>&short_s=90`
+
+`{ "repo", "job", "class": "light"|"heavy"|"unknown", "p50Ms", "n", "source", "shortJobS" }`:
+the [admission lane](admission-and-scaling.md#lanes) for a job, which
+`hooks/job-started.sh` asks for every job its patterns do not name. `job` is
+`GITHUB_JOB` (the job's YAML id); a display name such as `ios / test` also
+works. The median is over the job's newest 30 releases in the last 14 days
+from the admission log (`ran_s`, which leaves the hold out), or, with fewer
+than 5 of those, its successful GitHub job rows matched by name or by
+`% / <id>` (whose durations include any hold). `light` when the median is
+under `short_s` seconds (the hook's `FLEET_ADMIT_SHORT_JOB_S`; the host's
+`fleet.env` when omitted); `unknown` with fewer than 5 samples, which the hook
+treats as heavy. `source` is `admission`, `jobs` or `none`. Cached for 60 s.
+400 for a malformed query. No auth, like `/api/run-status`.
+
+### `GET /api/job-priority?repo=owner/name&run=123&label=priority`
+
+`{ "priority": true, "pr": 512, "label": "priority" }`: whether a workflow run
+belongs to a PR carrying the label (`label` defaults to `priority`, matched
+without regard to case), for the [priority lane](admission-and-scaling.md#priority-lane).
+`hooks/job-started.sh` asks once a job has to wait, then every 30 s. The run's
+PR comes from its `pull_requests` (cached for good) and the PR's labels from
+the issues API with the daemon's token (cached 30 s per PR). `pr` is null for
+a run of no PR. 400 for a malformed query, 404 for a repo this fleet does not
+serve. No auth, like `/api/run-status`.
+
+### `GET /api/load-by-busy?days=7`
+
+`{ "days", "host", "since", "samples", "cores", "rows": [{ "busy", "n", "p50", "p90" }], "lanes" }`:
+this host's load1 p50 and p90 per number of busy runners over the window
+(1–90 days), from the per-minute `host_samples`. `busy` counts runners GitHub
+shows busy, which includes jobs the admission hook is holding. `lanes` is the
+`lanes` block of `/api/admission` (null while lanes are off). `cockpit load`
+prints it.
+
+### `GET /api/speed?days=14&until=<date|ms>`
+
+The CI speed plan's measures over the window (1–90 days, ending `until`,
+default now): `measures` (id, label, value, unit, target scaled to the window,
+met), `lanes` (per lane: admits, slot-hours, hours waited, wait p50/p90, and
+the same by host and by trigger) from `admission_events_dedup`,
+`jobHoursByTrigger`, `scheduled` (job-hours by Eastern start hour) and
+`releaseTagRuns`, and `lanePins`: the weekly lane-pin check (`heavyShort`,
+heavy jobs whose p90 run is under 90 s over 20 or more runs; `lightLong`, light
+jobs whose median is over 3 min), re-run at once with `refresh=1`.
+`cockpit speed` prints it. No GitHub call.
 
 ### `GET /api/simulate` (POST)
 

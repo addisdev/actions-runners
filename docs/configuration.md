@@ -56,11 +56,55 @@ Used by `healthctl.sh` and `scripts/health-repair-launchd.sh`. See
 | `FLEET_HEALTH_INTERVAL` | `60` | Seconds between `health.sh --repair` sweeps. Reinstall after changing: `./healthctl.sh install`. |
 | `FLEET_HEALTH_LOG` | `logs/fleet-health-repair.log` under `FLEET_ROOT` | Where the repair LaunchAgent writes stdout/stderr. |
 | `FLEET_HEALTH_LOCK` | `.health-repair.lock.d` under `FLEET_ROOT` | Lock directory preventing overlapping sweeps. |
+| `FLEET_HEALTH_STATE_URL` | `http://127.0.0.1:$FLEET_PORT/api/state` | Where a sweep reads GitHub's view of the runners, at no GitHub cost. Empty means always ask GitHub. |
+| `FLEET_HEALTH_STATE_MAX_AGE_S` | `180` | A dashboard whose last tick is older than this is not trusted, and the sweep asks GitHub. |
+| `FLEET_HEALTH_GH_CACHE` | `600s` | How long `gh` may reuse a repo's runner list when the dashboard cannot answer. |
+| `FLEET_HEALTH_RESTART_COOLDOWN_S` | `600` | A runner `--repair` restarted for GitHub's "offline" alone is not restarted again for this long, so the new listener can win its session back. |
+| `FLEET_HEALTH_MASS_OFFLINE` | `3` | When this many listeners running on the host are listed offline in one sweep, `--repair` restarts none of them: that is GitHub or the network. `0` turns the hold off. A dead or unloaded launchd job is still restarted. |
+| `FLEET_HEALTH_STAMP_DIR` | `logs/health-restarts` under `FLEET_ROOT` | Where `--repair` records when it last restarted each runner. |
 
 The LaunchAgent label is `<FLEET_LABEL_PREFIX>.fleet-health` (default
 `com.runner-fleet.fleet-health`). Set `FLEET_LABEL_PREFIX` before
 `./healthctl.sh install`; changing it later requires uninstall under the old
 label and reinstall.
+
+## Disk cleanup
+
+Used by `cleanup.sh` and `cleanupctl.sh`. See
+[Operations → Disk cleanup](operations.md#disk-cleanup).
+
+| Variable | Default | What it does |
+|---|---|---|
+| `FLEET_CLEANUP_PRESSURE_GB` | `FLEET_ADMIT_MIN_FREE_DISK_GB` + 20 | Below this much usable disk, `--auto` acts on every tick and takes the pressure steps too. |
+| `FLEET_CLEANUP_RUNNER_CACHE_DAYS` | `7` | Remove a runner's warm build caches (everything beside the checkout in `_work/<repo>/` that is not a git checkout: `DerivedData-*`, `spm-*`, `venvs`, `venv-kit-*`, `duckdb-native-work`, …) unused this long; under pressure, all of them. `cleanup.sh` does it to idle runners, the job-completed hook to the job's own workspace ([`hooks/work-trim.sh`](reference/scripts.md#hookswork-trimsh)). |
+| `FLEET_CLEANUP_LOCK_BUDGET_S` | `40` | How long `cleanup.sh` may hold the admission mutex while it trims one idle runner's `_work` (at most 50: the hooks take a mutex older than 60 s for wreckage). Past it the trim stops and the rest waits for the next pass. |
+| `FLEET_WORK_TRIM` | `1` | `0` stops the job-completed hook from trimming the job's workspace; `cleanup.sh` still trims idle runners. |
+| `FLEET_WORK_TRIM_KEEP` | (none) | Space-separated shell patterns of cache names in `_work/<repo>/` that the pressure rule leaves alone (for example `venvs DerivedData-*`). The unused rule still applies. |
+| `FLEET_WORK_TRIM_LOG` | `logs/work-trim.log` | Where the hook writes what it gave back, one block per job. |
+| `FLEET_CLEANUP_SIM_MAX_GB` | `3` | Erase an idle runner's `ci-` or `agent-shots-` simulator past this size. |
+| `FLEET_CLEANUP_SIM_STALE_HOURS` | `24` | Delete (not erase) a `ci-` or `agent-shots-` simulator that is shut down and untouched (device.plist, `lastBootedAt`) for this many hours, unless its runner is building or Load Warden or the Fleet Runner registry lists it; its job creates it again. Runs in the daily full pass. |
+| `FLEET_CLEANUP_SIM_IDLE_DAYS` | (unset) | The old setting, in days; used when `FLEET_CLEANUP_SIM_STALE_HOURS` is not set. |
+| `FLEET_CLEANUP_WARDEN` | `warden` | Load Warden's CLI. A device `warden status --json` names is kept; a warden that does not answer stops the simulator pass. Empty skips the check. |
+| `FLEET_CLEANUP_LAB_DEVICES_URL` | `http://127.0.0.1:8789/api/devices` | The Fleet Runner device registry. A device it lists is kept; a registry that does not answer stops the simulator pass. Set it empty on a host without Fleet Runner. |
+| `FLEET_CLEANUP_DIAG_DAYS` | `5` | Delete runner `_diag` logs older than this. |
+| `FLEET_CLEANUP_TMPDIR` | the user's temp folder | Where Robolectric's unpacked native runtimes (`robolectric-*`) are removed once a day old. |
+| `FLEET_CLEANUP_SIM_PRESSURE_GB` | `1` | ...and past this under pressure. |
+| `FLEET_CLEANUP_FULL_EVERY_S` | `86400` | `--auto` runs a full pass at least this often. |
+| `FLEET_CLEANUP_AVD_KEEP_DAYS` | `14` | Keep a runner's quick-boot snapshot AVD (`ci-<runner>-a<api>-<target>-<profile>`, the kit's `emulator_snapshot`) until it has gone this long without a boot. |
+| `FLEET_CLEANUP_AVD_KEEP_GB` | `30` | The snapshot AVDs in all. Over it, even on a quiet `--auto` tick, idle runners' snapshots (`snapshots/` inside the AVD) go, least recently used first; the AVD stays. |
+| `FLEET_CLEANUP_DEVICE_IDLE_DAYS` | `3` | Untouched this many days: a runner's idle snapshot AVD is wiped to its base images (its `*.img.qcow2` overlays, `snapshots/` and `ci-snapshot.key` go; the AVD stays, so its next job boots clean and saves a new snapshot), and any other shut-down simulator is erased with `simctl erase` (never deleted). Below the admission floor every idle snapshot AVD is wiped, whatever its age, before any other step. Neither touches a booted simulator, an AVD with `hardware-qemu.ini.lock` or an open emulator, a building runner's device, or one Load Warden or the Fleet Runner registry lists. |
+| `FLEET_CLEANUP_DEVICE_KEEP` | `fleet* gf-*-own wear-shots-* dzh-* r4-*` | Shell patterns of simulator and AVD names no step touches (the Fleet Runner lab's own devices). Setting it replaces the list. |
+| `FLEET_CLEANUP_SIM_ERASE_MIN_MB` | `256` | An idle simulator (the rule above) with less data than this is not worth erasing. Measured with `du`: `simctl`'s `dataPathSize` lags by days. |
+| `FLEET_CLEANUP_GRADLE_CREATED_DAYS` | (unset) | Write `~/.gradle/init.d/fleet-cache-retention.gradle` so Gradle's own cleanup removes transform outputs and other created resources unused this many days (Gradle's default is 7). Unset, the script is removed. Gradle 8.0 or newer; older versions ignore it. |
+| `FLEET_CLEANUP_AVD_PREFIXES` | `ci shots` | AVD name prefixes that mark a runner's own emulator. Nothing else is touched. |
+| `FLEET_CLEANUP_EMU_ORPHAN_MIN_S` | `300` | Stop a CI emulator whose parent is launchd and whose runner runs no job once it is this old (on every tick). |
+| `FLEET_CLEANUP_SIM_STRAY_S` | `21600` | Shut down (never erase or delete) a booted simulator this old that no host process outside the device names, while Simulator.app is closed (on every tick). |
+| `FLEET_CLEANUP_SIM_CRASH_KEEP_DAYS` | `3` | Delete crash reports from Apple's own simulator daemons older than this (daily full pass). App crashes and host reports are kept. |
+| `FLEET_EMULATOR_CLEANUP` | `1` | The job-completed hook stops an emulator the job left running on its runner's AVD (`adb emu kill`, then SIGTERM, SIGKILL last). `0` turns it off. |
+| `FLEET_CLEANUP_INTERVAL` | `900` | Seconds between `--auto` ticks. Reinstall after changing: `./cleanupctl.sh install`. |
+| `FLEET_CLEANUP_LOG` | `~/Library/Logs/runner-cleanup.log` | Where the cleanup LaunchAgent writes stdout/stderr. |
+
+The LaunchAgent label is `<FLEET_LABEL_PREFIX>.runner-cleanup`.
 
 ## Grouping variables
 
@@ -96,6 +140,9 @@ that `fleetctl.sh install` writes. To change after install:
 | `FLEET_AGENT_TOKEN` | (from file) | Agent token value directly in env. Overrides the file. | Yes |
 | `FLEET_AGENT_TOKENS_FILE` | `dashboard/.fleet-agent-tokens.json` | Hashes for host-scoped agent tokens generated by `fleetctl.sh agent-token --host`. A scoped host must use its own token; unscoped hosts may keep the shared token during a staged rollout. | Yes |
 | `FLEET_DEVICE_TOKENS_FILE` | `dashboard/.fleet-device-tokens.json` | Mode-0600 hashes and metadata for individually revokable paired-browser tokens. | Yes |
+| `FLEET_PUBLIC_PORT` | (off) | Loopback port of the public MCP listener for chat tools. Set with `FLEET_PUBLIC_URL` by `fleetctl.sh remote funnel on` or `remote cloudflare on`. See [Chat tools](remote-access.md#chat-tools-claudeai-chatgpt). | Yes |
+| `FLEET_PUBLIC_URL` | (off) | The https origin a tunnel publishes `FLEET_PUBLIC_PORT` at, used as the OAuth issuer. | Yes |
+| `FLEET_OAUTH_CLIENTS_FILE` | `dashboard/.fleet-oauth-clients.json` | Mode-0600 store of chat-tool clients registered through OAuth. | Yes |
 | `FLEET_DATABASE_URL_FILE` | (unset) | Mode-0600 file containing the managed PostgreSQL URL. Enables shared snapshots, commands, settings, and leader election. | Yes |
 | `FLEET_REPLICA_ID` | short hostname | Stable unique control-plane/host ID for this Mac. | Yes |
 | `FLEET_HOST_NAME` | short hostname | Human-readable host name shown in the dashboard. | Yes |
@@ -104,8 +151,9 @@ that `fleetctl.sh install` writes. To change after install:
 | `FLEET_HOST_LABELS` | (empty) | Comma-separated capability labels for the coordinator host (e.g. `xcode-16,macos-15`). Used by placement to match jobs to eligible hosts. **Leaving it empty means the host advertises nothing, so placement refuses every scale-up that needs a label** — see the note below. | Yes |
 | `FLEET_READ_ONLY` | `0` | Set to `1` to disable the control plane entirely. | Yes |
 | `FLEET_HOLD_DRAINS` | `1` | Stop a drained runner that launchd started again (login, reboot) within a tick, keeping its drain owner. `0` leaves it running. Also read by the agent. | Yes |
-| `FLEET_FAST_MS` | `15000` | Fast-loop interval while busy, ms. | No |
-| `FLEET_IDLE_MS` | `45000` | Fast-loop interval at rest, ms. | No |
+| `FLEET_FAST_MS` | `15000` | Fast-loop interval while busy, ms. Each busy poll spends about two counted calls per repo from the login's shared 5,000 an hour; ultra runs `45000`. Carried into the plist from `fleet.env` by `fleetctl.sh install`. | No |
+| `FLEET_IDLE_MS` | `45000` | Fast-loop interval at rest, ms. Carried into the plist from `fleet.env` by `fleetctl.sh install`. | No |
+| `FLEET_GITHUB_SHARE` | `0.5` | The share of the login's hourly GitHub allowance (5,000 calls) the daemon keeps to. Every session, agent and hook on the login spends the same allowance; past this share of it in GitHub's current window the fast loop slows to 30, 60 or 120 s. The dashboard shows the window as `collector.apiWindow`. `0` or `1` turns it off. Carried into the plist from `fleet.env` by `fleetctl.sh install`. | No |
 | `FLEET_SLOW_MS` | `900000` (15 min) | Slow-loop interval, ms. | No |
 | `FLEET_ALERTS` | `1` | Set to `0` to disable the alerts system. | No |
 | `FLEET_ALERT_CONFIG` | `dashboard/alerts.config.json` | Alert configuration file. | No |
@@ -113,6 +161,7 @@ that `fleetctl.sh install` writes. To change after install:
 | `FLEET_BACKFILL_MS` | `600000` (10 min) | How often a backfill pass runs, until it has caught up. | No |
 | `FLEET_BACKFILL_CALLS` | `350` | API calls one pass may spend. Bounded on purpose: ~1,100 runs need ~1,100 job calls, and a greedy sweep starves the fast loop. | No |
 | `FLEET_BACKFILL_FLOOR` | `1500` | Rate-limit budget the backfill will not dip below, so the fast loop always has calls left. | No |
+| `FLEET_REPO_FETCH_CONCURRENCY` | `6` | Per fast tick: how many repos are read from GitHub at once (about five requests each: runners, runs, three active-run statuses). Unbounded, 39 repos was ~195 requests in flight, past GitHub's limit of 100 concurrent requests, and the 429 stopped every read. | Yes |
 | `FLEET_SETTLE_CALLS` | `12` | Per fast tick: re-fetches of jobs whose run just completed but whose row still has no conclusion (`lib/settle.js`). The backfill's settle phase catches anything over budget. | No |
 | `FLEET_BACKUP_DIR` | `dashboard/backups` | Destination directory for `./fleetctl.sh backup`. | No |
 | `FLEET_COLLECTOR_STALE_MS` | `240000` (4 min) | Snapshot age after which `/api/health` reports `stale: true` and metrics mark the collector stale. | No |
@@ -241,7 +290,11 @@ Set it to what the host can actually run. The safe way to derive it is from the
 runners already on the host: if a runner there carries `ci` and runs jobs with
 it, the host can serve `ci`. Do not add a label for something not installed — a
 host advertising `xcode-27` without it does not fail at placement, it fails
-halfway through somebody's build.
+halfway through somebody's build. An `xcode-*` label here must name the
+**selected** Xcode: `scripts/join-host.sh` fails preflight otherwise,
+`register.sh` refuses the runner autoscale would place with it, and fleetd's
+daily check reports it under `config-drift`
+([the rule](reference/scripts.md#scriptsxcode-labelsh)).
 
 ## Capacity and autoscaling
 
@@ -293,9 +346,34 @@ judge the host by the limits the hooks actually enforce. After changing any of t
 | `FLEET_ADMIT_MIN_FREE_DISK_GB` | `40` | Refuse job (then admit after max wait) below this much usable disk: plain free plus what macOS can purge, as macOS reports it for important use. |
 | `FLEET_ADMIT_MIN_PLAIN_FREE_GB` | `15` | Hard floor on plain `df` free, which a purge takes time to raise. |
 | `FLEET_DISK_PROBE` | (macOS probe) | `df` makes both floors read plain `df`, ignoring purgeable space. Hosts without `osascript` always do. |
+| `FLEET_ADMIT_HEAVY_MAX_SWAPINS_PER_S` | `500` | Hold a job outside the light lane while pages read back from swap exceed this rate. `0` turns it off. The first job after two quiet minutes waits 2 s for a baseline. |
+| `FLEET_ADMIT_HEAVY_PRESSURE_LEVEL` | `4` | Hold a job outside the light lane while the kernel's memory pressure level is at or above this (4 critical, 2 warning). `0` turns it off. |
 | `FLEET_ADMIT_POLL_S` | `5` | How often a held job re-checks. |
 | `FLEET_ADMIT_MUTEX_TRIES` | `50` | Mutex spin attempts per wait-loop tick in `enforce` mode. |
 | `FLEET_ADMIT_SLOT_TTL_S` | `21600` | Slot lease TTL in seconds. |
+| `FLEET_ADMIT_LANES` | `off` | `off` / `observe` / `enforce`: [admission lanes](admission-and-scaling.md#lanes). `observe` keeps the single lane deciding and logs what the lanes would have decided. |
+| `FLEET_ADMIT_TOTAL_MAX_CONCURRENT` | `FLEET_ADMIT_MAX_CONCURRENT` | The total cap the lanes apply. |
+| `FLEET_ADMIT_HEAVY_MAX_CONCURRENT` | `4` | Heavy jobs at once; Simulator jobs count here too. |
+| `FLEET_ADMIT_LIGHT_MAX_CONCURRENT` | `12` | Light jobs at once. `FLEET_ADMIT_SHORT_MAX_CONCURRENT` is accepted as an alias. |
+| `FLEET_ADMIT_HEAVY_PATTERNS` | (none) | Space-separated `repo:job` shell patterns that are always heavy. `job` is `GITHUB_JOB`, the job's YAML id; `repo` may omit the owner. Exact entries (no `*`, `?` or `[`) are checked before exact light ones; wildcard entries after every exact entry, before wildcard light ones. |
+| `FLEET_ADMIT_LIGHT_PATTERNS` | (none) | The same, always light. An exact entry (`repo:job` or `owner/repo:job`) beats a heavy wildcard. |
+| `FLEET_ADMIT_SHORT_JOB_S` | `90` | A job the patterns do not name is light when its recent median run (`/api/job-class`) is under this many seconds, with at least 5 runs; otherwise heavy. |
+| `FLEET_ADMIT_CLASS_CACHE_S` | `300` | How long the hook reuses the daemon's answer for one repo and job. |
+| `FLEET_ADMIT_CLASS_URL` | `/api/job-class` beside `FLEET_ADMIT_STATUS_URL` | Where the hook asks a job's class. Empty, or an empty `FLEET_ADMIT_STATUS_URL`, skips it: unnamed jobs are then heavy. |
+
+### Priority lane variables
+
+[Priority lane](admission-and-scaling.md#priority-lane): a PR carrying the label takes the next free slot in its lane.
+
+| Variable | Default | What it does |
+|---|---|---|
+| `FLEET_ADMIT_ORDER` | `off` | Short jobs first in the heavy line (with `FLEET_ADMIT_LANES=enforce` only): `observe` keeps arrival order and logs what the order would pick at each heavy admission; `enforce` lets the waiting job with the shortest median run (`/api/job-class`) go first. See [admission](admission-and-scaling.md#short-jobs-first). |
+| `FLEET_ADMIT_ORDER_AGE_S` | `600` | A heavy job that has waited this long goes back to arrival order, ahead of every job that has not, so a shorter job can only pass it before then. |
+| `FLEET_ADMIT_PRIORITY` | `on` | `off` turns the priority lane off: arrival order only, and the daemon is never asked. |
+| `FLEET_ADMIT_PRIORITY_LABEL` | `priority` | The PR label that gives its jobs priority (matched without regard to case). `cockpit priority --label <name>` if you change it. |
+| `FLEET_ADMIT_PRIORITY_STARVE_MIN` | `45` | Starvation guard: a job held this many minutes while a priority job was ahead of it stops yielding and goes by arrival. `0` = never. |
+| `FLEET_ADMIT_PRIORITY_CHECK_S` | `30` | How often a waiting job asks again whether its PR has the label (minimum 5). |
+| `FLEET_ADMIT_PRIORITY_URL` | `/api/job-priority` beside `FLEET_ADMIT_STATUS_URL` | Where the hook asks. Empty, or an empty `FLEET_ADMIT_STATUS_URL`, means no priority. |
 
 Eligible enforced waiters are FIFO. A Simulator waiter blocked by its
 resource-specific limit does not prevent an unrelated waiter from using free
@@ -322,16 +400,64 @@ tiers work and why the timers are what they are:
 | `FLEET_TIERS_DRAIN_AFTER_S` | `600` | Drain the overflow tier again after this long with every primary lane below cap, nothing queued and no unfit verdict rung. |
 | `FLEET_TIERS_PRIMARY_STALE_S` | `180` | The primary counts as down when its heartbeat is older than this (a remote primary only). |
 | `FLEET_TIERS_SELF_DRAIN` | `1` | `0` turns off primary self-drain (and resumes runners it drained). |
+| `FLEET_TIERS_PARK` | `1` | Self-drain a primary runner with no standby twin too ("park" it), so its jobs wait in GitHub's queue instead of in the admission hook, where the wait counts against `timeout-minutes`; parked runners come back one per free lane slot, oldest queued run first. `0` keeps a twinless runner online at cap. See [tiers](design/tiers.md#parking-no-twin). |
 | `FLEET_TIERS_SELF_DRAIN_AFTER_S` | `60` | A primary lane starts self-draining once it has been at its cap this long. |
 | `FLEET_TIERS_SELF_RESUME_AFTER_S` | `300` | Self-drained primary runners come back once their lane has had room this long... |
 | `FLEET_TIERS_SELF_MIN_HOLD_S` | `600` | ...and not before the lane has been self-draining this long. Resumes that keep a repo served (no twin, primary-only, self-drain off) never wait. |
 | `FLEET_TIERS_SELF_MIN_OPEN_S` | `300` | A lane does not start self-draining again sooner than this after its runners came back. |
+| `FLEET_TIERS_ADMIT_RESUME_AFTER_S` | `300` | A host whose admission hook would hold every job (disk under its own `FLEET_ADMIT_MIN_FREE_DISK_GB` or `FLEET_ADMIT_MIN_PLAIN_FREE_GB`) has all its runners drained. It gets them back once it has been able to admit this long. |
 | `FLEET_TIERS_BUILD_CAP` | `FLEET_ADMIT_MAX_CONCURRENT` | The primary's build-lane cap, if it differs from the admission setting `fleetctl.sh` passes through. |
 | `FLEET_TIERS_SIMULATOR_CAP` | `FLEET_ADMIT_SIMULATOR_MAX_CONCURRENT` | The primary's Simulator-lane cap; runners in the lane are the ones `FLEET_SIMULATOR_RUNNERS` matches. `0`: no Simulator lane. |
 
 The standby host's agent needs `FLEET_AGENT_ALLOW_COMMANDS=1` to carry out
 `tiers.drain` and `tiers.resume`; `FLEET_AGENT_COMMANDS` can narrow it to
 drain and resume only.
+
+## Night cap variables
+
+Read by the coordinator's daemon (`dashboard/lib/night-cap.js`) from
+`fleet.env` on every fast tick, so a change, switching it off included, takes
+effect within a tick and needs no restart. It caps this host's own runners.
+How it works: [Night cap](admission-and-scaling.md#night-cap).
+
+| Variable | Default | What it does |
+|---|---|---|
+| `FLEET_NIGHT_CAP_MODE` | `off` | `off` / `observe` / `enforce`. `observe` logs and shows what it would park or resume and touches nothing. `enforce` parks runners beyond the free slots inside the window. `off` resumes every runner it parked (never anyone else's). Anything else reads as `off`. |
+| `FLEET_NIGHT_CAP_WINDOW` | `22:00-06:00` | The window, `HH:MM-HH:MM` in local wall-clock time. A start after the end runs across midnight. On a DST night the window is as long as the clock says (9 h or 7 h for the default). |
+| `FLEET_NIGHT_CAP_MAX_BUSY` | `2` | Busy runners allowed inside the window (a `Runner.Worker` running, or GitHub reporting the runner busy). `0` parks every idle runner. |
+| `FLEET_NIGHT_CAP_TZ` | the host's zone | IANA time zone the window is read in, e.g. `America/New_York`. |
+
+A value that does not parse keeps its default, and the daemon's log names it.
+
+## CI artifacts and the billing guard
+
+The daemon serves `~/ci-artifacts` read-only at `/artifacts/`
+([CI artifacts](remote-access.md#ci-artifacts)), and once a day checks that
+nothing runs or is kept at GitHub (`dashboard/lib/billing-guard.js`). The
+guard is red, naming the repo and SKU, when a repo outside the exempt list used
+GitHub-hosted Actions minutes today or yesterday (UTC), when Actions storage in
+the other repos was over the floor on either day, or when a private repo holds
+GitHub artifacts or caches. It reads `/users/<account>/settings/billing/usage`,
+which needs a token with the `user` scope (`gh auth refresh -h github.com -s user`
+on the host); without it the guard reads *unavailable*, never green. Its result
+is on the dashboard under the drift list, at `GET /api/v1/billing-guard`
+(`fleet billing`), and in `<state dir>/checks.json` as the `billing-guard`
+check in the Homelab Map's product-check shape. The `billingGuard*` values are
+settings: editable on the Control tab, seeded by these variables.
+
+| Variable | Default | What it does |
+|---|---|---|
+| `FLEET_CI_ARTIFACTS` | `~/ci-artifacts` | The folder `/artifacts/` serves and the hooks prune. |
+| `FLEET_CI_ARTIFACTS_KEEP_MIN` | `1440` | Minutes an entry under `~/ci-artifacts/<repo>/` is kept (hooks). |
+| `FLEET_CI_ARTIFACTS_FRESH_MIN` | `60` | An older folder with anything written this recently is kept (hooks). |
+| `FLEET_CI_ARTIFACTS_EVERY_S` | `600` | The job-completed hook prunes at most this often, host-wide. |
+| `FLEET_CI_ARTIFACTS_PRUNE` | `1` | `0` stops the job-completed hook from pruning; `cleanup.sh` still does. |
+| `FLEET_CI_ARTIFACTS_PUSH_TO` | (empty: off) | On a runner host that is not the coordinator: where the job-completed hook copies each run's folder, as `host:path` (ssh, path under that account's home) or an absolute local path, so the coordinator's `/artifacts/` viewer shows runs from every host ([`hooks/ci-artifacts-push.sh`](reference/scripts.md#hooksci-artifacts-pushsh)). Never set on the coordinator. |
+| `FLEET_STATE_DIR` | `state/` beside the database | Where `billing-guard.json` and `checks.json` are written. |
+| `FLEET_BILLING_GUARD` | `1` | `0` turns the daily guard off. |
+| `FLEET_BILLING_GUARD_ACCOUNT` | the one owner of the fleet's repos | GitHub user whose billing is checked. |
+| `FLEET_BILLING_GUARD_EXEMPT` | `actions-runners fleet-runner` | Repos allowed GitHub-hosted runners: their minutes, storage and holdings are not counted. |
+| `FLEET_BILLING_GUARD_STORAGE_FLOOR_GBH` | `1` | GB-hours of Actions storage a day the other repos may hold between them. |
 
 ## Job audio variable
 
@@ -401,7 +527,14 @@ host and referenced from the LaunchAgent plist written by `agentctl.sh install`.
 | `FLEET_HOLD_DRAINS` | `1` | Stop a drained runner that launchd started again (login, reboot) within a heartbeat. `0` leaves it running. |
 | `FLEET_AGENT_AUTONOMY_S` | `180` | Standby tiers: after this long without a successful heartbeat, resume every runner on this host the tiers controller drained (`.drain` marker `by=tiers`), never an operator's. Control returns to the coordinator when heartbeats succeed again. `0` turns it off. |
 | `FLEET_MAX_INSTANCES_PER_REPO` | `4` | Agent-side per-repository cap; keep aligned with the Capacity setting. |
+| `FLEET_HOST_ONLY_LABELS` | `handoff` | Labels that route jobs to the one host whose runners carry them (jobs that hand files to each other through that host's `~/ci-artifacts`). `scripts/mirror-runners.sh` drops them from the runners it copies, instead of skipping those runners, unless this host lists the label in `FLEET_HOST_LABELS`. Empty turns the rule off. See [`scripts/handoff-label.sh`](reference/scripts.md#scriptshandoff-labelsh). |
 | `FLEET_MIRROR_SKIP_REPOS` | (empty) | Repos `scripts/mirror-runners.sh` never copies to this host, for jobs whose needs no label states (an iOS lane on a plain `ci` runner, a suite that expects a local database). Bare names or `owner/repo`, space- or comma-separated. |
+| `FLEET_NIGHTLY_MANIFEST` | `$FLEET_ROOT/nightly-dispatch.tsv` | The nightly dispatcher's manifest ([`scripts/nightly-dispatch.sh`](reference/scripts.md#scriptsnightly-dispatchsh)); fleetd reads it too. No file, no dispatches and no `nightly-dispatch` alerts. |
+| `FLEET_NIGHTLY_LOG` | `dashboard/logs/nightly-dispatch.ndjson` | Where the dispatcher logs each decision and fleetd reads them. |
+| `FLEET_NIGHTLY_CUTOFF` | `0600` | Eastern HHMM after which the dispatcher starts nothing; slots it did not reach are logged `missed`. |
+| `FLEET_NIGHTLY_MAX_HEAVY` | `3` | Heavy entries one run of the dispatcher may start. |
+| `FLEET_XCODE_CHECK_HOURS` | `24` | How often fleetd and the agent read this host's Xcode (`scripts/xcode-label.sh facts`) to re-check every runner's `xcode-*` labels and `FLEET_HOST_LABELS` against it. A label that names an Xcode the host does not give its jobs opens the `config-drift` verdict (drift kind `xcode-label`). The labels come from fleetd's runner polling, so the check makes no GitHub call. |
+| `FLEET_RUNNER_DEVELOPER_DIR` | (unset) | `register.sh` only: give the new runner an Xcode other than the selected one (`DEVELOPER_DIR` in its `.env`); its `xcode-*` label is checked against that Xcode. |
 | `FLEET_XCODE_VERSION` | (unset) | The Xcode every runner host builds with, e.g. `27.0`. `scripts/join-host.sh` fails preflight when this host's `xcodebuild -version` differs, because with runners on two hosts a job's SDK would otherwise depend on which host GitHub picked. |
 | `FLEET_RUNNER_PATH` | `/opt/homebrew/bin:/opt/homebrew/sbin:/usr/bin:/bin:/usr/sbin:/sbin` | The PATH every job gets. `register.sh` writes it to each runner's `.path` (which `config.sh` would otherwise fill from the registering shell) and `.env`; `scripts/runner-path.sh` aligns older runners. Keep it the same on every host. |
 | `FLEET_MAX_TOTAL_RUNNERS` | `8` | Agent-side runner cap, sent to coordinator for placement scoring. |
@@ -411,6 +544,8 @@ host and referenced from the LaunchAgent plist written by `agentctl.sh install`.
 | `FLEET_HEARTBEAT_MS` | `30000` | Heartbeat interval, ms. |
 | `FLEET_ADMISSION_LOG` | `<FLEET_ROOT>/dashboard/logs/admission.ndjson` | The hooks' admission log the agent ships to the coordinator. Same default as `hooks/common.sh`. |
 | `FLEET_AGENT_ADMISSION_OFFSET_FILE` | `dashboard/.fleet-agent-admission-offset` | How far the coordinator has accepted that log. Created at the log's end on first start; seed it to continue an existing history (see [Federation](federation.md#moving-the-coordinator-to-another-mac)). |
+| `FLEET_TEST_OUTCOMES_SPOOL` | `<FLEET_ROOT>/.playwright-outcomes.ndjson` | The Playwright outcomes `hooks/job-completed.sh` spools; the agent ships its new lines to the coordinator on the heartbeat (`testOutcomeLines`), which puts them in `test_outcomes`. |
+| `FLEET_AGENT_TEST_OUTCOMES_OFFSET_FILE` | `dashboard/.fleet-agent-test-outcomes-offset` | How far the coordinator has accepted that spool. Created at the spool's end on first start, as the admission offset is. |
 
 ## Secret variables
 

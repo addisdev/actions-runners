@@ -14,6 +14,18 @@
 //             admission cap, the IDLE ones are drained too ("self-drain"), so
 //             GitHub stops handing the primary jobs it would only hold at
 //             "Set up runner"; they come back when the lane has room.
+//   parked    a self-drained primary runner with NO standby twin (the standby
+//             host is drained, cannot admit, or does not serve the repo). Its
+//             jobs wait in GitHub's queue, where the wait does not count
+//             against `timeout-minutes`, instead of in the admission hook,
+//             where it does. While its lane sheds, the controller brings
+//             parked runners back one per free slot, for the oldest queued
+//             run first, so the hook rarely holds anything.
+//
+// A host that CANNOT ADMIT (its hook would hold every job: the disk floor,
+// lib/admit-gate.js) gets no runner online at all, floor runners included,
+// and is no twin and no overflow target. A runner cannot refuse a job once
+// GitHub has given it one; it can only be offline before that.
 //
 // Every drain this controller makes is written with `drain-runner.sh --by=tiers`
 // and it only ever resumes runners whose marker says so. A runner an operator
@@ -48,6 +60,13 @@ export const TIERS_DEFAULTS = {
   // (the coordinator refuses to queue work for a staler host anyway).
   commandStaleMs: 120_000,
   selfDrain: true,
+  // Self-drain a runner that has no standby twin too ("park" it), releasing
+  // parked runners one per free lane slot. Off restores the older rule, which
+  // left a twinless runner online at cap: every job it took then sat in the
+  // admission hook, and that hold is charged to the job's own timeout-minutes
+  // (2026-10-16, ultra drained: homelake release-check timed out at 30 min
+  // after a 26 min hold for a 4 min job; `words` died at 10 min six times).
+  park: true,
   // Self-drain has hysteresis, because the cap is the lane's normal operating
   // point: with a build cap of 2 the lane crosses it every time a job starts or
   // ends, and with no hold each crossing drained or resumed ~50 runners
@@ -61,11 +80,18 @@ export const TIERS_DEFAULTS = {
   selfMinHoldMs: 600_000,
   // ...and does not start shedding again sooner than this after it stopped.
   selfMinOpenMs: 300_000,
+  // A host that could not admit is trusted again only after it has been able
+  // to for this long: the disk floor is crossed in both directions by every
+  // job's checkout and cleanup, and each crossing would otherwise drain or
+  // resume a whole host.
+  admitResumeAfterMs: 300_000,
   // An action not yet reflected in the reported state is not re-sent for
   // this long.
   retryMs: 180_000,
   // The primary's admission caps (hooks: FLEET_ADMIT_MAX_CONCURRENT and
   // FLEET_ADMIT_SIMULATOR_MAX_CONCURRENT). A cap of 0 means no such lane.
+  // With the hook's lanes enforced (tiersLaneCaps) `heavy`, `light` and
+  // `total` join them and replace `build`.
   caps: { build: 3, simulator: 0 },
   // Shell-style patterns for runners in the Simulator lane
   // (FLEET_SIMULATOR_RUNNERS, matched against the runner name like the hook).
@@ -87,6 +113,26 @@ const int = (v, d) => {
   const n = Number(v);
   return v != null && v !== '' && Number.isFinite(n) && n >= 0 ? n : d;
 };
+
+/**
+ * The hook's lane caps when it enforces lanes (FLEET_ADMIT_LANES=enforce),
+ * resolved as hooks/common.sh resolves them, or null for the single lane.
+ * FLEET_TIERS_BUILD_CAP set is an operator's override: the controller then
+ * meters one build lane at that cap, as it did before lanes.
+ * @param {object} env - the process environment with fleet.env over it
+ * @returns {{ heavy: number, light: number, total: number } | null}
+ */
+export function tiersLaneCaps(env = {}) {
+  if (String(env.FLEET_TIERS_BUILD_CAP ?? '').trim() !== '') return null;
+  if (String(env.FLEET_ADMIT_LANES ?? '').trim() !== 'enforce') return null;
+  const whole = (v, d) => (/^[0-9]+$/.test(String(v ?? '').trim()) ? Number(String(v).trim()) : d);
+  const atLeastOne = (v, d) => Math.max(1, whole(v, d));
+  return {
+    heavy: atLeastOne(env.FLEET_ADMIT_HEAVY_MAX_CONCURRENT, 4),
+    light: atLeastOne(env.FLEET_ADMIT_LIGHT_MAX_CONCURRENT || env.FLEET_ADMIT_SHORT_MAX_CONCURRENT, 12),
+    total: atLeastOne(env.FLEET_ADMIT_TOTAL_MAX_CONCURRENT, whole(env.FLEET_ADMIT_MAX_CONCURRENT, 3)),
+  };
+}
 
 /**
  * Config from the environment (fleet.env via the fleetd plist).
@@ -111,13 +157,16 @@ export function tiersConfigFromEnv(env = {}, { localHostId = null } = {}) {
     drainAfterQuietMs: s('FLEET_TIERS_DRAIN_AFTER_S', TIERS_DEFAULTS.drainAfterQuietMs),
     primaryStaleMs: s('FLEET_TIERS_PRIMARY_STALE_S', TIERS_DEFAULTS.primaryStaleMs),
     selfDrain: String(env.FLEET_TIERS_SELF_DRAIN ?? '1') !== '0',
+    park: String(env.FLEET_TIERS_PARK ?? '1') !== '0',
     selfDrainAfterMs: s('FLEET_TIERS_SELF_DRAIN_AFTER_S', TIERS_DEFAULTS.selfDrainAfterMs),
     selfResumeAfterMs: s('FLEET_TIERS_SELF_RESUME_AFTER_S', TIERS_DEFAULTS.selfResumeAfterMs),
     selfMinHoldMs: s('FLEET_TIERS_SELF_MIN_HOLD_S', TIERS_DEFAULTS.selfMinHoldMs),
     selfMinOpenMs: s('FLEET_TIERS_SELF_MIN_OPEN_S', TIERS_DEFAULTS.selfMinOpenMs),
+    admitResumeAfterMs: s('FLEET_TIERS_ADMIT_RESUME_AFTER_S', TIERS_DEFAULTS.admitResumeAfterMs),
     caps: {
       build: int(env.FLEET_TIERS_BUILD_CAP, int(env.FLEET_ADMIT_MAX_CONCURRENT, TIERS_DEFAULTS.caps.build)),
       simulator: int(env.FLEET_TIERS_SIMULATOR_CAP, int(env.FLEET_ADMIT_SIMULATOR_MAX_CONCURRENT, 0)),
+      ...(tiersLaneCaps(env) ?? {}),
     },
     simulatorRunners: list(env.FLEET_SIMULATOR_RUNNERS),
   };
@@ -166,7 +215,13 @@ export function primaryRungs(verdict, runnerStates, { primaryId, primaryIsLocal,
   const open = new Set((verdict?.open ?? []).map((o) => o.id));
   const rungs = [];
   if (open.has('host-down') && !primaryIsLocal && staleHostIds.includes(primaryId)) rungs.push('host-down');
-  if (primaryIsLocal && open.has('disk-floor')) rungs.push('disk-floor');
+  // disk-floor names the hosts whose disk holds jobs (null = the coordinator):
+  // a standby host's floor is not the primary's.
+  const disk = (verdict?.open ?? []).find((o) => o.id === 'disk-floor');
+  if (disk) {
+    const hosts = disk.hosts ?? [null];
+    if (hosts.some((h) => (h == null ? primaryIsLocal : h === primaryId))) rungs.push('disk-floor');
+  }
   if (open.has('dead-service')) {
     const dead = [...(runnerStates ?? [])].some((r) => r.hostId === primaryId && (r.state === 'dead' || r.state === 'offline'));
     if (dead) rungs.push('dead-service');
@@ -182,14 +237,19 @@ export function primaryRungs(verdict, runnerStates, { primaryId, primaryIsLocal,
  * @param {object} input.config     - tiersConfigFromEnv()
  * @param {number} input.now
  * @param {object|null} input.state - the previous step's `state`, or null at start
- * @param {object} input.primary    - { id, lastHeartbeat, memPressure, rungs: [], off }
- * @param {object[]} input.standby  - [{ id, name, lastHeartbeat, memPressure, off }]
+ * @param {object} input.primary    - { id, lastHeartbeat, memPressure, rungs: [], off, cannotAdmit }
+ * @param {object[]} input.standby  - [{ id, name, lastHeartbeat, memPressure, off, cannotAdmit }]
  *   `off`: the host is switched off (host-drain.sh --off). It takes no jobs,
  *   so it is never sent an action, and an off primary wakes the overflow tier.
+ *   `cannotAdmit`: lib/admit-gate.js admissionBlocker() as the host reported
+ *   it ({ reason, ... }), or null. Its runners are kept offline.
  * @param {object[]} input.runners  - fleet runners: { name, dirName, repo, hostId,
  *   local, labels, ghStatus, ghUnknown, workingLocally, ghBusy, drainState,
- *   drainBy, ephemeral }
- * @param {object[]} input.queue    - queued runs: { id, repo, labels, queuedSinceMs, cause }
+ *   drainBy, ephemeral, lane }
+ *   `lane`: 'heavy' or 'light', the hook's lane for the job the runner has now
+ *   (null: none, or not known, which counts as heavy as in the hook).
+ * @param {object[]} input.queue    - queued runs: { id, repo, labels, queuedSinceMs, cause, lanes }
+ *   `lanes`: the lanes of the run's queued jobs ('heavy', 'light'); missing is heavy.
  * @returns {{ state: object, decision: object }}
  */
 export function decideTiers({ config, now, state = null, primary, standby = [], runners = [], queue = [] }) {
@@ -207,24 +267,93 @@ export function decideTiers({ config, now, state = null, primary, standby = [], 
   const primaryRunners = runners.filter((r) => !r.ephemeral && r.hostId === primary.id && r.local !== false && r.dirName);
   const standbyRunners = runners.filter((r) => !r.ephemeral && standbyIds.has(r.hostId));
   const isFloor = (r) => repoIn(r.repo, cfg.floorRepos);
-  const overflowRunners = standbyRunners.filter((r) => !isFloor(r));
   const floorRunners = standbyRunners.filter(isFloor);
+
+  // ---- sole runners --------------------------------------------------------------
+  // A standby runner is overflow only while some runner outside the overflow
+  // tier can take every job it can: same repo, a label set that covers its
+  // own, and not drained by an operator. Without one, draining it does not
+  // send its repo's jobs to the primary; it strands them. On 10-19/20
+  // ultra-home-agent (labels ci) was home-agent's only `ci` runner, its twin
+  // on the Mini a `release` runner, and every home-agent PR queued behind the
+  // drain. Such a runner is "sole" and kept online like the floor. A runner
+  // whose labels are unknown (GitHub did not answer) keeps its last reading.
+  const notFloor = standbyRunners.filter((r) => !isFloor(r));
+  const notFloorNames = new Set(notFloor.map((r) => r.name));
+  const outside = runners.filter((r) => !r.ephemeral && !notFloorNames.has(r.name));
+  const soleNames = new Set();
+  for (const r of notFloor) {
+    const known = (r.labels ?? []).length > 0;
+    const sole = known
+      ? !outside.some((o) => o.repo === r.repo && !operatorDrained(o) && covers(o.labels, r.labels))
+      : (prev.sole ?? []).includes(r.name);
+    if (sole) soleNames.add(r.name);
+  }
+  const soleRunners = notFloor.filter((r) => soleNames.has(r.name));
+  const overflowRunners = notFloor.filter((r) => !soleNames.has(r.name));
+  const extraLabels = (r) => lower(r.labels).filter((l) => !['self-hosted', 'macos', 'linux', 'windows', 'arm64', 'x64'].includes(l));
   const isSim = (r) => isSimulatorRunner(r.name, cfg.simulatorRunners);
+
+  // ---- hosts that cannot admit -------------------------------------------------
+  // On as soon as a host reports a blocker; off only after it has reported
+  // none for admitResumeAfterMs. Null (an agent too old to say) is "can".
+  const admit = {};
+  for (const h of [primary, ...standby]) {
+    if (!h?.id) continue;
+    const p = prev.admit?.[h.id];
+    if (h.cannotAdmit) {
+      admit[h.id] = { on: true, since: p?.on ? p.since : now, clearSince: null, reason: h.cannotAdmit.reason ?? 'admission blocked' };
+    } else if (p?.on) {
+      const clearSince = p.clearSince ?? now;
+      admit[h.id] = now - clearSince >= cfg.admitResumeAfterMs
+        ? { on: false, since: now, clearSince: null, reason: null }
+        : { ...p, clearSince };
+    } else {
+      admit[h.id] = { on: false, since: p?.since ?? null, clearSince: null, reason: null };
+    }
+  }
+  const blockedWhy = (id) => {
+    const a = admit[id];
+    if (!a?.on) return null;
+    return a.clearSince == null ? a.reason : `${a.reason} until ${secs(now - a.clearSince)} ago`;
+  };
+  const primaryBlocked = Boolean(admit[primary.id]?.on);
 
   // ---- primary lanes ---------------------------------------------------------
   // Busy is the number of jobs with a Runner.Worker on the primary, which
   // includes jobs the admission hook is holding: a held job means the lane is
   // full (or the disk floor is, which the disk-floor rung reports).
+  //
+  // With the hook's lanes enforced (caps.heavy and caps.light), each Worker
+  // counts in the lane its job is in, as the hook counts it: `light`, or
+  // `heavy` for everything else (a Simulator runner's job, an unknown one, one
+  // the hook has not classified yet). The total is what the hook's slots
+  // hold: each lane's Workers up to that lane's cap, since a held job has no
+  // slot. Until 12-02 one build lane at FLEET_ADMIT_MAX_CONCURRENT counted
+  // every Worker: forge read 10/8 with six heavy jobs held, so 65 of its 75
+  // runners stayed parked while the light lane (12 slots) sat empty and light
+  // jobs from every repo queued for hours.
+  const split = cfg.caps.heavy > 0 && cfg.caps.light > 0;
+  const working = primaryRunners.filter((r) => r.workingLocally);
+  const jobLane = (r) => (!isSim(r) && r.lane === 'light' ? 'light' : 'heavy');
+  const heavyBusy = working.filter((r) => jobLane(r) === 'heavy').length;
+  const lightBusy = working.length - heavyBusy;
   const lanes = {};
-  const laneDefs = [
-    ['build', cfg.caps.build, primaryRunners],
-    ['simulator', cfg.caps.simulator, primaryRunners.filter(isSim)],
-  ];
+  const laneDefs = split
+    ? [
+      ['heavy', cfg.caps.heavy, heavyBusy],
+      ['light', cfg.caps.light, lightBusy],
+      ['total', cfg.caps.total ?? 0, Math.min(heavyBusy, cfg.caps.heavy) + Math.min(lightBusy, cfg.caps.light)],
+      ['simulator', cfg.caps.simulator, working.filter(isSim).length],
+    ]
+    : [
+      ['build', cfg.caps.build, working.length],
+      ['simulator', cfg.caps.simulator, working.filter(isSim).length],
+    ];
   const atCapSince = { ...(prev.atCapSince ?? {}) };
   const freeSince = { ...(prev.freeSince ?? {}) };
-  for (const [lane, cap, members] of laneDefs) {
+  for (const [lane, cap, n] of laneDefs) {
     if (!cap) continue;
-    const n = members.filter((r) => r.workingLocally).length;
     const atCap = n >= cap;
     atCapSince[lane] = atCap ? (atCapSince[lane] ?? now) : null;
     freeSince[lane] = atCap ? null : (freeSince[lane] ?? now);
@@ -243,11 +372,14 @@ export function decideTiers({ config, now, state = null, primary, standby = [], 
   // for selfDrainAfterMs and open for selfMinOpenMs; leaving needs room for
   // selfResumeAfterMs and a hold of selfMinHoldMs. At start a lane whose
   // runners the controller already drained is shedding, held from now.
+  // Which lanes a runner's next job can land in: the Simulator lane only for a
+  // Simulator runner, the light lane only for any other, the rest for all.
+  const memberOf = (r, lane) => (lane === 'simulator' ? isSim(r) : lane === 'light' ? !isSim(r) : true);
   const shed = {};
   for (const [lane, l] of Object.entries(lanes)) {
     let s = prev.shed?.[lane];
     if (!s) {
-      const members = primaryRunners.filter((r) => (lane === 'simulator' ? isSim(r) : !isSim(r)));
+      const members = primaryRunners.filter((r) => (lane === 'build' ? !isSim(r) : memberOf(r, lane)));
       s = members.some(own) ? { on: true, since: now } : { on: false, since: null };
     }
     if (!s.on && l.atCap && l.atCapForMs >= cfg.selfDrainAfterMs
@@ -264,9 +396,18 @@ export function decideTiers({ config, now, state = null, primary, standby = [], 
   // A runner is held drained while any of its lanes is shedding, and newly
   // drained only while such a lane is also at cap right now: a hold delays
   // resumes, it never drains more of a lane that has room.
-  const lanesOf = (r) => Object.keys(shed).filter((k) => k === 'build' || isSim(r));
-  const held = (r) => lanesOf(r).some((k) => shed[k].on);
-  const drainLane = (r) => lanesOf(r).find((k) => shed[k].on && lanes[k].atCap) ?? null;
+  // Signing runners (`apple-release`) shed with the build lane like any other:
+  // their jobs match `*:release*` in FLEET_ADMIT_HEAVY_PATTERNS, so a full
+  // build lane holds them in the hook too. On forge over 11-17..12-01 a
+  // release job waited 2-9 min for a heavy slot and ran 3-29 min. Kept online,
+  // a signing runner would take the job only to hold it against its timeout
+  // while ultra's release twin sat free.
+  // With two lanes an idle runner is held while either lane it can take a job
+  // for sheds: GitHub may hand it a heavy job or a light one.
+  const lanesOf = (r) => Object.keys(shed).filter((k) => memberOf(r, k));
+  // A primary that cannot admit holds every runner drained, whatever its lanes.
+  const held = (r) => primaryBlocked || lanesOf(r).some((k) => shed[k].on);
+  const drainLane = (r) => (primaryBlocked ? 'admission' : lanesOf(r).find((k) => shed[k].on && lanes[k].atCap) ?? null);
 
   // ---- standby hosts ---------------------------------------------------------
   const hostInfo = new Map(standby.map((h) => {
@@ -277,12 +418,13 @@ export function decideTiers({ config, now, state = null, primary, standby = [], 
       reachable: age <= cfg.commandStaleMs,
       critical: h.memPressure === 'critical',
       off: Boolean(h.off),
+      cannotAdmit: blockedWhy(h.id),
       heartbeatAgeMs: Number.isFinite(age) ? age : null,
     }];
   }));
   const usableHost = (id) => {
     const h = hostInfo.get(id);
-    return Boolean(h && h.reachable && !h.critical && !h.off);
+    return Boolean(h && h.reachable && !h.critical && !h.off && !h.cannotAdmit);
   };
 
   // ---- queue -----------------------------------------------------------------
@@ -292,9 +434,31 @@ export function decideTiers({ config, now, state = null, primary, standby = [], 
   // no runner carries is config drift; resuming a host would not move it.
   const servable = queue.filter((q) => !NOT_RUNNER_CAUSES.includes(q.cause)
     && (primaryRunners.some((r) => jobFits(q, r)) || standbyRunners.some((r) => jobFits(q, r))));
-  const stuck = servable.filter((q) => (q.queuedSinceMs ?? 0) > cfg.queueAgeMs
+  // Waking the whole overflow tier only helps a run some overflow runner fits;
+  // and only such runs, or the primary's, hold that tier online. A run only a
+  // sole or floor runner fits is theirs, and they are online anyway.
+  const tierQueue = servable.filter((q) => primaryRunners.some((r) => jobFits(q, r)) || overflowRunners.some((r) => jobFits(q, r)));
+  const stuck = tierQueue.filter((q) => (q.queuedSinceMs ?? 0) > cfg.queueAgeMs
     && !idlePrimaryFor(q)
-    && standbyRunners.some((r) => jobFits(q, r)));
+    && overflowRunners.some((r) => jobFits(q, r)));
+
+  // A run that no runner outside the overflow tier can take soon (online and
+  // not drained, or drained by this controller, which brings it back) wakes
+  // one overflow runner that fits it at once, whatever the tier is doing. The
+  // queue-age trigger would get there after FLEET_TIERS_QUEUE_AGE_S, by waking
+  // every overflow runner on the host for one repo's job.
+  const overflowNames = new Set(overflowRunners.map((r) => r.name));
+  const takesSoon = (o, q) => !o.ephemeral && !overflowNames.has(o.name) && jobFits(q, o)
+    && !operatorDrained(o) && ((online(o) && !o.drainState) || own(o));
+  const wake = new Map();
+  for (const q of [...servable].sort((a, b) => (b.queuedSinceMs ?? 0) - (a.queuedSinceMs ?? 0))) {
+    if (runners.some((o) => takesSoon(o, q))) continue;
+    const fit = overflowRunners.filter((r) => jobFits(q, r) && !operatorDrained(r) && usableHost(r.hostId) && !wake.has(r.name));
+    const r = fit.find((x) => !x.drainState && online(x) && !busy(x))
+      ?? fit.find(own)
+      ?? fit.find((x) => !x.drainState);
+    if (r) wake.set(r.name, q.id);
+  }
 
   // ---- resume triggers ---------------------------------------------------------
   const triggers = [];
@@ -307,6 +471,7 @@ export function decideTiers({ config, now, state = null, primary, standby = [], 
     if (UNFIT_RUNGS.includes(rung)) triggers.push({ id: `primary-${rung}`, detail: `verdict rung ${rung} on the primary` });
   }
   if (primary.memPressure === 'critical') triggers.push({ id: 'primary-memory-critical', detail: 'memory pressure critical on the primary' });
+  if (primaryBlocked) triggers.push({ id: 'primary-cannot-admit', detail: `the primary cannot start jobs: ${blockedWhy(primary.id)}` });
   for (const [lane, l] of Object.entries(lanes)) {
     if (l.atCap && l.atCapForMs >= cfg.resumeAfterBusyMs) {
       triggers.push({ id: 'primary-at-cap', detail: `${lane} lane ${l.busy}/${l.cap} for ${secs(l.atCapForMs)}` });
@@ -318,7 +483,7 @@ export function decideTiers({ config, now, state = null, primary, standby = [], 
   }
 
   const anyLaneAtCap = Object.values(lanes).some((l) => l.atCap);
-  const quiet = !anyLaneAtCap && servable.length === 0 && triggers.length === 0;
+  const quiet = !anyLaneAtCap && tierQueue.length === 0 && triggers.length === 0;
   const quietSince = quiet ? (prev.quietSince ?? now) : null;
   const quietForMs = quiet ? now - quietSince : 0;
 
@@ -364,10 +529,21 @@ export function decideTiers({ config, now, state = null, primary, standby = [], 
   };
 
   const off = cfg.mode === 'off';
-  for (const r of floorRunners) {
-    // Never drained by the controller. One it drained under an older floor
-    // list goes back online.
-    if (own(r)) want(r, 'resume', 'floor', 'floor runners stay online');
+  for (const [tier, r] of [...floorRunners.map((x) => ['floor', x]), ...soleRunners.map((x) => ['sole', x])]) {
+    // Never drained by the controller, except on a host that cannot admit:
+    // there a floor runner only takes jobs to hold them. One it drained (for
+    // that, under an older floor list, or before it was known to be sole)
+    // goes back online.
+    if (operatorDrained(r)) continue;
+    const why = hostInfo.get(r.hostId)?.cannotAdmit;
+    if (why && !off) {
+      want(r, 'drain', tier, `${hostInfo.get(r.hostId).name} cannot start jobs: ${why}`);
+      continue;
+    }
+    if (own(r)) {
+      want(r, 'resume', tier, tier === 'floor' ? 'floor runners stay online'
+        : `the only runner for ${String(r.repo).split('/').pop()} with labels ${extraLabels(r).join(',') || lower(r.labels).join(',')}`);
+    }
   }
 
   for (const r of overflowRunners) {
@@ -377,20 +553,28 @@ export function decideTiers({ config, now, state = null, primary, standby = [], 
       if (own(r)) want(r, 'resume', 'overflow', 'tiers switched off');
       continue;
     }
-    const wantOnline = overflow === 'active' && !h?.critical;
+    const wantOnline = (overflow === 'active' || wake.has(r.name)) && !h?.critical && !h?.cannotAdmit;
     if (wantOnline) {
-      if (own(r)) want(r, 'resume', 'overflow', reason);
+      if (own(r)) {
+        want(r, 'resume', 'overflow', overflow === 'active' ? reason
+          : `queued run ${wake.get(r.name)} fits no runner outside the overflow tier`);
+      }
       continue;
     }
     if (r.drainState) continue;
     // Never drain the twin a self-drained primary runner is relying on: the
     // primary runner comes back first (its lane has room by now), then this.
-    const covering = primaryRunners.some((p) => own(p) && p.repo === r.repo && covers(r.labels, p.labels));
+    // A runner on a host that cannot admit is covering nothing: the primary
+    // runner is resumed this same step (it has no twin), and this one goes.
+    const covering = !h?.cannotAdmit
+      && primaryRunners.some((p) => own(p) && p.repo === r.repo && covers(r.labels, p.labels));
     if (covering) {
       deferred.push({ name: r.name, reason: 'still covering a self-drained primary runner' });
       continue;
     }
-    want(r, 'drain', 'overflow', h?.critical ? 'memory pressure critical on the standby host' : reason);
+    const why = h?.cannotAdmit ? `${h.name} cannot start jobs: ${h.cannotAdmit}`
+      : h?.critical ? 'memory pressure critical on the standby host' : reason;
+    want(r, 'drain', 'overflow', why);
   }
 
   // A standby runner that is online now and will stay online: what a primary
@@ -401,29 +585,100 @@ export function decideTiers({ config, now, state = null, primary, standby = [], 
     && usableHost(r.hostId));
 
   const selfDrain = cfg.selfDrain && !off;
+  const park = selfDrain && cfg.park;
+  // With parking on, a primary-only repo is simply twinless: it is never sent
+  // to the standby host, but it may wait in GitHub's queue like any other.
+  const twinOf = (p) => (repoIn(p.repo, cfg.primaryOnlyRepos) ? null : twinFor(p));
+
+  // ---- metered release of parked runners ---------------------------------------
+  // A parked runner coming back takes a queued job at once, so bringing every
+  // parked runner back when one slot frees would only move the hold back into
+  // the hook. Instead each lane's free slots (cap minus Workers, held jobs
+  // included) go to the oldest queued runs a twinless primary runner can
+  // serve: first a runner already online and idle for it, else a parked one.
+  // A runner GitHub has handed a job whose Worker has not started yet is
+  // already spending a slot. A primary that cannot admit has no slots.
+  //
+  // With two lanes a run is released into the lane its queued job classifies
+  // into (lib/job-class.js admitLaneOf, the hook's order), and only while that
+  // lane and the total have a slot: light runs keep moving while the heavy
+  // lane is full. GitHub still hands a released runner any job its labels
+  // match, so one released for a light run can take a heavy one. That costs
+  // nothing extra: its Worker counts as heavy from the next step on, so no
+  // further heavy run is released, and the job waits in the hook as it would
+  // have before. Each release is one runner for one queued run.
+  const slotted = new Map();
+  const slots = {};
+  if (park) {
+    for (const [k, l] of Object.entries(lanes)) slots[k] = primaryBlocked ? 0 : Math.max(0, l.cap - l.busy);
+    // The lanes one job of `lane` on runner r takes a slot in.
+    const meter = (r, lane) => (split
+      ? (isSim(r) ? ['heavy', 'simulator', 'total'] : [lane === 'light' ? 'light' : 'heavy', 'total'])
+      : ['build', 'simulator'].filter((k) => k === 'build' || isSim(r))
+    ).filter((k) => k in slots);
+    const spend = (ks) => { for (const k of ks) slots[k] -= 1; };
+    for (const r of primaryRunners) if (r.ghBusy && !r.workingLocally) spend(meter(r, r.lane));
+    const parkable = (r) => !operatorDrained(r) && !busy(r) && !twinOf(r)
+      && (own(r) || (!r.drainState && online(r)));
+    // `servable` leaves out runs GitHub itself is holding (concurrency-block,
+    // which lib/queue-cause.js now reports only while a runner that fits is
+    // idle and online): a slot kept for one would sit unused.
+    const waiting = [...servable].sort((a, b) => (b.queuedSinceMs ?? 0) - (a.queuedSinceMs ?? 0));
+    for (const q of waiting) {
+      const fit = primaryRunners.filter((r) => jobFits(q, r) && parkable(r) && !slotted.has(r.name));
+      const r = fit.find((x) => !x.drainState)
+        ?? fit.find((x) => pending[x.name]?.action === 'resume')
+        ?? fit[0];
+      if (!r) continue;
+      const ks = (q.lanes?.length ? q.lanes : ['heavy'])
+        .map((lane) => meter(r, lane))
+        .find((x) => x.every((k) => slots[k] > 0));
+      if (!ks) continue;
+      spend(ks);
+      slotted.set(r.name, q.id);
+    }
+  }
+
   for (const p of primaryRunners) {
     if (operatorDrained(p)) continue;
     const pinned = repoIn(p.repo, cfg.primaryOnlyRepos);
+    const twin = park ? twinOf(p) : twinFor(p);
     if (own(p)) {
       if (!selfDrain) want(p, 'resume', 'primary', off ? 'tiers switched off' : 'self-drain disabled');
-      else if (pinned) want(p, 'resume', 'primary', 'repo is primary-only');
-      else if (!twinFor(p)) want(p, 'resume', 'primary', 'no online standby twin');
+      else if (!park && pinned) want(p, 'resume', 'primary', 'repo is primary-only');
+      else if (!park && !twin) want(p, 'resume', 'primary', 'no online standby twin');
       else if (!held(p)) {
         const freeFor = Math.min(...lanesOf(p).map((k) => lanes[k].freeForMs));
         want(p, 'resume', 'primary', Number.isFinite(freeFor) ? `lane below cap for ${secs(freeFor)}` : 'no lane to shed');
+      } else if (!twin && slotted.has(p.name)) {
+        want(p, 'resume', 'primary', `a host slot is free for queued run ${slotted.get(p.name)}`);
       }
+      // Otherwise it stays drained: onto its twin, or parked with its jobs
+      // queued at GitHub.
       continue;
     }
     const lane = drainLane(p);
-    if (!selfDrain || pinned || p.drainState || !lane) continue;
-    // Idle only, and only with a twin online elsewhere: a repo must never be
-    // left with nothing but drained runners.
-    if (busy(p) || !online(p)) continue;
-    if (!twinFor(p)) {
-      deferred.push({ name: p.name, reason: 'no online standby twin' });
+    if (!selfDrain || (!park && pinned) || p.drainState || !lane) continue;
+    // An idle runner kept online for a queued run in a lane with room: with
+    // two lanes the other lane can be the one at cap.
+    if (slotted.has(p.name)) continue;
+    // A repo is never left with only drained runners unless parking is on:
+    // then its jobs wait in GitHub's queue and a parked runner comes back for
+    // them as slots free. Idle only for a lane at cap, whose jobs start in
+    // minutes; a busy runner on a primary that cannot admit is drained too (it
+    // stops when its job ends), or it takes the next job to hold it.
+    if ((busy(p) && lane !== 'admission') || !online(p)) continue;
+    if (!twin) {
+      if (!park) {
+        deferred.push({ name: p.name, reason: 'no online standby twin' });
+        continue;
+      }
+      want(p, 'drain', 'primary', lane === 'admission'
+        ? `parked, no standby twin: the primary cannot start jobs: ${blockedWhy(primary.id)}`
+        : `parked, no standby twin: ${lane} lane at cap, so its jobs wait in GitHub's queue, not against their timeout`);
       continue;
     }
-    want(p, 'drain', 'primary', `${lane} lane at cap`);
+    want(p, 'drain', 'primary', lane === 'admission' ? `the primary cannot start jobs: ${blockedWhy(primary.id)}` : `${lane} lane at cap`);
   }
 
   // Commands only reach a host whose agent is reporting, and never one that is
@@ -452,7 +707,7 @@ export function decideTiers({ config, now, state = null, primary, standby = [], 
     drainedByOperator: rs.filter(operatorDrained).length,
   });
 
-  const nextState = { overflow, since, reason, atCapSince, freeSince, quietSince, shed, pending };
+  const nextState = { overflow, since, reason, atCapSince, freeSince, quietSince, shed, admit, pending, sole: [...soleNames].sort() };
   return {
     state: nextState,
     decision: {
@@ -465,12 +720,23 @@ export function decideTiers({ config, now, state = null, primary, standby = [], 
       quietForMs,
       drainInMs: overflow === 'active' && quiet ? Math.max(0, cfg.drainAfterQuietMs - quietForMs) : null,
       lanes,
+      primaryCannotAdmit: blockedWhy(primary.id),
       hosts: [...hostInfo.values()],
       counts: {
         floor: count(floorRunners),
+        sole: count(soleRunners),
         overflow: count(overflowRunners),
         primary: count(primaryRunners),
       },
+      // Parked runners kept or brought online this step, by the queued run
+      // each one's slot is for, and the lane slots left over.
+      release: park ? { slots, runners: Object.fromEntries(slotted) } : null,
+      // Standby runners no runner outside the overflow tier can stand in for,
+      // kept online like the floor.
+      sole: [...soleNames].sort(),
+      // Overflow runners kept or brought online this step for a queued run no
+      // other runner can take, by run id.
+      wake: Object.fromEntries(wake),
       // What this step would do (observe) or does (enforce).
       actions: issued,
       applied: cfg.mode === 'enforce' || (off && issued.length > 0),

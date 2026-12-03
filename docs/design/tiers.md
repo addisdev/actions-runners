@@ -15,10 +15,22 @@ controller (`dashboard/lib/tiers.js`) pulls it on every fast tick.
 | Primary | the primary host's runners | online | always, up to the primary's admission cap (see self-drain) |
 | Overflow | the standby host's runners not in the floor | drained | the primary is busy, has stuck work, or is unfit (below) |
 | Floor | the standby host's runners for `FLEET_TIERS_FLOOR_REPOS` | online | always; the controller never drains them |
+| Sole | a standby runner no runner outside the overflow tier can stand in for | online | always, like the floor |
 
 The floor exists for work the primary can barely take: on a host whose
 admission hook lets one Simulator job run at a time, an iOS repo's second job
 would otherwise wait out a resume every time.
+
+A standby runner is **sole** when no runner outside the overflow tier (a
+primary runner, a floor runner, or a runner on a host with no agent, such as
+the Mini's release runners) has the same repo, every one of its labels, and no
+operator drain. Draining it would not send its jobs to the primary; it would
+strand them. Pairing is by label set, not by repo: on 2026-10-19/20
+`ultra-home-agent` (`ci`) was home-agent's only `ci` runner, its "twin" on the
+Mini a `release` runner, and every home-agent PR queued behind the overflow
+drain until someone resumed it by hand. A sole runner is drained only on a host
+that cannot admit, like the floor. When GitHub does not report a runner's
+labels the controller keeps its last reading rather than guess.
 
 ## When the overflow tier comes online
 
@@ -29,11 +41,16 @@ Any one of these resumes it at once:
   `Runner.Worker` on the primary, which includes jobs the admission hook is
   holding;
 - a queued run has waited `FLEET_TIERS_QUEUE_AGE_S` (120 s) with no idle,
-  matching primary runner, and some standby runner could take it;
+  matching primary runner, and some overflow runner could take it;
 - the primary is unfit: the verdict shows `disk-floor`, `saturated` or a dead
   primary runner (`dead-service`), its memory pressure is critical, or (for a
   primary that is an agent) its heartbeat is older than
   `FLEET_TIERS_PRIMARY_STALE_S`.
+
+A queued run that no runner outside the overflow tier can take soon (online
+and not drained, or drained by the controller, which brings it back) wakes one
+overflow runner that fits it at once, without waking the tier and without the
+queue-age wait, and keeps it online while the run is queued.
 
 It never comes online on a standby host whose memory pressure is critical, and
 a standby host that reaches critical has its overflow drained early.
@@ -41,7 +58,9 @@ a standby host that reaches critical has its overflow drained early.
 ## When it is drained again
 
 After `FLEET_TIERS_DRAIN_AFTER_S` (10 min) in which every primary lane was below
-cap, nothing servable was queued and no trigger above was present. Resume is
+cap, nothing a primary or overflow runner could serve was queued and no trigger
+above was present. A run only a sole or floor runner fits is theirs, and does
+not hold the overflow tier online. Resume is
 immediate and drain is slow on purpose: a resumed runner is online in seconds,
 while a tier that flaps stops and starts dozens of listeners each time.
 
@@ -85,17 +104,126 @@ finds the controller's drains in a lane treats it as shedding from the
 restart, so the hold starts again rather than resuming everything at once.
 The safety resumes below never wait for a hold.
 
-It never strands a repo. A primary runner is drained only while a standby
-runner for the same repo, carrying every one of its labels, is online and not
-being drained; if that twin goes away, the primary runner is resumed at once.
-A runner with no such twin (a repo the standby host deliberately does not
-serve, such as one needing a database label) is never self-drained, and
-`FLEET_TIERS_PRIMARY_ONLY_REPOS` pins a repo to the primary explicitly. The
-overflow twin a self-drained primary runner leans on is not drained until the
-primary runner is back.
+A primary runner drains onto a **twin**: a standby runner for the same repo,
+carrying every one of its labels, online and not being drained. The overflow
+twin a self-drained primary runner leans on is not drained until the primary
+runner is back. `FLEET_TIERS_PRIMARY_ONLY_REPOS` pins a repo to the primary:
+it never drains onto a twin.
 
 A job already held on the primary still finishes there. Self-drain limits how
 many such jobs exist; it does not move them.
+
+### Parking (no twin)
+
+A runner with no twin used to stay online at the cap ("never strand a repo").
+GitHub then gave it jobs the hook could only hold, and **a held job is in
+progress as far as GitHub is concerned: the hold counts against its
+`timeout-minutes`.** On 2026-10-16 ultra was under its disk floor, so no
+homelake runner had a twin. runner-host's lane sat at its cap of 2, and every
+job its homelake runners took waited in the hook. `release-check` (30 min)
+timed out after a 26 min hold for a 4 min job, with every step green, and
+`words` (10 min) timed out six times. Of the 94 holds on runner-host that day
+that ended cancelled, 54 had waited 28 min or more.
+
+So a runner with no twin (the standby host is drained, cannot admit, or does
+not serve the repo, primary-only repos included) is now **parked** instead:
+drained the same way, by the same hysteresis, with the reason
+`parked, no standby twin`. Its jobs wait in GitHub's queue, where waiting does
+not count against `timeout-minutes` (GitHub keeps a job queued for up to 24 h
+while a runner that fits is registered, even if offline).
+
+Bringing every parked runner back when a slot frees would only move the hold
+back into the hook, because each one takes a queued job at once. While the
+lane sheds, parked runners come back **one per free slot**:
+
+- a lane's free slots are its cap minus the Workers on the primary (jobs held
+  in the hook included), minus runners GitHub has handed a job whose Worker
+  has not started; a runner in the Simulator lane needs a slot in both lanes;
+- the slots go to the oldest queued runs a twinless primary runner fits,
+  first to a runner already online and idle for it, else to a parked one
+  (preferring one whose resume is already in flight);
+- a run GitHub itself is holding (`concurrency-block`) gets no slot;
+- a primary that cannot admit has no slots, so its parked runners wait until
+  it can.
+
+When shedding ends (room for `FLEET_TIERS_SELF_RESUME_AFTER_S` after the
+minimum hold), every parked runner comes back as before. The decision's
+`release` block shows the slots left and which runner each slot is for.
+`FLEET_TIERS_PARK=0` restores the old rule.
+
+### Two lanes, when the hook enforces them
+
+With `FLEET_ADMIT_LANES=enforce` the hook meters `heavy` and `light` jobs on
+their own caps (`FLEET_ADMIT_HEAVY_MAX_CONCURRENT`,
+`FLEET_ADMIT_LIGHT_MAX_CONCURRENT`) under `FLEET_ADMIT_TOTAL_MAX_CONCURRENT`, and
+the controller meters the same lanes instead of one build lane at
+`FLEET_ADMIT_MAX_CONCURRENT`. It reads them from `fleet.env` on every step, as
+the hook does.
+
+- Each Worker on the primary counts in its job's lane: the lane the hook
+  logged for that run, else GitHub's job on that runner put through the hook's
+  order (`lib/job-class.js` `admitLaneOf`: exact heavy pin, exact light pin,
+  heavy wildcard, light wildcard, history), else heavy. A Simulator runner's
+  job is heavy. The total counts each lane's Workers up to its cap, since a
+  held job has no slot in the hook.
+- A queued run is released into the lane of its queued jobs, only while that
+  lane and the total have a free slot. Light runs keep moving while the heavy
+  lane is full.
+- An idle runner sheds while either lane is at cap, because GitHub may hand it
+  a job of either kind; a runner kept online for a queued light run is not
+  parked.
+- GitHub still hands a released runner any job its labels fit, so a runner
+  released for a light run can take a heavy one. It is then counted heavy from
+  the next step, no further heavy run is released, and that one job waits in
+  the hook as it would have before. Each release is one runner for one run, so
+  this costs at most one held job per release.
+
+On 12-02 the single lane read forge 10/8 (six heavy jobs held), released
+nothing, and kept 65 of 75 runners parked while the light lane sat empty and
+48 runs queued. `FLEET_TIERS_BUILD_CAP`, when set, still overrides: the
+controller then meters one build lane at that cap.
+
+What parking cannot close: a job GitHub hands a runner in the seconds before
+its drain lands, or during the `FLEET_TIERS_SELF_DRAIN_AFTER_S` wait before a
+lane starts shedding, is still held in the hook. When such a hold ends in a
+timeout, the daemon classes the job `admission-hold`, and the cockpit lists it
+as **not your code** (`lib/failures.js`): the job concludes `cancelled`, the
+same as a superseded run, and only its "exceeded the maximum execution time"
+annotation plus a hold of 2 min or more on its runner tells them apart.
+
+Two costs. A parked repo's next job starts a tick plus a runner start later
+(about 15–30 s) than a held one would have been admitted. And if fleetd stops,
+parked runners stay parked until it is back, where twin drains at least left
+the twin serving.
+
+## A host that cannot admit
+
+The admission hook runs only after a runner has taken a job, so it cannot hand
+the job back. A full lane clears in minutes. The disk floor does not: while a
+host's usable disk is under its `FLEET_ADMIT_MIN_FREE_DISK_GB` (or plain free
+under `FLEET_ADMIT_MIN_PLAIN_FREE_GB`), every job one of its runners takes sits
+at "Set up runner" until disk is freed or GitHub cancels it. On 2026-10-15 ultra
+sat at 97 GB under its 100 GB floor for hours. The controller kept its runners
+online, and even self-drained the primary's runners onto them as twins, so its
+jobs were held 30–60 min and cancelled while runner-host had room.
+
+Each host now reports whether it can admit. The agent's heartbeat carries an
+`admission` block, and the coordinator computes the same for itself. Both read
+the host's own `fleet.env` and the disk figure the hook uses
+(`lib/admit-gate.js`). While a host cannot admit:
+
+- every runner on it is drained, floor runners and busy ones included (a busy
+  one stops when its job ends);
+- it is no overflow target and no twin, so the primary's runners that leaned
+  on it are parked (or, with `FLEET_TIERS_PARK=0`, resumed);
+- a primary that cannot admit wakes the overflow tier (`primary-cannot-admit`)
+  and drains its own runners onto online twins, busy ones included.
+
+It counts as able to admit again only after reporting no blocker for
+`FLEET_TIERS_ADMIT_RESUME_AFTER_S` (5 min). Every checkout and cleanup crosses
+the floor, and without the wait each crossing would drain or resume the whole
+host. An agent too old to send the block counts as able to admit. Mode `off`
+drains nothing and releases what it drained.
 
 ## Whose drain is it
 

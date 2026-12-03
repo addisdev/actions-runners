@@ -21,7 +21,7 @@ runner for this repo is busy" is a misreading.
 | 4 | `shm-low` | warning (critical when full) | Shared memory table nearly full | Fewer than `FLEET_SHM_LOW_FREE` (4) System V segments free on a host, or a `low` event from `hooks/shm-reap.sh` in the last 30 minutes. Every new Postgres cluster fails in shmget when the table fills, which reads as a broken test | List the segments: `ipcs -m -o -p` |
 | 5 | `saturated` | warning | Host is saturated | Two or more `runner-lost` jobs in an hour, sustained paging, or critical memory pressure | Show top CPU on the host |
 | 6 | `account-blocked` | warning | GitHub is refusing jobs | An `account-blocked` or `account-quota` failure in the last 6 hours | **Open billing** |
-| 7 | `config-drift` | warning | Configuration drift | An orphan runner or label mismatch, or a queue cause that waiting cannot fix | Open the Lint tab |
+| 7 | `config-drift` | warning | Configuration drift | An orphan runner or label mismatch, an `xcode-*` label that names an Xcode its host does not give jobs, or a queue cause that waiting cannot fix | Open the Lint tab |
 | 8 | `waiting` | ok | Working | Runs are queued or held for an admission slot, and nothing above explains them | Nothing to do |
 | 9 | `clear` | ok | All clear | None of the above | Nothing to do |
 
@@ -65,6 +65,62 @@ These were each read as an incident at least once, and are deliberately not:
 Such a run shows *won't start on its own* instead of an ETA, and `cockpit wait`
 on it exits `2` at once. The full list of causes is in
 [Concepts](../concepts.md).
+
+### Queued runs of merged or closed PRs
+
+GitHub does not cancel a PR's runs when the PR closes, and `concurrency:` only
+supersedes a run when a later run of the same workflow starts. A later push
+that misses the workflow's `paths:` filter starts nothing, so the old run waits
+for a slot that nobody needs. On 2026-11-23 `homelake` had six queued `Public
+mirror (dry run)` runs for PRs that had merged hours earlier.
+
+Sessions never cancel other sessions' runs, so the daemon does it, with the
+**closed-PR sweep** (`dashboard/lib/pr-sweep.js`). Every five minutes, from the
+runs the fast loop already fetched, it cancels a run only when all of these
+hold:
+
+- its status is `queued`: never `in_progress`, never `waiting` (an environment
+  approval). The run is fetched again just before the cancel, and left if it
+  has started;
+- its event is `pull_request` (not `push`, not `pull_request_target`);
+- its repo is on the allow-list;
+- every PR GitHub has for the run's head branch is closed or merged. One open
+  PR on that branch and the run is left;
+- this attempt was triggered before the PR closed. A workflow listening for
+  `pull_request: types: [closed]`, or a person re-running a job after the
+  merge, starts a run after the close on purpose, and that run is left;
+- it has been queued for at least ten minutes.
+
+A plain cancel is not always enough. GitHub accepts it, but a run waiting for
+a self-hosted runner can still be `queued` long afterwards: on 2026-11-23 seven
+homelake runs were all still queued 20 seconds after `gh run cancel`, and
+`force-cancel` cleared them in 15 seconds. So 20 seconds after its cancels the
+sweep looks at each run once more, and force-cancels any that is **still
+`queued`**. A run that has started by then is never forced, because
+force-cancel skips `if: always()` steps.
+
+Anything GitHub cannot answer (a failed lookup, no PR found) leaves the run.
+The sweep pauses while fewer than 500 API calls are left in the hour, and looks
+up at most 20 branches per pass, oldest runs first.
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `sweepClosedPr` | off | Run the sweep at all |
+| `sweepClosedPrDryRun` | on | List what it would cancel, cancel nothing. Always on for a read-only daemon |
+| `sweepClosedPrRepos` | empty | Repos it may touch, by name (`homelake`) or `owner/name`. Empty touches nothing |
+
+Change them on the dashboard's Settings panel (**Closed-PR sweep**) or with
+`PUT /api/settings`; they apply on the next pass, without a restart.
+
+Each cancel, and each run a dry run would cancel (once per run, not every
+pass), is a row in the action log (`sweep.closedPrRun`, or
+`sweep.closedPrRun (dry run)`) with the run id, repo and PR number, and an
+outcome of `cancelled`, `force-cancelled` or why the run was left. It comes
+back in `/api/timeline` as `sweeps`. `GET /api/sweeps/closed-prs` shows the
+switches and what the last pass found.
+
+To turn it on: set `sweepClosedPrRepos`, turn `sweepClosedPr` on, read what the
+dry run lists, then turn `sweepClosedPrDryRun` off.
 
 ## Collector stalled
 

@@ -36,14 +36,20 @@ import {
 
 import { discoverRunnerDirs, launchdJobs, runnerProcesses, hostVitals, hostDrainState } from './lib/local.js';
 import { headroom } from './lib/capacity.js';
+import { admissionSettings, admissionReport } from './lib/admit-gate.js';
 // Shared with buildRunners so a duplicate is numbered the same way on every host.
 import { instanceOf } from './lib/state.js';
 import { loadOffset, saveOffset, readPending, advance } from './lib/admission-ship.js';
 import { createShmSampler, lowFreeFromEnv } from './lib/shm.js';
 import { autonomyStep, AUTONOMY_DEFAULT_MS } from './lib/agent-autonomy.js';
 import { drainsToReassert, reassertArgs, markerStillHeld } from './lib/host-switch.js';
+import { createXcodeFacts, DEFAULT_CHECK_MS } from './lib/xcode-label.js';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
+
+// A tiers drain or resume names every overflow runner on the host at once;
+// ultra had 80 when it became a standby (2026-11-24), so 64 was too few.
+const MAX_COMMAND_NAMES = 256;
 
 const CONFIG = {
   // `||`, not `??`: agentctl.sh writes both keys into the plist and leaves the
@@ -72,6 +78,12 @@ const CONFIG = {
     ?? join(process.env.FLEET_ROOT ?? join(os.homedir(), 'actions-runners'), 'dashboard', 'logs', 'admission.ndjson'),
   admissionOffsetFile: process.env.FLEET_AGENT_ADMISSION_OFFSET_FILE
     ?? join(HERE, '.fleet-agent-admission-offset'),
+  // The Playwright outcomes this host's job hooks spool (hooks/job-completed.sh),
+  // shipped the same way: the coordinator's daemon reads only its own spool.
+  testOutcomesSpool: process.env.FLEET_TEST_OUTCOMES_SPOOL
+    ?? join(process.env.FLEET_ROOT ?? join(os.homedir(), 'actions-runners'), '.playwright-outcomes.ndjson'),
+  testOutcomesOffsetFile: process.env.FLEET_AGENT_TEST_OUTCOMES_OFFSET_FILE
+    ?? join(HERE, '.fleet-agent-test-outcomes-offset'),
   // hooks/shm-reap.sh's log. Summarised into the vitals (lib/shm.js), not
   // shipped line by line: the coordinator needs counts, not rows.
   shmLog: process.env.FLEET_SHM_LOG
@@ -212,6 +224,14 @@ if (!existsSync(CONFIG.root)) fail(`FLEET_ROOT does not exist: ${CONFIG.root}`);
 // reports null, which headroom() treats as unknown rather than as zero.
 let lastSwapCounters = null;
 const sampleShm = createShmSampler({ logPath: CONFIG.shmLog, lowFree: lowFreeFromEnv() });
+// The Xcode this host gives its jobs, read once a day (lib/xcode-label.js). The
+// coordinator holds the runners' labels and does the comparing.
+const sampleXcode = createXcodeFacts({
+  root: CONFIG.root,
+  script: join(HERE, '..', 'scripts', 'xcode-label.sh'),
+  everyMs: Number(process.env.FLEET_XCODE_CHECK_HOURS ?? 24) * 3_600_000 || DEFAULT_CHECK_MS,
+  onError: (err) => warn('xcode facts:', err.message),
+});
 
 // One host's state, in the same shape the coordinator's own collector produces,
 // so mergeHostSnapshots has nothing special to do for local versus remote.
@@ -220,9 +240,10 @@ async function collect() {
   // All three shell out and are async. Without the await these were Promises,
   // jobs.get() threw on the first runner, and collect() rejected on every tick —
   // an agent that started cleanly and then never reported anything.
-  const [jobs, procs, vitals, shm] = await Promise.all([
+  const [jobs, procs, vitals, shm, xcode] = await Promise.all([
     launchdJobs(), runnerProcesses(), hostVitals(),
     sampleShm().catch((err) => { warn('shm sample:', err.message); return null; }),
+    sampleXcode().catch(() => null),
   ]);
 
   const runners = dirs.map((d) => {
@@ -319,6 +340,15 @@ async function collect() {
     // capacity from a 30-second-old copy would be deciding from stale data at
     // exactly the moment it matters.
     capacity: headroom({ host, runners, limits: CONFIG.limits }),
+    // Whether this host's admission hook would hold every job it took right
+    // now (the disk floor). The coordinator keeps such a host's runners
+    // offline, so GitHub gives the job to a runner that can start it
+    // (lib/admit-gate.js, lib/tiers.js). Read from this host's fleet.env, the
+    // file the hook itself reads.
+    admission: admissionReport(host, admissionSettings({ root: CONFIG.root })),
+    // The selected Xcode and any runner's own DEVELOPER_DIR Xcode, refreshed
+    // daily; the coordinator checks the runners' xcode-* labels against it.
+    xcode,
   };
 }
 
@@ -492,7 +522,7 @@ async function runTiersCommand(cmd) {
     return { id: cmd.id, ok: false, error: 'this agent is report-only (set FLEET_AGENT_ALLOW_COMMANDS=1 to enable)' };
   }
   const names = Array.isArray(cmd.args?.names) ? cmd.args.names.map(String) : [];
-  if (!names.length || names.length > 64) return { id: cmd.id, ok: false, error: 'names must list 1 to 64 runners' };
+  if (!names.length || names.length > MAX_COMMAND_NAMES) return { id: cmd.id, ok: false, error: `names must list 1 to ${MAX_COMMAND_NAMES} runners` };
   const dirs = discoverRunnerDirs(CONFIG.root);
   const flag = TIERS_COMMANDS[cmd.action];
   const lines = [];
@@ -666,6 +696,23 @@ async function heartbeat() {
     pending = null;
   }
 
+  // Test outcomes ride along too, smaller per beat so the two together stay
+  // well inside the coordinator's 512 KB heartbeat limit. First start reads
+  // from the end of the spool: what is already there went to the database of
+  // whichever host was the coordinator when it was written.
+  let outcomes = null;
+  try {
+    outcomes = readPending(
+      CONFIG.testOutcomesSpool,
+      loadOffset(CONFIG.testOutcomesOffsetFile, CONFIG.testOutcomesSpool),
+      { maxLines: 300, maxBytes: 96 * 1024 },
+    );
+    if (outcomes.lines.length) payload.testOutcomeLines = outcomes.lines;
+  } catch (err) {
+    warn('test outcomes spool:', err.message);
+    outcomes = null;
+  }
+
   try {
     const { res, base } = await postToCoordinator('/api/host/heartbeat', payload);
     lastHeartbeatOkAt = Date.now();
@@ -685,6 +732,13 @@ async function heartbeat() {
         saveOffset(CONFIG.admissionOffsetFile, advance(pending, body.admissionAccepted));
       } catch (err) {
         warn('admission offset:', err.message);
+      }
+    }
+    if (outcomes && typeof body.testOutcomesAccepted === 'number') {
+      try {
+        saveOffset(CONFIG.testOutcomesOffsetFile, advance(outcomes, body.testOutcomesAccepted));
+      } catch (err) {
+        warn('test outcomes offset:', err.message);
       }
     }
     const commands = Array.isArray(body.commands) ? body.commands : [];

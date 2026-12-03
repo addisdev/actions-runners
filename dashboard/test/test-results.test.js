@@ -4,7 +4,8 @@ import { writeFileSync, appendFileSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { openDb } from '../lib/db.js';
-import { ingestTestOutcomes, flakyTestSummary } from '../lib/test-results.js';
+import { ingestTestOutcomes, ingestShippedOutcomes, flakyTestSummary } from '../lib/test-results.js';
+import { readPending, advance, loadOffset } from '../lib/admission-ship.js';
 
 // Like the admission suite, this runs against a real file and a real database.
 // The two things that broke here were a call to a better-sqlite3 helper that
@@ -125,6 +126,46 @@ describe('ingestTestOutcomes', () => {
     const { db, spool } = fresh();
     writeFileSync(spool, '');
     assert.equal(await ingestTestOutcomes(db, spool), 0);
+  });
+});
+
+// An agent host's hooks spool to its own file, which the coordinator's daemon
+// never reads; the agent ships the new lines on its heartbeat (agent.js) and
+// the coordinator inserts them here and acknowledges by count.
+describe('ingestShippedOutcomes', () => {
+  test('inserts the shipped lines and accepts every line offered, bad ones too', () => {
+    const { db } = fresh();
+    const r = ingestShippedOutcomes(db, [line({ title: 'a' }), 'not json', line({ title: 'b', repo: '' }), line({ title: 'c' })]);
+    assert.deepEqual(r, { accepted: 4, ingested: 2 });
+    assert.equal(count(db), 2);
+  });
+
+  test('nothing or not a list is nothing accepted', () => {
+    const { db } = fresh();
+    assert.deepEqual(ingestShippedOutcomes(db, []), { accepted: 0, ingested: 0 });
+    assert.deepEqual(ingestShippedOutcomes(db, 'x'), { accepted: 0, ingested: 0 });
+  });
+
+  test('caps one heartbeat at max lines, and the agent offers the rest next time', () => {
+    const { db, spool, dir } = fresh([line({ title: '1' }), line({ title: '2' }), line({ title: '3' })]);
+    const off = join(dir, '.offset');
+    writeFileSync(off, '0\n');
+    const first = readPending(spool, loadOffset(off, spool));
+    const r = ingestShippedOutcomes(db, first.lines, { max: 2 });
+    assert.equal(r.accepted, 2);
+    const second = readPending(spool, advance(first, r.accepted));
+    assert.deepEqual(second.lines.map((l) => JSON.parse(l).title), ['3']);
+    ingestShippedOutcomes(db, second.lines);
+    assert.equal(count(db), 3);
+  });
+
+  test("an agent's first start ships only what is appended after it", () => {
+    const { spool, dir } = fresh([line({ title: 'history' })]);
+    const off = join(dir, '.offset-new');
+    const start = loadOffset(off, spool);
+    assert.equal(readPending(spool, start).lines.length, 0);
+    appendFileSync(spool, line({ title: 'fresh' }) + '\n');
+    assert.deepEqual(readPending(spool, loadOffset(off, spool)).lines.map((l) => JSON.parse(l).title), ['fresh']);
   });
 });
 
