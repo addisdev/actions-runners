@@ -14,6 +14,7 @@ import { fileURLToPath } from 'node:url';
 import { tmpdir } from 'node:os';
 import { mkdtempSync, mkdirSync, writeFileSync } from 'node:fs';
 import { rmSync } from 'node:fs';
+import { DatabaseSync } from 'node:sqlite';
 import { createHostToken } from '../lib/host-auth.js';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -51,15 +52,15 @@ async function startDaemon(extraEnv = {}) {
       // The default lives in the dashboard directory, where test pairings
       // would land in the operator's real paired-device list.
       FLEET_DEVICE_TOKENS_FILE: join(dir, 'device-tokens.json'),
+      FLEET_OAUTH_CLIENTS_FILE: join(dir, 'oauth-clients.json'),
       // Never shell out to the developer's real tailscale from a test daemon.
       FLEET_TAILSCALE: 'off',
       FLEET_ALERTS: '0',
       FLEET_BACKFILL_MS: '999999999',
       FLEET_FAST_MS: '999999999',
       FLEET_SLOW_MS: '999999999',
-      // Never depend on whether the developer's real bridge happens to be
-      // running on 7879 while this isolated route daemon is tested.
-      FLEET_AUTOFIX_STATUS_URL: 'http://127.0.0.1:1/status',
+      // Never the developer's real ~/ci-artifacts.
+      FLEET_CI_ARTIFACTS: join(dir, 'ci-artifacts'),
       ...extraEnv,
     },
     stdio: 'ignore',
@@ -157,6 +158,147 @@ test('GET /api/actions returns 200 without auth', async () => {
   assert.equal(r.status, 200);
 });
 
+describe('/api/v1', () => {
+  test('GET /api/v1/status returns the verdict and the version header', async () => {
+    await waitForFirstTick(daemon.port);
+    const r = await fetch(url('/api/v1/status'));
+    assert.equal(r.status, 200);
+    assert.equal(r.headers.get('fleet-api-version'), '1');
+    assert.equal(r.headers.get('x-content-type-options'), 'nosniff');
+    const body = await r.json();
+    assert.ok(body.verdict?.id);
+    assert.equal(typeof body.freshness.stale, 'boolean');
+  });
+
+  test('lists are wrapped in items', async () => {
+    for (const path of ['/api/v1/runners', '/api/v1/hosts', '/api/v1/queue', '/api/v1/orphans', '/api/v1/actions']) {
+      const body = await (await fetch(url(path))).json();
+      assert.ok(Array.isArray(body.items), `${path} has items`);
+    }
+  });
+
+  test('an unknown route is a 404 in the error shape', async () => {
+    const r = await fetch(url('/api/v1/nope'));
+    assert.equal(r.status, 404);
+    assert.equal(r.headers.get('fleet-api-version'), '1');
+    const body = await r.json();
+    assert.equal(body.error.code, 'not_found');
+    assert.match(body.error.hint, /openapi\.json/);
+  });
+
+  test('checks for a repository the fleet does not serve are refused before GitHub is asked', async () => {
+    const r = await fetch(url('/api/v1/repos/someone/unrelated/checks?pr=1&wait=5'));
+    assert.equal(r.status, 404);
+    assert.equal((await r.json()).error.code, 'unknown_repo');
+  });
+
+  test('a scoped token, end to end: minted by the master token, it previews act actions and is refused the rest', async () => {
+    const master = { authorization: `Bearer ${'a'.repeat(64)}`, 'content-type': 'application/json' };
+    const minted = await fetch(url('/api/v1/tokens'), {
+      method: 'POST', headers: master, body: JSON.stringify({ name: 'routes test agent', scopes: 'read,act' }),
+    });
+    assert.equal(minted.status, 200);
+    const { token, key } = await minted.json();
+    const agent = { authorization: `Bearer ${token}`, 'content-type': 'application/json' };
+
+    const me = await (await fetch(url('/api/v1/me'), { headers: agent })).json();
+    assert.deepEqual([me.caller, me.scopes], ['routes test agent', ['read', 'act']]);
+
+    const preview = await fetch(url('/api/v1/actions/fleet.status'), { method: 'POST', headers: agent, body: '{}' });
+    const p = await preview.json();
+    assert.equal(p.status, 'confirm_required');
+    assert.equal(p.command, './status.sh');
+    assert.ok(p.confirm);
+
+    const danger = await fetch(url('/api/v1/actions/fleet.cleanupApply'), { method: 'POST', headers: agent, body: '{}' });
+    assert.equal(danger.status, 403);
+    assert.equal((await danger.json()).error.code, 'insufficient_scope');
+
+    const wider = await fetch(url('/api/v1/tokens'), {
+      method: 'POST', headers: agent, body: JSON.stringify({ name: 'escalate', scopes: 'act:danger' }),
+    });
+    assert.equal(wider.status, 403);
+
+    const devices = await (await fetch(url('/api/devices'), { headers: master })).json();
+    assert.ok(devices.devices.some((d) => d.key === key && d.kind === 'token'));
+
+    // The UI's unscoped write routes do not take it at all.
+    const legacy = await fetch(url('/api/action'), {
+      method: 'POST', headers: agent, body: JSON.stringify({ action: 'fleet.cleanupApply', args: {} }),
+    });
+    assert.equal(legacy.status, 403);
+    const pairing = await fetch(url('/api/pair/start'), { method: 'POST', headers: agent, body: '{}' });
+    assert.equal(pairing.status, 403);
+  });
+
+  test('/mcp answers initialize, lists the tools and calls one through the v1 route', async () => {
+    await waitForFirstTick(daemon.port);
+    const rpc = async (msg, headers = {}) => fetch(url('/mcp'), {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', accept: 'application/json, text/event-stream', ...headers },
+      body: JSON.stringify({ jsonrpc: '2.0', ...msg }),
+    });
+    const init = await (await rpc({ id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18' } })).json();
+    assert.equal(init.result.protocolVersion, '2025-06-18');
+    assert.match(init.result.instructions, /fleet_status/);
+
+    const note = await rpc({ method: 'notifications/initialized' }, { 'mcp-protocol-version': '2025-06-18' });
+    assert.equal(note.status, 202);
+
+    const list = await (await rpc({ id: 2, method: 'tools/list' })).json();
+    assert.ok(list.result.tools.some((t) => t.name === 'wait_for_checks'));
+
+    const call = await (await rpc({ id: 3, method: 'tools/call', params: { name: 'fleet_status', arguments: {} } })).json();
+    assert.equal(call.result.isError, false);
+    assert.ok(call.result.structuredContent.verdict.id);
+
+    const act = await (await rpc({ id: 4, method: 'tools/call', params: { name: 'run_action', arguments: { id: 'fleet.status' } } })).json();
+    assert.equal(act.result.isError, true);
+    assert.equal(act.result.structuredContent.error.code, 'missing_token');
+
+    assert.equal((await fetch(url('/mcp'))).status, 405);
+  });
+
+  test('bin/fleet.mjs builds its commands from the daemon and runs one over HTTP', async () => {
+    const { execFile } = await import('node:child_process');
+    const fleet = (args, env = {}) => new Promise((resolve) => {
+      execFile(process.execPath, [join(HERE, '../bin/fleet.mjs'), ...args],
+        { env: { ...process.env, FLEET_URL: url(''), FLEET_TOKEN: '', ...env } },
+        (err, stdout, stderr) => resolve({ code: err?.code ?? 0, stdout, stderr }));
+    });
+    const status = await fleet(['status', '--compact']);
+    assert.equal(status.code, 0, status.stderr);
+    assert.ok(JSON.parse(status.stdout).verdict.id);
+    const preview = await fleet(['run', 'fleet.status', '--dry-run'], { FLEET_TOKEN: 'a'.repeat(64) });
+    assert.equal(preview.code, 0, preview.stderr);
+    assert.equal(JSON.parse(preview.stdout).status, 'preview');
+  });
+
+  test('a token that is not ours is refused even on a read', async () => {
+    const r = await fetch(url('/api/v1/status'), { headers: { authorization: `Bearer ${'b'.repeat(64)}` } });
+    assert.equal(r.status, 403);
+    assert.equal((await r.json()).error.code, 'bad_token');
+  });
+
+  test('an action without a token is a 401 in the v1 shape', async () => {
+    const r = await fetch(url('/api/v1/actions/fleet.status'), { method: 'POST', body: '{}' });
+    assert.equal(r.status, 401);
+    assert.equal((await r.json()).error.code, 'missing_token');
+  });
+
+  test('a wrong method is a 405 with Allow', async () => {
+    const r = await fetch(url('/api/v1/status'), { method: 'DELETE' });
+    assert.equal(r.status, 405);
+    assert.equal(r.headers.get('allow'), 'GET');
+  });
+
+  test('GET /api/v1/openapi.json describes every route', async () => {
+    const doc = await (await fetch(url('/api/v1/openapi.json'))).json();
+    assert.equal(doc.openapi, '3.1.0');
+    assert.ok(doc.paths['/api/v1/repos/{owner}/{repo}/diagnosis'].get);
+  });
+});
+
 test('POST /api/settings applies a valid setting', async () => {
   const r = await fetch(url('/api/settings'), {
     method: 'POST',
@@ -199,17 +341,38 @@ test('GET /metrics exposes queue and collector gauges', async () => {
   assert.match(body, /fleet_autoscale_deficit/);
 });
 
-test('GET /api/remediation-candidates returns an array', async () => {
-  const r = await fetch(url('/api/remediation-candidates'));
+test('GET /api/job-class answers without auth, unknown for a job never seen', async () => {
+  const bad = await fetch(url('/api/job-class?repo=nope&job=x'));
+  assert.equal(bad.status, 400);
+  const r = await fetch(url('/api/job-class?repo=acme%2Fsite&job=words&short_s=90'));
   assert.equal(r.status, 200);
-  assert.ok(Array.isArray(await r.json()));
+  const body = await r.json();
+  assert.deepEqual([body.class, body.n, body.shortJobS], ['unknown', 0, 90]);
 });
 
-test('GET /api/autofix/status degrades explicitly when bridge is absent', async () => {
-  const r = await fetch(url('/api/autofix/status'));
-  assert.equal(r.status, 503);
+test('GET /api/job-priority answers without auth, refuses bad queries and unserved repos', async () => {
+  const bad = await fetch(url('/api/job-priority?repo=nope&run=1'));
+  assert.equal(bad.status, 400);
+  const other = await fetch(url('/api/job-priority?repo=someone%2Felse&run=1'));
+  assert.equal(other.status, 404);
+});
+
+test('GET /api/load-by-busy returns rows, the window and the core count', async () => {
+  const r = await fetch(url('/api/load-by-busy?days=3'));
+  assert.equal(r.status, 200);
   const body = await r.json();
-  assert.equal(body.available, false);
+  assert.equal(body.days, 3);
+  assert.ok(Array.isArray(body.rows));
+  assert.ok(body.cores > 0);
+});
+
+test('GET /api/speed returns the plan measures for the window', async () => {
+  const r = await fetch(url('/api/speed?days=7'));
+  assert.equal(r.status, 200);
+  const body = await r.json();
+  assert.equal(body.days, 7);
+  assert.deepEqual(body.measures.map((m) => m.id), ['heavySlotHours', 'heavyWaitHours', 'heavyWaitP90Min',
+    'scheduledDayJobHours', 'pushDefaultJobHours', 'releaseTagRuns']);
 });
 
 test('GET /api/queue-history validates run ids and returns bounded rows', async () => {
@@ -247,6 +410,28 @@ test('GET / returns 200 (static index.html)', async () => {
   assert.equal(r.status, 200);
   const text = await r.text();
   assert.match(text, /<html/i);
+});
+
+test('GET /artifacts/ serves ~/ci-artifacts read-only, behind the Host check', async () => {
+  const run = join(daemon.dir, 'ci-artifacts', 'homelake', '123-1');
+  mkdirSync(run, { recursive: true });
+  writeFileSync(join(run, 'shot.png'), 'png');
+  const index = await fetch(url('/artifacts/'));
+  assert.equal(index.status, 200);
+  assert.match(await index.text(), /href="homelake\/"/);
+  const runPage = await (await fetch(url('/artifacts/homelake/123-1/'))).text();
+  assert.match(runPage, /<img loading="lazy" src="shot\.png"/);
+  const file = await fetch(url('/artifacts/homelake/123-1/shot.png'));
+  assert.equal(file.headers.get('content-type'), 'image/png');
+  assert.match(file.headers.get('content-security-policy'), /^sandbox/);
+  assert.equal((await fetch(url('/artifacts/homelake/123-1/shot.png'), { method: 'DELETE' })).status, 405);
+  assert.equal((await fetch(url('/artifacts/%2e%2e/fleet.db'))).status, 404);
+  // A rebinding page arrives with its own name in Host.
+  const rebound = await new Promise((resolve) => {
+    http.get({ host: '127.0.0.1', port: daemon.port, path: '/artifacts/', headers: { host: 'evil.example' } },
+      (res) => { res.resume(); resolve(res.statusCode); });
+  });
+  assert.equal(rebound, 421);
 });
 
 test('GET /nonexistent returns 404', async () => {
@@ -445,6 +630,38 @@ describe('federation: heartbeat and host registration', () => {
     assert.equal(r.status, 200);
     const body = await r.json();
     assert.ok(Array.isArray(body.commands));
+  });
+
+  test("a heartbeat carries the host's Playwright outcomes, acknowledged by count", async () => {
+    const rec = (title) => JSON.stringify({
+      ts: Date.now(), repo: 'acme/web', run_id: '1', job_id: 'e2e', file: 'a.spec.ts', title, attempts: 1, status: 'passed',
+    });
+    const base = { name: 'mac-studio', id: 'test-host-id', version: 1, reportedAt: Date.now(), runners: [] };
+    const r = await beat({ ...base, testOutcomeLines: [rec('one'), rec('two'), 'half a line'] });
+    assert.equal(r.status, 200);
+    assert.equal((await r.json()).testOutcomesAccepted, 3);
+    const quiet = await (await beat(base)).json();
+    assert.equal(quiet.testOutcomesAccepted, undefined, 'no lines, no count');
+    const db = new DatabaseSync(join(d.dir, 'fleet.db'), { readOnly: true });
+    try {
+      const rows = db.prepare("SELECT title FROM test_outcomes WHERE repo = 'acme/web' ORDER BY title").all();
+      assert.deepEqual(rows.map((x) => x.title), ['one', 'two']);
+    } finally {
+      db.close();
+    }
+  });
+
+  test('a heartbeat from a host with 80 runners is accepted; over 256 is refused', async () => {
+    // ultra reported 80 when it became forge's standby (2026-11-24); the old cap was 64.
+    const body = (n) => ({
+      name: 'big-host', id: 'big-host-id', version: 1, reportedAt: Date.now(),
+      runners: Array.from({ length: n }, (_, i) => ({ name: `big-host-r${i}`, repo: 'o/r', status: 'running' })),
+      repos: [], host: {}, capacity: { ok: true, reasons: [], busy: 0, ceiling: 3, maxTotalRunners: 300 }, labels: [],
+    });
+    assert.equal((await beat(body(80))).status, 200);
+    const over = await beat(body(257));
+    assert.equal(over.status, 400);
+    assert.match((await over.json()).error, /at most 256/);
   });
 
   test('/api/hosts shows the registered agent after a heartbeat', async () => {
@@ -885,5 +1102,80 @@ describe('/api/access', () => {
     const body = await r.json();
     assert.equal(body.via, 'local');
     assert.ok(Array.isArray(body.urls));
+  });
+});
+
+// ------------------------------------------------------ public MCP listener
+
+describe('public MCP listener', () => {
+  let d;
+  let pub;
+  before(async () => {
+    const port = 19878 + Math.floor(Math.random() * 1000);
+    pub = `http://localhost:${port}`;
+    d = await startDaemon({ FLEET_PUBLIC_PORT: String(port), FLEET_PUBLIC_URL: pub });
+    for (let i = 0; i < 50; i++) {
+      try { await fetch(`${pub}/.well-known/oauth-authorization-server`); break; } catch { await new Promise((r) => setTimeout(r, 100)); }
+    }
+  });
+  after(() => d?.kill());
+
+  test('serves OAuth and /mcp only, and refuses the master token', async () => {
+    const meta = await (await fetch(`${pub}/.well-known/oauth-authorization-server`)).json();
+    assert.equal(meta.issuer, pub);
+    assert.equal((await fetch(`${pub}/api/state`)).status, 404);
+    assert.equal((await fetch(`${pub}/`)).status, 404);
+    const master = await fetch(`${pub}/mcp`, {
+      method: 'POST', headers: { authorization: `Bearer ${d.token}`, 'content-type': 'application/json' }, body: '{}',
+    });
+    assert.equal(master.status, 401);
+    assert.match(master.headers.get('www-authenticate'), /resource_metadata=/);
+    const access = await (await fetch(`http://127.0.0.1:${d.port}/api/access`)).json();
+    assert.equal(access.publicUrl, `${pub}/mcp`);
+  });
+
+  test('a pairing code signs a chat tool in; its token works on /mcp and nowhere else', async () => {
+    const { createHash, randomBytes } = await import('node:crypto');
+    const started = await (await fetch(`http://127.0.0.1:${d.port}/api/pair/start`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${d.token}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ scopes: 'read,act' }),
+    })).json();
+    const redirect = 'https://chat.example/cb';
+    const client = await (await fetch(`${pub}/oauth/register`, {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ client_name: 'test', redirect_uris: [redirect] }),
+    })).json();
+    const verifier = randomBytes(32).toString('base64url');
+    const q = new URLSearchParams({
+      response_type: 'code', client_id: client.client_id, redirect_uri: redirect,
+      code_challenge: createHash('sha256').update(verifier).digest('base64url'), code_challenge_method: 'S256',
+    });
+    const html = await (await fetch(`${pub}/oauth/authorize?${q}`)).text();
+    const request = /name="request" value="([^"]+)"/.exec(html)[1];
+    const consent = await fetch(`${pub}/oauth/authorize`, {
+      method: 'POST', redirect: 'manual', headers: { 'content-type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({ request, code: started.code, decision: 'allow' }),
+    });
+    const code = new URL(consent.headers.get('location')).searchParams.get('code');
+    const tok = await (await fetch(`${pub}/oauth/token`, {
+      method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({ grant_type: 'authorization_code', code, client_id: client.client_id, code_verifier: verifier }),
+    })).json();
+    assert.equal(tok.scope, 'read act');
+
+    const bearer = { authorization: `Bearer ${tok.access_token}`, 'content-type': 'application/json', accept: 'application/json, text/event-stream' };
+    const call = await (await fetch(`${pub}/mcp`, {
+      method: 'POST', headers: bearer,
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'run_action', arguments: { id: 'fleet.status', dryRun: true } } }),
+    })).json();
+    assert.equal(call.result.isError, false, JSON.stringify(call.result.structuredContent));
+
+    const legacy = await fetch(`http://127.0.0.1:${d.port}/api/action`, {
+      method: 'POST', headers: bearer, body: JSON.stringify({ action: 'fleet.status', args: {} }),
+    });
+    assert.equal(legacy.status, 403);
+    const devices = await (await fetch(`http://127.0.0.1:${d.port}/api/devices`, { headers: { authorization: `Bearer ${d.token}` } })).json();
+    assert.ok(devices.devices.some((x) => x.kind === 'oauth' && x.name === 'test (OAuth)'));
   });
 });

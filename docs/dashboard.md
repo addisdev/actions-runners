@@ -18,7 +18,7 @@ For installation, see [Get started → Install the dashboard](getting-started.md
 
 ### Fleet
 
-![The Fleet tab: nine summary tiles across the top led by Hosts, three drift rows naming a dead LaunchAgent, a label mismatch and a repo at capacity, then every runner as a card grouped by host and project](img/fleet-tab.png)
+![The Fleet tab: nine summary tiles across the top led by Hosts, three drift rows naming a dead LaunchAgent, a label mismatch and a repo at capacity, then every runner as a card grouped by host and project, each host headed by its on/off switch](img/fleet-tab.png)
 
 The main view. Shows every registered runner grouped by project, with live
 status badges.
@@ -78,11 +78,6 @@ evidence list you can expand. The same diagnosis drives autoscale eligibility
 duration hints (`expectedDurationMs`, `p95DurationMs`, or a `longRunning`
 flag), the Runs tab shows an orange chip once elapsed time exceeds the
 expected duration.
-
-**Remediation panel**: the Fleet and Runs tabs list recent failure candidates
-from `GET /api/remediation-candidates` — what the autofix bridge may rerun or
-escalate. An empty list means nothing is pending; a fetch failure hides the
-panel gracefully.
 
 **Live connection**: the header dot reads `Live` only while the collector is
 fresh. Once the snapshot age exceeds the collector staleness threshold (four
@@ -147,7 +142,7 @@ action.
 
 ### Hosts
 
-![The Hosts tab: this machine live, and a second Mac marked stale after six minutes without a heartbeat, its runners greyed rather than removed](img/hosts-tab.png)
+![The Hosts tab: fleet-wide capacity, this machine live, and a second Mac marked stale after six minutes without a heartbeat, its runners greyed rather than removed; each host card has its on/off switch and a Pause new runners button](img/hosts-tab.png)
 
 Federated host view (when agents are configured). Shows every Mac's runners,
 load, memory, disk, shared memory (free System V segments, orphans the next job
@@ -179,7 +174,7 @@ name. On a single host the switch sits above the runner grid. Capacity separates
 | `label-mismatch` | No runner has all required labels | No |
 | `runner-down` | All runners for this repo are offline/drained | No |
 | `concurrency-block` | Another job from this run is using the only runner | No |
-| `host-saturation` | No runner is free and the headroom gate is refusing additions | No |
+| `host-saturation` | No runner is free and the headroom gate is refusing additions, or the tiers controller parked the runner until a lane slot frees | No |
 | `repo-capacity` | More jobs than runners for this repo | **Yes** |
 | `github-delay` | Runner is ready but GitHub has not dispatched | No |
 

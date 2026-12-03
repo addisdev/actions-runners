@@ -71,7 +71,7 @@ export class JobSettler {
       try {
         calls++;
         const raw = await this.gh.job(row.repo, row.id);
-        persistJob(shapeJob(row.repo, raw));
+        persistJob(shapeJob(row.repo, raw), raw.steps);
         if (raw.conclusion != null) settled++;
       } catch (err) {
         if (err?.rateLimited) break;

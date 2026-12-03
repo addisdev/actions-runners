@@ -40,6 +40,9 @@ setup() {
     echo "FLEET_ADMIT_POLL_S=${4:-1}"
     echo "FLEET_ADMIT_MIN_FREE_DISK_GB=${5:-1}"
     echo "FLEET_ADMIT_STATUS_URL="
+    # Off unless a case is about it: on a fresh root every job would first wait
+    # 2 s for a swap-in baseline (admit_swap_prime).
+    echo "FLEET_ADMIT_HEAVY_MAX_SWAPINS_PER_S=0"
   } > "$ROOT/fleet.env"
   echo in_progress > "$RUN_STATUS"
   cat > "$BIN/gh" <<'EOF'
@@ -47,6 +50,21 @@ setup() {
 cat "$FAKE_RUN_STATUS"
 EOF
   chmod +x "$BIN/gh"
+  # A calm host for the memory hold, whatever the test machine is doing: the
+  # real swap-in rate would otherwise decide whether a case holds.
+  memory_stub 1 still
+}
+
+# $1 = the kernel pressure level sysctl reports; $2 = still (the swap-in
+# counter stands) or N (it climbs N pages a second, by the clock).
+memory_stub() {
+  printf '#!/usr/bin/env bash\necho %s\n' "$1" > "$BIN/sysctl"
+  if [ "$2" = still ]; then
+    printf '#!/usr/bin/env bash\necho "Swapins:     1000."\n' > "$BIN/vm_stat"
+  else
+    printf '#!/usr/bin/env bash\necho "Swapins:     $(( $(date +%%s) * %s ))."\n' "$2" > "$BIN/vm_stat"
+  fi
+  chmod +x "$BIN/sysctl" "$BIN/vm_stat"
 }
 
 wait_for() {
@@ -761,6 +779,868 @@ kill "$LIVE" 2>/dev/null
 wait_for "1" "events admitted" 10
 ok "it is admitted once the head is gone and a slot frees" "$(events admitted)" "1"
 end_jobs
+
+# ---------------------------------------------------------------------------
+# Lanes (FLEET_ADMIT_LANES). Runners named h-* run heavy jobs and l-* light
+# ones, by pattern, unless a case says otherwise.
+# ---------------------------------------------------------------------------
+lanes_setup() {
+  # $1 = FLEET_ADMIT_LANES, $2 = total (FLEET_ADMIT_MAX_CONCURRENT),
+  # $3 = heavy limit, $4 = light limit
+  setup enforce "$2" 30 1
+  {
+    echo "FLEET_ADMIT_LANES=$1"
+    echo "FLEET_ADMIT_HEAVY_MAX_CONCURRENT=$3"
+    echo "FLEET_ADMIT_LIGHT_MAX_CONCURRENT=$4"
+    echo 'FLEET_ADMIT_HEAVY_PATTERNS="acme/h-*:*"'
+    echo 'FLEET_ADMIT_LIGHT_PATTERNS="l-*:build"'
+  } >> "$ROOT/fleet.env"
+}
+# The newest log line for a runner and event.
+row() { grep "\"event\":\"$2\"" "$LOG" | grep "\"runner\":\"$1\"" | tail -1; }
+# Matching lines in a file that may not exist (grep -c then prints nothing).
+count_in() {
+  local n
+  n="$(grep -c "$1" "$2" 2>/dev/null)"
+  printf '%s' "${n:-0}"
+}
+# A field of one log line: a string's text, or a bare number/true/false/null.
+field() {
+  case "$1" in
+    *"\"$2\":\""*) printf '%s' "$1" | sed -n "s/.*\"$2\":\"\([^\"]*\)\".*/\1/p" ;;
+    *) printf '%s' "$1" | sed -n "s/.*\"$2\":\([^,}]*\).*/\1/p" ;;
+  esac
+}
+
+# Classifies the job of runner $1 with the case's fleet.env plus extra
+# assignments in $2, and prints lane/source.
+classify() {
+  FLEET_ROOT="$ROOT" RUNNER_NAME="$1" GITHUB_REPOSITORY="acme/$1" GITHUB_JOB="${3:-build}" \
+    PATH="$BIN:$PATH" FAKE_CURL_LOG="$ROOT/curl-calls" bash -c '
+    ROOT="$FLEET_ROOT"; '"${2:-:}"'
+    . "'"$HOOKS"'/common.sh"
+    admit_classify; echo "$ADMIT_LANE/$ADMIT_LANE_SOURCE"; trap - EXIT'
+}
+
+echo "== lanes off: no lane logic, the log line is unchanged =="
+setup enforce 2 4 1
+cat > "$BIN/curl" <<EOF
+#!/usr/bin/env bash
+echo "\$*" >> "$ROOT/curl-calls"
+exit 7
+EOF
+chmod +x "$BIN/curl"
+echo 'FLEET_ADMIT_HEAVY_PATTERNS="*:*"' >> "$ROOT/fleet.env"
+start alpha
+ok "admitted" "$(events admitted)" "1"
+ok "no lane fields" "$(grep -c '"lane"' "$LOG")" "0"
+ok "nobody asked the daemon for a class" "$(count_in job-class "$ROOT/curl-calls")" "0"
+ok "nothing is classified" "$(classify alpha)" "/"
+
+echo "== classification: Simulator runner, patterns, history, fallback =="
+setup enforce 4 4 1
+{
+  echo 'FLEET_ADMIT_LANES=enforce'
+  echo 'FLEET_ADMIT_SIMULATOR_MAX_CONCURRENT=1'
+  echo 'FLEET_SIMULATOR_RUNNERS=*-ios'
+  echo 'FLEET_ADMIT_HEAVY_PATTERNS="acme/h-*:* *:e2e acme/h-z:lint"'
+  echo 'FLEET_ADMIT_LIGHT_PATTERNS="l-one:build,acme/h-x:lint web:e2e h-*:docs h-z:lint"'
+  echo 'FLEET_ADMIT_CLASS_URL=http://fleet.test/api/job-class'
+} >> "$ROOT/fleet.env"
+# The daemon: words is light, test is heavy, new has too few runs to say.
+cat > "$BIN/curl" <<'EOF'
+#!/usr/bin/env bash
+echo "$*" >> "$FAKE_CURL_LOG"
+case "$*" in
+  *fleet.test/api/job-class*job=words*) printf '{"class":"light","p50Ms":12000,"n":40}' ;;
+  *fleet.test/api/job-class*job=test*) printf '{"class":"heavy","p50Ms":533000,"n":59}' ;;
+  *fleet.test/api/job-class*job=new*) printf '{"class":"unknown","p50Ms":null,"n":2}' ;;
+  *) exit 7 ;;
+esac
+EOF
+chmod +x "$BIN/curl"
+ok "a Simulator runner is the simulator lane" "$(classify app-ios)" "simulator/runner"
+ok "a heavy pattern with the owner" "$(classify h-api)" "heavy/pattern"
+ok "a heavy pattern on the job alone" "$(classify site '' e2e)" "heavy/pattern"
+ok "a light pattern without the owner" "$(classify l-one)" "light/pattern"
+ok "an exact light pattern beats a heavy wildcard" "$(classify h-x '' lint)" "light/pattern"
+ok "...one without the owner too" "$(classify web '' e2e)" "light/pattern"
+ok "...but only for the job it names" "$(classify h-x '' test)" "heavy/pattern"
+ok "a light wildcard still loses to a heavy one" "$(classify h-y '' docs)" "heavy/pattern"
+ok "an exact heavy pattern beats an exact light one" "$(classify h-z '' lint)" "heavy/pattern"
+ok "the daemon's history says light" "$(classify docs-site '' words)" "light/history"
+ok "the daemon's history says heavy" "$(classify mobile '' test)" "heavy/history"
+ok "too few runs to say is heavy" "$(classify fresh '' new)" "heavy/unknown"
+ok "an unreachable daemon is heavy" "$(classify other '' gone)" "heavy/fallback"
+: > "$ROOT/curl-calls"
+ok "the answer is cached" "$(classify docs-site '' words)" "light/history"
+ok "...so the daemon was not asked again" "$(grep -c 'job=words' "$ROOT/curl-calls")" "0"
+
+echo "== an empty FLEET_ADMIT_STATUS_URL means no daemon to ask for a class =="
+setup enforce 4 4 1
+echo 'FLEET_ADMIT_LANES=enforce' >> "$ROOT/fleet.env"
+cat > "$BIN/curl" <<'EOF'
+#!/usr/bin/env bash
+echo "$*" >> "$FAKE_CURL_LOG"
+printf '{"class":"light","p50Ms":1000,"n":40}'
+EOF
+chmod +x "$BIN/curl"
+ok "heavy, as a fallback" "$(classify docs-site '' words)" "heavy/fallback"
+ok "curl was not called" "$(count_in job-class "$ROOT/curl-calls")" "0"
+
+echo "== lanes enforce: the heavy limit holds a heavy job and names the lane =="
+lanes_setup enforce 10 2 5
+start_bg h-1
+start_bg h-2
+wait_for "2" "events admitted" 10
+start_bg h-3
+wait_for "1" "events held" 10
+ok "third heavy job held" "$(events held)" "1"
+ok "the reason names the heavy lane" \
+  "$(field "$(row h-3 held)" reason)" "2 heavy job(s) already running, at the heavy limit of 2"
+ok "the held row carries its lane" "$(field "$(row h-3 held)" lane)" "heavy"
+ok "...and the lane counts" "$(field "$(row h-3 held)" heavy_busy)" "2"
+ok "the decided limit is the total" "$(field "$(row h-3 held)" limit)" "10"
+
+echo "== lanes enforce: a light job passes an older heavy waiter =="
+BEFORE=$(date +%s)
+start l-1
+AFTER=$(date +%s)
+ok "light job admitted" "$(field "$(row l-1 admitted)" lane)" "light"
+ok "...at once" "$([ $((AFTER - BEFORE)) -le 3 ] && echo prompt || echo slow)" "prompt"
+ok "the heavy waiter still waits" "$(events admitted)" "3"
+complete h-1
+wait_for "4" "events admitted" 15
+ok "the heavy waiter took the freed heavy slot" "$(field "$(row h-3 admitted)" lane)" "heavy"
+ok "a release carries the lane it freed" "$(field "$(row h-1 released)" lane)" "heavy"
+end_jobs
+
+echo "== lanes enforce: the light limit, and FIFO within a lane =="
+lanes_setup enforce 10 2 1
+start_bg l-1
+wait_for "1" "events admitted" 10
+start_bg l-2
+sleep 1
+start_bg l-3
+wait_for "2" "events held" 10
+ok "light limit reason" "$(field "$(row l-2 held)" reason)" "1 light job(s) already running, at the light limit of 1"
+start h-1
+ok "a heavy job is not held by the light line" "$(field "$(row h-1 admitted)" lane)" "heavy"
+complete l-1
+wait_for "3" "events admitted" 15
+ok "the oldest light waiter went first" \
+  "$(grep '"event":"admitted"' "$LOG" | grep '"lane":"light"' | tail -1 | sed -n 's/.*"runner":"\([^"]*\)".*/\1/p')" "l-2"
+end_jobs
+
+echo "== lanes enforce: the total cap still applies =="
+lanes_setup enforce 2 5 5
+start_bg h-1
+start_bg l-1
+wait_for "2" "events admitted" 10
+start_bg l-2
+wait_for "1" "events held" 10
+ok "held at the total, in the old words" "$(field "$(row l-2 held)" reason)" "2 job(s) already running, at the limit of 2"
+end_jobs
+
+echo "== lanes enforce: a Simulator job counts as heavy =="
+lanes_setup enforce 10 1 5
+{
+  echo 'FLEET_ADMIT_SIMULATOR_MAX_CONCURRENT=2'
+  echo 'FLEET_SIMULATOR_RUNNERS=*-ios'
+} >> "$ROOT/fleet.env"
+start_bg a-ios
+wait_for "1" "events admitted" 10
+ok "the Simulator job's lane" "$(field "$(row a-ios admitted)" lane)" "simulator"
+start_bg h-1
+wait_for "1" "events held" 10
+ok "a heavy job waits for the Simulator job's heavy slot" \
+  "$(field "$(row h-1 held)" reason)" "1 heavy job(s) already running, at the heavy limit of 1"
+end_jobs
+
+echo "== lanes enforce: unknown jobs fall back to heavy =="
+lanes_setup enforce 10 1 5
+echo 'FLEET_ADMIT_HEAVY_PATTERNS=' >> "$ROOT/fleet.env"
+start_bg x-1
+wait_for "1" "events admitted" 10
+start_bg x-2
+wait_for "1" "events held" 10
+ok "an unclassified job is heavy" "$(field "$(row x-2 held)" lane)" "heavy"
+ok "...and says why" "$(field "$(row x-2 held)" lane_source)" "fallback"
+end_jobs
+
+echo "== lanes enforce: a job pinned light by name passes a full heavy lane =="
+# The production shape (12-01): heavy by job id, a measured-short job pinned
+# light by repo and id.
+lanes_setup enforce 10 1 5
+{
+  echo 'FLEET_ADMIT_HEAVY_PATTERNS="*:build *:test"'
+  echo 'FLEET_ADMIT_LIGHT_PATTERNS="l-pin:build"'
+} >> "$ROOT/fleet.env"
+start_bg h-1
+wait_for "1" "events admitted" 10
+BEFORE=$(date +%s)
+start l-pin
+AFTER=$(date +%s)
+ok "the pinned job ran in the light lane" "$(field "$(row l-pin admitted)" lane)" "light"
+ok "...by its pattern" "$(field "$(row l-pin admitted)" lane_source)" "pattern"
+ok "...at once" "$([ $((AFTER - BEFORE)) -le 3 ] && echo prompt || echo slow)" "prompt"
+start_bg l-other
+wait_for "1" "events held" 10
+ok "another repo's build is still heavy" "$(field "$(row l-other held)" lane)" "heavy"
+end_jobs
+
+echo "== legacy alias: FLEET_ADMIT_SHORT_MAX_CONCURRENT is the light limit =="
+setup enforce 10 30 1
+{
+  echo 'FLEET_ADMIT_LANES=enforce'
+  echo 'FLEET_ADMIT_SHORT_MAX_CONCURRENT=1'
+  echo 'FLEET_ADMIT_LIGHT_PATTERNS="*:*"'
+} >> "$ROOT/fleet.env"
+start_bg l-1
+wait_for "1" "events admitted" 10
+start_bg l-2
+wait_for "1" "events held" 10
+ok "short max reads as the light limit" "$(field "$(row l-2 held)" light_limit)" "1"
+ok "...and holds" "$(field "$(row l-2 held)" reason)" "1 light job(s) already running, at the light limit of 1"
+echo 'FLEET_ADMIT_LIGHT_MAX_CONCURRENT=3' >> "$ROOT/fleet.env"
+start l-3
+ok "the new name wins over the alias" "$(field "$(row l-3 admitted)" light_limit)" "3"
+end_jobs
+
+echo "== lanes observe: the single lane decides, the lanes are recorded =="
+# Single lane: 1 at a time. Lanes: 1 heavy, 3 light, 5 in all.
+setup enforce 1 30 1
+{
+  echo 'FLEET_ADMIT_LANES=observe'
+  echo 'FLEET_ADMIT_TOTAL_MAX_CONCURRENT=5'
+  echo 'FLEET_ADMIT_HEAVY_MAX_CONCURRENT=1'
+  echo 'FLEET_ADMIT_LIGHT_MAX_CONCURRENT=3'
+  echo 'FLEET_ADMIT_HEAVY_PATTERNS="h-*:*"'
+  echo 'FLEET_ADMIT_LIGHT_PATTERNS="l-*:*"'
+} >> "$ROOT/fleet.env"
+start_bg h-1
+wait_for "1" "events admitted" 10
+ok "the lanes would have admitted it too" "$(field "$(row h-1 admitted)" lane_would_hold)" "false"
+start_bg l-1
+wait_for "1" "events held" 10
+ok "the single lane held the light job" "$(field "$(row l-1 held)" reason)" "1 job(s) already running, at the limit of 1"
+ok "...where the lanes would not have" "$(field "$(row l-1 held)" lane_would_hold)" "false"
+# lane_wait_s is WAITED when the lanes first said yes, and the held row is
+# written once, at the end of the hook's first pass. So a number there, rather
+# than null, is the lanes' answer at the first look. Its value is not checked:
+# WAITED starts before the hook resolves its owner and worker log, so a loaded
+# runner can cross a second boundary first and record 1 (run 40331626282).
+# (The case stays out of $(...): macOS's bash 3.2 cannot parse one in there.)
+L1_LANE_WAIT="$(field "$(row l-1 held)" lane_wait_s)"
+case "$L1_LANE_WAIT" in
+  '' | *[!0-9]*) L1_FIRST_LOOK="not recorded ($L1_LANE_WAIT)" ;;
+  *) L1_FIRST_LOOK=first ;;
+esac
+ok "...from its first look" "$L1_FIRST_LOOK" "first"
+ok "the row says which policy decided" "$(field "$(row l-1 held)" lanes)" "observe"
+ok "the single lane's limit is the one reported" "$(field "$(row l-1 held)" limit)" "1"
+start_bg h-2
+wait_for "2" "events held" 10
+ok "the lanes would have held a second heavy job" "$(field "$(row h-2 held)" lane_would_hold)" "true"
+ok "...for the heavy limit" "$(field "$(row h-2 held)" lane_reason)" "1 heavy job(s) already running, at the heavy limit of 1"
+complete h-1
+wait_for "2" "events admitted" 15
+ok "the single lane admitted its oldest waiter" \
+  "$(grep '"event":"admitted"' "$LOG" | tail -1 | sed -n 's/.*"runner":"\([^"]*\)".*/\1/p')" "l-1"
+ok "it waited under the single lane" \
+  "$([ "$(field "$(row l-1 admitted)" waited_s)" -ge 1 ] && echo waited || echo instant)" "waited"
+# Still the first look's answer, not one taken when the single lane let it in:
+# that would read as the full wait, which is at least a poll past the first.
+L1_ADMITTED="$(row l-1 admitted)"
+ok "the lanes would have let it in at once" "$(field "$L1_ADMITTED" lane_wait_s)" "$L1_LANE_WAIT"
+ok "...before the single lane did" \
+  "$([ "$(field "$L1_ADMITTED" lane_wait_s)" -lt "$(field "$L1_ADMITTED" waited_s)" ] && echo before || echo "not before")" "before"
+end_jobs
+
+echo "== lanes observe with admission observe: would-hold carries the lane view =="
+setup observe 5
+{
+  echo 'FLEET_ADMIT_LANES=enforce'
+  echo 'FLEET_ADMIT_HEAVY_MAX_CONCURRENT=1'
+  echo 'FLEET_ADMIT_HEAVY_PATTERNS="*:*"'
+} >> "$ROOT/fleet.env"
+start alpha; start beta
+ok "the lanes' heavy limit is what would have held" \
+  "$(field "$(row beta would-hold)" reason)" "1 heavy job(s) already running, at the heavy limit of 1"
+
+echo "== the lockless check, per lane =="
+setup enforce 1 30 1
+echo 'FLEET_ADMIT_LANES=enforce' >> "$ROOT/fleet.env"
+W="$ROOT/.admission/waiters"
+mkdir -p "$W"
+behind_lane() {
+  # $1 = this waiter's file name, $2 = its lane
+  FLEET_ROOT="$ROOT" bash -c '
+    ROOT="$FLEET_ROOT"; set -a; . "$ROOT/fleet.env"; set +a
+    . "'"$HOOKS"'/common.sh"
+    ADMIT_LANE='"$2"'
+    ADMIT_WAITER="$ADMIT_WAITERS/'"$1"'"
+    admit_waiting_behind_older_in_lane && echo behind || echo decide
+    trap - EXIT'
+}
+sleep 300 >/dev/null 2>&1 &
+HEAD_PID=$!
+printf 'pid=%s\nrunner=h-1\nlane=heavy\n' "$HEAD_PID" > "$W/00000000000000000001-0000000001-heavy-h-1"
+printf 'pid=%s\nrunner=l-1\nlane=light\n' "$$" > "$W/00000000000000000002-0000000002-light-l-1"
+printf 'pid=%s\nrunner=h-2\nlane=heavy\n' "$$" > "$W/00000000000000000003-0000000003-heavy-h-2"
+printf 'pid=%s\nrunner=l-2\nlane=light\n' "$$" > "$W/00000000000000000004-0000000004-light-l-2"
+ok "a light waiter is not behind an older heavy one" \
+  "$(behind_lane 00000000000000000002-0000000002-light-l-1 light)" "decide"
+ok "a heavy waiter is behind the older heavy one" \
+  "$(behind_lane 00000000000000000003-0000000003-heavy-h-2 heavy)" "behind"
+ok "a light waiter is behind the older light one" \
+  "$(behind_lane 00000000000000000004-0000000004-light-l-2 light)" "behind"
+printf 'pid=%s\nrunner=old\n' "$HEAD_PID" > "$W/00000000000000000000-0000000000-old-runner"
+ok "a waiter from before lanes counts as heavy" \
+  "$(behind_lane 00000000000000000002-0000000002-light-l-1 light)" "decide"
+ok "...and is ahead of the heavy ones" \
+  "$(behind_lane 00000000000000000001-0000000001-heavy-h-1 heavy)" "behind"
+kill "$HEAD_PID" 2>/dev/null
+wait "$HEAD_PID" 2>/dev/null
+
+# ---------------------------------------------------------------------------
+# The priority lane (FLEET_ADMIT_PRIORITY). The daemon is a curl stub: a repo
+# listed in $ROOT/priority-repos is a run of a PR (#7) carrying the label.
+# ---------------------------------------------------------------------------
+priority_setup() {
+  # $1 = FLEET_ADMIT_LANES, $2 = total (FLEET_ADMIT_MAX_CONCURRENT), $3 = heavy limit
+  lanes_setup "$1" "$2" "$3" 5
+  {
+    echo 'FLEET_ADMIT_PRIORITY_URL=http://fleet.test/api/job-priority'
+    echo 'FLEET_ADMIT_PRIORITY_CHECK_S=5'
+  } >> "$ROOT/fleet.env"
+  : > "$ROOT/priority-repos"
+  cat > "$BIN/curl" <<EOF
+#!/usr/bin/env bash
+echo "\$*" >> "$ROOT/curl-calls"
+case "\$*" in
+  *fleet.test/api/job-priority*)
+    repo=""
+    for a in "\$@"; do case "\$a" in repo=*) repo="\${a#repo=}" ;; esac; done
+    if grep -qx "\$repo" "$ROOT/priority-repos"; then
+      printf '{"priority":true,"pr":7,"label":"priority"}'
+    else
+      printf '{"priority":false,"pr":null,"label":"priority"}'
+    fi
+    exit 0 ;;
+esac
+exit 7
+EOF
+  chmod +x "$BIN/curl"
+}
+admitted_order() {
+  grep '"event":"admitted"' "$LOG" | sed -n 's/.*"runner":"\([^"]*\)".*/\1/p' | tr '\n' ' '
+}
+priority_marks() { ls -1 "$ROOT/.admission/priority" 2>/dev/null | wc -l | tr -d ' '; }
+
+echo "== priority: a labelled PR takes the next heavy slot ahead of older jobs =="
+priority_setup enforce 10 1
+echo 'acme/h-p' > "$ROOT/priority-repos"
+LIVE=$(fake_slot occupied)
+start_bg h-1
+sleep 1
+start_bg h-2
+sleep 1
+start_bg h-p
+wait_for "3" "events held" 10
+# The priority job's first poll asks the daemon and marks it; the older
+# waiters see the mark on their next poll and log why they wait now. Waits for
+# each one's newest reason, not for a count of hold-reason lines: h-2's second
+# poll can come before h-p's mark, and then it first logs (rightly) that it
+# waits behind h-1. A count of two then stopped the wait between h-1's priority
+# line and h-2's, and "...and so does the next one" read h-2's older line.
+PRIORITY_NEXT="a priority PR is next: h-p#7"
+wait_for "$PRIORITY_NEXT|$PRIORITY_NEXT" \
+  'echo "$(field "$(row h-1 hold-reason)" reason)|$(field "$(row h-2 hold-reason)" reason)"' 15
+ok "the priority job's hold carries its PR" \
+  "$(field "$(row h-p held)" priority)/$(field "$(row h-p held)" pr)" "label/7"
+ok "an older heavy job says a priority PR is next" \
+  "$(field "$(row h-1 hold-reason)" reason)" "a priority PR is next: h-p#7"
+ok "...and so does the next one" "$(field "$(row h-2 hold-reason)" reason)" "a priority PR is next: h-p#7"
+ok "a job without the label logs no priority" "$(field "$(row h-1 held)" priority)" ""
+kill "$LIVE" 2>/dev/null
+wait_for "1" "events admitted" 15
+ok "the priority job went first" "$(admitted_order)" "h-p "
+ok "its admission is marked priority" "$(field "$(row h-p admitted)" priority)" "label"
+ok "it left no mark behind" "$(priority_marks)" "0"
+complete h-p
+wait_for "2" "events admitted" 15
+ok "then the oldest of the rest" "$(admitted_order)" "h-p h-1 "
+end_jobs
+
+echo "== priority: a light job is not held by a heavy priority waiter =="
+priority_setup enforce 10 1
+echo 'acme/h-p' > "$ROOT/priority-repos"
+LIVE=$(fake_slot occupied)
+start_bg h-p
+wait_for "1" "events held" 10
+wait_for "1" "priority_marks" 10
+BEFORE=$(date +%s)
+start l-1
+AFTER=$(date +%s)
+ok "the light job was admitted" "$(field "$(row l-1 admitted)" lane)" "light"
+ok "...at once" "$([ $((AFTER - BEFORE)) -le 3 ] && echo prompt || echo slow)" "prompt"
+kill "$LIVE" 2>/dev/null
+end_jobs
+
+echo "== priority: the single line (lanes off) =="
+priority_setup off 1 1
+echo 'acme/pr-job' > "$ROOT/priority-repos"
+LIVE=$(fake_slot occupied)
+start_bg old-job
+sleep 1
+start_bg pr-job
+wait_for "1" "events hold-reason" 15
+ok "the older job yields" "$(field "$(row old-job hold-reason)" reason)" "a priority PR is next: pr-job#7"
+kill "$LIVE" 2>/dev/null
+wait_for "1" "events admitted" 15
+ok "the priority job went first" "$(admitted_order)" "pr-job "
+end_jobs
+
+echo "== priority: FLEET_ADMIT_PRIORITY=off keeps arrival order and asks nothing =="
+priority_setup enforce 10 1
+echo 'FLEET_ADMIT_PRIORITY=off' >> "$ROOT/fleet.env"
+echo 'acme/h-p' > "$ROOT/priority-repos"
+LIVE=$(fake_slot occupied)
+start_bg h-1
+sleep 1
+start_bg h-p
+wait_for "2" "events held" 10
+sleep 2
+kill "$LIVE" 2>/dev/null
+wait_for "1" "events admitted" 15
+ok "the oldest went first" "$(admitted_order)" "h-1 "
+ok "the daemon was not asked" "$(count_in job-priority "$ROOT/curl-calls")" "0"
+end_jobs
+
+echo "== priority: a removed label sends the job back to its place =="
+priority_setup enforce 10 1
+echo 'acme/h-p' > "$ROOT/priority-repos"
+LIVE=$(fake_slot occupied)
+start_bg h-1
+sleep 1
+start_bg h-p
+wait_for "1" "events hold-reason" 15
+ok "while labelled, the older job yields" "$(field "$(row h-1 hold-reason)" reason)" "a priority PR is next: h-p#7"
+: > "$ROOT/priority-repos"
+wait_for "0" "priority_marks" 15
+ok "the mark is gone" "$(priority_marks)" "0"
+kill "$LIVE" 2>/dev/null
+wait_for "1" "events admitted" 15
+ok "arrival order again" "$(admitted_order)" "h-1 "
+end_jobs
+
+echo "== priority: no daemon answer, no priority =="
+priority_setup enforce 10 1
+echo 'FLEET_ADMIT_PRIORITY_URL=http://unreachable.test/api/job-priority' >> "$ROOT/fleet.env"
+echo 'acme/h-p' > "$ROOT/priority-repos"
+LIVE=$(fake_slot occupied)
+start_bg h-1
+sleep 1
+start_bg h-p
+wait_for "2" "events held" 10
+sleep 2
+ok "nothing was marked" "$(priority_marks)" "0"
+kill "$LIVE" 2>/dev/null
+wait_for "1" "events admitted" 15
+ok "arrival order" "$(admitted_order)" "h-1 "
+end_jobs
+
+echo "== priority: the starvation guard stops a long wait from yielding =="
+priority_setup enforce 10 1
+echo 'FLEET_ADMIT_PRIORITY_STARVE_S=4' >> "$ROOT/fleet.env"
+echo 'acme/h-p' > "$ROOT/priority-repos"
+LIVE=$(fake_slot occupied)
+start_bg h-1
+sleep 1
+start_bg h-p
+wait_for "1" "events promoted" 20
+ok "the old job was promoted" "$(field "$(row h-1 promoted)" priority)" "starved"
+ok "...and says why" \
+  "$(field "$(row h-1 promoted)" reason | sed 's/[0-9][0-9]*/N/g')" \
+  "waited N min, past the N min guard, behind a priority PR: no longer yields to one"
+kill "$LIVE" 2>/dev/null
+wait_for "1" "events admitted" 15
+ok "the promoted job went first, by arrival" "$(admitted_order)" "h-1 "
+ok "its admission says it was promoted" "$(field "$(row h-1 admitted)" priority)" "starved"
+complete h-1
+wait_for "2" "events admitted" 15
+ok "then the priority job" "$(admitted_order)" "h-1 h-p "
+end_jobs
+
+echo "== priority: the lockless check sees the priority line =="
+setup enforce 1 30 1
+echo 'FLEET_ADMIT_LANES=enforce' >> "$ROOT/fleet.env"
+W="$ROOT/.admission/waiters"
+P="$ROOT/.admission/priority"
+mkdir -p "$W" "$P"
+sleep 300 >/dev/null 2>&1 &
+HEAD_PID=$!
+printf 'pid=%s\nrunner=h-1\nlane=heavy\n' "$HEAD_PID" > "$W/00000000000000000001-0000000001-heavy-h-1"
+printf 'pid=%s\nrunner=h-2\nlane=heavy\n' "$$" > "$W/00000000000000000002-0000000002-heavy-h-2"
+printf 'pid=%s\nrunner=h-3\nlane=heavy\n' "$$" > "$W/00000000000000000003-0000000003-heavy-h-3"
+printf 'pid=%s\nrunner=l-1\nlane=light\n' "$$" > "$W/00000000000000000004-0000000004-light-l-1"
+printf 'pid=%s\nkind=label\nrepo=acme/h-3\npr=9\nrunner=h-3\n' "$$" > "$P/00000000000000000003-0000000003-heavy-h-3"
+ok "the priority waiter is not behind the older heavy ones" \
+  "$(behind_lane 00000000000000000003-0000000003-heavy-h-3 heavy)" "decide"
+ok "the oldest heavy waiter is behind the priority one" \
+  "$(behind_lane 00000000000000000001-0000000001-heavy-h-1 heavy)" "behind"
+ok "a light waiter is not behind a heavy priority one" \
+  "$(behind_lane 00000000000000000004-0000000004-light-l-1 light)" "decide"
+printf 'pid=999999\nkind=label\nrepo=acme/h-2\npr=8\nrunner=h-2\n' > "$P/00000000000000000002-0000000002-heavy-h-2"
+ok "a dead priority waiter is no head" \
+  "$(behind_lane 00000000000000000003-0000000003-heavy-h-3 heavy)" "decide"
+rm -f "$W/00000000000000000003-0000000003-heavy-h-3"
+ok "a mark without its waiter is no head" \
+  "$(behind_lane 00000000000000000002-0000000002-heavy-h-2 heavy)" "behind"
+kill "$HEAD_PID" 2>/dev/null
+wait "$HEAD_PID" 2>/dev/null
+
+# ---------------------------------------------------------------------------
+# The memory hold (FLEET_ADMIT_HEAVY_*). ultra 2026-11-02: half an hour of
+# 1-7k swap-ins/s with heavy jobs still being admitted, then WindowServer
+# aborted and the session logged out.
+# ---------------------------------------------------------------------------
+
+# ---------------------------------------------------------------------------
+# Short jobs first (FLEET_ADMIT_ORDER). The daemon is a curl stub keyed on the
+# repo: acme/h-long runs 25 min, acme/h-short 2 min, acme/h-mid 10 min;
+# anything else has too few runs to say.
+# ---------------------------------------------------------------------------
+order_setup() {
+  # $1 = FLEET_ADMIT_ORDER, $2 = heavy limit
+  lanes_setup enforce 10 "$2" 5
+  {
+    echo "FLEET_ADMIT_ORDER=$1"
+    echo 'FLEET_ADMIT_CLASS_URL=http://fleet.test/api/job-class'
+  } >> "$ROOT/fleet.env"
+  cat > "$BIN/curl" <<EOF
+#!/usr/bin/env bash
+echo "\$*" >> "$ROOT/curl-calls"
+case "\$*" in
+  *fleet.test/api/job-priority*repo=acme/h-long*)
+    [ -f "$ROOT/long-is-priority" ] || { printf '{"priority":false,"pr":null}'; exit 0; }
+    printf '{"priority":true,"pr":7}' ;;
+  *fleet.test/api/job-priority*) printf '{"priority":false,"pr":null}' ;;
+  *fleet.test/api/job-class*repo=acme/h-long*) printf '{"class":"heavy","p50Ms":1500000,"n":30}' ;;
+  *fleet.test/api/job-class*repo=acme/h-short*) printf '{"class":"heavy","p50Ms":119400,"n":30}' ;;
+  *fleet.test/api/job-class*repo=acme/h-mid*) printf '{"class":"heavy","p50Ms":600000,"n":30}' ;;
+  *fleet.test/api/job-class*) printf '{"class":"unknown","p50Ms":90000,"n":2}' ;;
+  *) exit 7 ;;
+esac
+EOF
+  chmod +x "$BIN/curl"
+}
+waiter_names() { ls -1 "$ROOT/.admission/waiters" 2>/dev/null | tr '\n' ' '; }
+# A waiter file name $1 seconds old, with pid field $2 and the rest $3.
+wname() { printf '%020d-%010d-%s' "$((NOW - $1))" "$2" "$3"; }
+
+echo "== order off: arrival order, no question asked, the line is unchanged =="
+order_setup off 1
+LIVE=$(fake_slot occupied)
+start_bg h-long
+wait_for "1" "events held" 10
+ok "a pattern-heavy job did not ask the daemon" "$(count_in job-class "$ROOT/curl-calls")" "0"
+ok "no order fields" "$(grep -c '"order"' "$LOG")" "0"
+ok "the waiter's name has no expected run" \
+  "$(waiter_names | grep -c -- '-heavy-p[0-9]')" "0"
+kill "$LIVE" 2>/dev/null
+end_jobs
+
+echo "== order: the pick, from waiter names =="
+order_setup enforce 1
+W="$ROOT/.admission/waiters"
+mkdir -p "$W"
+NOW=$(date +%s)
+pick() {
+  FLEET_ROOT="$ROOT" bash -c '
+    ROOT="$FLEET_ROOT"; . "'"$HOOKS"'/common.sh"
+    '"${1:-:}"'
+    admit_order_pick; echo "${ADMIT_ORDER_PICK:0:32}/$ADMIT_ORDER_PICK_AGED/$ADMIT_ORDER_WAITING"
+    trap - EXIT'
+}
+printf 'pid=%s\nrunner=h-long\n' "$$" > "$W/$(wname 120 1 heavy-p0001500-h-long)"
+printf 'pid=%s\nrunner=h-short\n' "$$" > "$W/$(wname 60 2 heavy-p0000120-h-short)"
+printf 'pid=%s\nrunner=l-1\n' "$$" > "$W/$(wname 50 3 light-l-1)"
+printf 'pid=%s\nrunner=h-new\n' "$$" > "$W/$(wname 30 4 heavy-p9999999-h-new)"
+printf 'pid=%s\nrunner=h-short2\n' "$$" > "$W/$(wname 10 5 heavy-p0000120-h-short2)"
+ok "the shortest expected run is picked, the older on a tie, light ignored" \
+  "$(pick)" "$(wname 60 2 x | cut -c1-32)/0/4"
+printf 'pid=%s\nrunner=old\n' "$$" > "$W/$(wname 40 6 heavy-old-runner)"
+ok "a name without an expected run is unknown, not short" "$(pick)" "$(wname 60 2 x | cut -c1-32)/0/5"
+printf 'pid=%s\nrunner=h-aged\n' "$$" > "$W/$(wname 700 7 heavy-p0002000-h-aged)"
+printf 'pid=%s\nrunner=h-aged2\n' "$$" > "$W/$(wname 650 8 heavy-p0000060-h-aged2)"
+ok "past FLEET_ADMIT_ORDER_AGE_S the oldest goes first, however long" \
+  "$(pick)" "$(wname 700 7 x | cut -c1-32)/1/7"
+ok "the age is a setting" "$(pick 'ADMIT_ORDER_AGE_S=100')" "$(wname 700 7 x | cut -c1-32)/1/7"
+ok "...and at 10000 s the shortest wins again" \
+  "$(pick 'ADMIT_ORDER_AGE_S=10000')" "$(wname 650 8 x | cut -c1-32)/0/7"
+
+echo "== order: the lockless check follows the pick in enforce, arrival in observe =="
+order_setup enforce 1
+W="$ROOT/.admission/waiters"
+mkdir -p "$W"
+NOW=$(date +%s)
+behind_order() {
+  # $1 = FLEET_ADMIT_ORDER, $2 = this waiter's file name
+  FLEET_ROOT="$ROOT" bash -c '
+    ROOT="$FLEET_ROOT"; . "'"$HOOKS"'/common.sh"
+    ADMIT_ORDER='"$1"'
+    ADMIT_LANE=heavy
+    ADMIT_WAITER="$ADMIT_WAITERS/'"$2"'"
+    admit_waiting_behind_older_in_lane && echo behind || echo decide
+    trap - EXIT'
+}
+sleep 300 >/dev/null 2>&1 &
+SHORT_PID=$!
+LONG="$(wname 60 1 heavy-p0001500-h-long)"
+SHORT="$(wname 30 2 heavy-p0000120-h-short)"
+printf 'pid=%s\nrunner=h-long\n' "$$" > "$W/$LONG"
+printf 'pid=%s\nrunner=h-short\n' "$SHORT_PID" > "$W/$SHORT"
+ok "enforce: the older long job is behind the shorter one" "$(behind_order enforce "$LONG")" "behind"
+ok "enforce: the shorter one decides" "$(behind_order enforce "$SHORT")" "decide"
+ok "observe: arrival order, the long job decides" "$(behind_order observe "$LONG")" "decide"
+ok "observe: the shorter one waits its turn" "$(behind_order observe "$SHORT")" "behind"
+kill "$SHORT_PID" 2>/dev/null
+wait "$SHORT_PID" 2>/dev/null
+ok "enforce: a dead pick sends the check to the locked path" "$(behind_order enforce "$LONG")" "decide"
+
+echo "== order observe: arrival order admits, the log says what the order would pick =="
+order_setup observe 1
+LIVE=$(fake_slot occupied)
+start_bg h-long
+wait_for "1" "events held" 10
+sleep 1
+start_bg h-short
+wait_for "2" "events held" 10
+ok "the held line carries the order and the expected run" \
+  "$(field "$(row h-long held)" order)/$(field "$(row h-long held)" expected_s)" "observe/1500"
+ok "the median is rounded up to whole seconds" "$(field "$(row h-short held)" expected_s)" "120"
+ok "the waiter's name carries it" "$(waiter_names | grep -c -- '-heavy-p0000120-h-short')" "1"
+kill "$LIVE" 2>/dev/null
+wait_for "1" "events admitted" 15
+R="$(row h-long admitted)"
+ok "arrival order still decides" "$(admitted_order)" "h-long "
+ok "...where the order would have picked the short job" "$(field "$R" order_pick)" "h-short"
+ok "...named by repo and job" "$(field "$R" order_pick_job)" "acme/h-short:build"
+ok "...with its expected run" "$(field "$R" order_pick_expected_s)" "120"
+ok "...so the two disagree" "$(field "$R" order_agree)" "false"
+ok "...among two heavy waiters" "$(field "$R" order_waiting)" "2"
+ok "...not for its age" "$(field "$R" order_pick_aged)" "false"
+complete h-long
+wait_for "2" "events admitted" 15
+ok "the last waiter agrees with itself" "$(field "$(row h-short admitted)" order_agree)" "true"
+end_jobs
+
+echo "== order enforce: the shorter job takes the freed heavy slot =="
+order_setup enforce 1
+LIVE=$(fake_slot occupied)
+start_bg h-long
+wait_for "1" "events held" 10
+sleep 1
+start_bg h-mid
+sleep 1
+start_bg h-short
+wait_for "3" "events held" 10
+# The older waiters see a younger, shorter job ahead on their next poll.
+wait_for "2" "events hold-reason" 15
+ok "an older long job says a shorter job is next" \
+  "$(field "$(row h-long hold-reason)" reason)" "a shorter job is next for the heavy slot"
+kill "$LIVE" 2>/dev/null
+wait_for "1" "events admitted" 15
+ok "the shortest went first" "$(admitted_order)" "h-short "
+ok "...and the log agrees" "$(field "$(row h-short admitted)" order_agree)" "true"
+complete h-short
+wait_for "2" "events admitted" 15
+ok "then the next shortest" "$(admitted_order)" "h-short h-mid "
+end_jobs
+
+echo "== order enforce: a job past the age goes back to arrival order =="
+order_setup enforce 1
+echo 'FLEET_ADMIT_ORDER_AGE_S=2' >> "$ROOT/fleet.env"
+LIVE=$(fake_slot occupied)
+start_bg h-long
+wait_for "1" "events held" 10
+sleep 1
+start_bg h-short
+wait_for "2" "events held" 10
+sleep 3
+kill "$LIVE" 2>/dev/null
+wait_for "1" "events admitted" 15
+ok "the long job, aged, went first" "$(admitted_order)" "h-long "
+ok "...and the log says why" "$(field "$(row h-long admitted)" order_pick_aged)" "true"
+end_jobs
+
+echo "== order enforce: unknown is long, and the light line keeps its order =="
+order_setup enforce 1
+LIVE=$(fake_slot occupied)
+start_bg h-new
+wait_for "1" "events held" 10
+sleep 1
+start_bg h-mid
+wait_for "2" "events held" 10
+ok "too few runs to say has no expected run" "$(field "$(row h-new held)" expected_s)" "null"
+start l-1
+ok "a light job has no order fields" "$(row l-1 admitted | grep -c '"order"')" "0"
+kill "$LIVE" 2>/dev/null
+wait_for "2" "events admitted" 15
+ok "a known 10-minute job goes before an unknown one" "$(admitted_order)" "l-1 h-mid "
+end_jobs
+
+echo "== order enforce: a priority job still goes first =="
+order_setup enforce 1
+{
+  echo 'FLEET_ADMIT_PRIORITY_URL=http://fleet.test/api/job-priority'
+  echo 'FLEET_ADMIT_PRIORITY_CHECK_S=5'
+} >> "$ROOT/fleet.env"
+touch "$ROOT/long-is-priority"
+LIVE=$(fake_slot occupied)
+start_bg h-short
+wait_for "1" "events held" 10
+sleep 1
+start_bg h-long
+wait_for "2" "events held" 10
+wait_for "1" "priority_marks" 10
+kill "$LIVE" 2>/dev/null
+wait_for "1" "events admitted" 15
+ok "the labelled long job went before the short one" "$(admitted_order)" "h-long "
+end_jobs
+
+echo "== critical memory pressure holds a heavy job and lets a light one by =="
+lanes_setup enforce 8 4 4
+memory_stub 4 still
+start_bg h-1
+wait_for "1" "events held" 15
+ok "heavy job held on memory" "$(field "$(row h-1 held)" reason)" \
+  "memory pressure at kernel level 4, at or above the heavy-job limit of 4"
+start l-1
+ok "light job admitted under the same pressure" "$(field "$(row l-1 admitted)" lane)" "light"
+memory_stub 1 still
+wait_for "2" "events admitted" 15
+ok "heavy job admitted once pressure falls" "$(field "$(row h-1 admitted)" lane)" "heavy"
+end_jobs
+
+echo "== warning pressure is not a hold at the default level =="
+lanes_setup enforce 8 4 4
+memory_stub 2 still
+start h-1
+ok "admitted at warning" "$(events admitted)" "1"
+ok "not held" "$(events held)" "0"
+
+echo "== a high swap-in rate holds a heavy job =="
+lanes_setup enforce 8 4 4
+echo "FLEET_ADMIT_HEAVY_MAX_SWAPINS_PER_S=500" >> "$ROOT/fleet.env"
+memory_stub 1 5000
+start_bg h-1
+wait_for "1" "events held" 15
+# `held` carries the first poll's reason, so this also shows the baseline was
+# taken before the first decision rather than letting it in on pressure alone.
+# The stub counts by its own `date` and the hook times by another, a few
+# processes apart, so on a loaded host the two samples can be 2 stub-seconds and
+# 3 hook-seconds apart (3333/s, not 5000/s). The rate is checked by its words
+# and as well over the limit, not to the page.
+H1_REASON="$(field "$(row h-1 held)" reason)"
+ok "held on the swap-in rate" "${H1_REASON#* }" "swap-ins/s, above the heavy-job limit of 500"
+H1_RATE="${H1_REASON%% *}"
+case "$H1_RATE" in
+  '' | *[!0-9]*) H1_OVER="$H1_RATE" ;;
+  *) if [ "$H1_RATE" -ge 1000 ]; then H1_OVER=over; else H1_OVER="$H1_RATE"; fi ;;
+esac
+ok "...at a rate well over the limit" "$H1_OVER" "over"
+memory_stub 1 still
+wait_for "1" "events admitted" 15
+ok "admitted once paging stops" "$(field "$(row h-1 admitted)" lane)" "heavy"
+end_jobs
+
+echo "== a calm swap-in rate admits after the 2 s baseline =="
+lanes_setup enforce 8 4 4
+echo "FLEET_ADMIT_HEAVY_MAX_SWAPINS_PER_S=500" >> "$ROOT/fleet.env"
+memory_stub 1 100
+BEFORE=$(date +%s)
+start h-1
+AFTER=$(date +%s)
+ok "admitted under the limit" "$(events admitted)" "1"
+ok "...after one baseline wait" "$([ $((AFTER - BEFORE)) -le 5 ] && echo prompt || echo slow)" "prompt"
+ok "the sample is kept for the next job" "$(grep -c '^rate=100$' "$ROOT/.admission/swap-sample")" "1"
+BEFORE=$(date +%s)
+start h-2
+AFTER=$(date +%s)
+ok "the next job reuses the fresh baseline" "$([ $((AFTER - BEFORE)) -le 1 ] && echo prompt || echo slow)" "prompt"
+
+echo "== light jobs never wait for the baseline or the rate =="
+lanes_setup enforce 8 4 4
+echo "FLEET_ADMIT_HEAVY_MAX_SWAPINS_PER_S=500" >> "$ROOT/fleet.env"
+memory_stub 4 5000
+BEFORE=$(date +%s)
+start l-1
+AFTER=$(date +%s)
+ok "light job admitted" "$(events admitted)" "1"
+ok "...at once" "$([ $((AFTER - BEFORE)) -le 1 ] && echo prompt || echo slow)" "prompt"
+ok "no sample taken" "$([ -f "$ROOT/.admission/swap-sample" ] && echo yes || echo no)" "no"
+
+echo "== lanes off: every job is held on memory =="
+setup enforce 4 30 1
+memory_stub 4 still
+start_bg alpha
+wait_for "1" "events held" 15
+ok "held on memory" "$(grep -c 'memory pressure at kernel level 4' "$LOG")" "1"
+end_jobs
+
+echo "== 0 turns each signal off =="
+lanes_setup enforce 8 4 4
+{
+  echo "FLEET_ADMIT_HEAVY_MAX_SWAPINS_PER_S=0"
+  echo "FLEET_ADMIT_HEAVY_PRESSURE_LEVEL=0"
+} >> "$ROOT/fleet.env"
+memory_stub 4 5000
+start h-1
+ok "admitted with both signals off" "$(events admitted)" "1"
+
+echo "== a host whose memory cannot be read admits =="
+lanes_setup enforce 8 4 4
+echo "FLEET_ADMIT_HEAVY_MAX_SWAPINS_PER_S=500" >> "$ROOT/fleet.env"
+printf '#!/usr/bin/env bash\nexit 1\n' > "$BIN/sysctl"
+printf '#!/usr/bin/env bash\necho "Mach Virtual Memory Statistics"\n' > "$BIN/vm_stat"
+start h-1
+ok "admitted on a failed read, not held" "$(events admitted)" "1"
+ok "nothing held" "$(events held)" "0"
+
+echo "== observe: a heavy job under pressure would hold, and is not delayed =="
+setup observe 4 30 1
+memory_stub 4 still
+start alpha
+ok "would-hold logged" "$(grep -c 'memory pressure at kernel level 4' "$LOG")" "1"
+ok "took its slot" "$(slots)" "1"
+
+echo "== the swap-in rate: windows, staleness, a counter reset =="
+setup enforce 4 30 1
+rate_at() {
+  # $1 = the counter vm_stat reports; prints admit_swapin_rate's answer.
+  printf '#!/usr/bin/env bash\necho "Swapins:     %s."\n' "$1" > "$BIN/vm_stat"
+  FLEET_ROOT="$ROOT" PATH="$BIN:$PATH" bash -c '
+    ROOT="$FLEET_ROOT"; . "'"$HOOKS"'/common.sh"
+    admit_swapin_rate; trap - EXIT'
+}
+S="$ROOT/.admission/swap-sample"
+mkdir -p "$ROOT/.admission"
+ok "no sample: no rate" "$(rate_at 1000)" ""
+printf 'at=%s\ncount=1000\nrate=\n' "$(( $(date +%s) - 10 ))" > "$S"
+# 5000 pages over 10 s, or 11 if the clock ticks between the two lines.
+R="$(rate_at 6000)"
+ok "10 s window" "$([ "${R:-0}" -ge 454 ] && [ "${R:-0}" -le 500 ] && echo "~500" || echo "$R")" "~500"
+printf 'at=%s\ncount=1000\nrate=77\n' "$(date +%s)" > "$S"
+ok "under 2 s reuses the last rate" "$(rate_at 999999)" "77"
+printf 'at=%s\ncount=1000\nrate=77\n' "$(( $(date +%s) - 600 ))" > "$S"
+ok "a stale sample is no baseline" "$(rate_at 999999)" ""
+printf 'at=%s\ncount=5000\nrate=\n' "$(( $(date +%s) - 10 ))" > "$S"
+ok "a counter that went back (reboot) is no rate" "$(rate_at 10)" ""
+printf 'at=garbage\ncount=1000\n' > "$S"
+ok "a damaged sample is no baseline" "$(rate_at 2000)" ""
 
 echo
 echo "passed $PASS, failed $FAIL"

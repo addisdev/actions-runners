@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
   decideTiers,
   tiersConfigFromEnv,
+  tiersLaneCaps,
   primaryRungs,
   isSimulatorRunner,
   repoIn,
@@ -23,6 +24,9 @@ const CONFIG = {
   primaryOnlyRepos: ['app-db'],
   caps: { build: 2, simulator: 1 },
   simulatorRunners: ['*-ios', '*-ios-*'],
+  // The suites below describe self-drain onto standby twins, which predates
+  // parking; describe('parking') turns it on.
+  park: false,
 };
 
 const BASE = ['self-hosted', 'macOS', 'ARM64'];
@@ -634,5 +638,487 @@ describe('self-drain hysteresis', () => {
     }
     // Shed at 60 s; room from 2 min; the 10 min hold ends at 11 min, after 9 min of room.
     assert.equal(resumedAt, 11 * MIN);
+  });
+});
+
+// 2026-10-15: ultra (the standby host) sat at 97 GB under its own 100 GB
+// admission floor. The controller kept its runners online and self-drained the
+// primary's runners onto them as "twins", so every job GitHub gave ultra sat
+// at Set up runner for 30–60 min and was cancelled, while the primary had room.
+describe('a host that cannot admit', () => {
+  const FLOOR = { kind: 'disk', freeGb: 96, floorGb: 100, reason: '96 GB disk free, below the 100 GB floor' };
+  const ACTIVE_STATE = { overflow: 'active', since: NOW - 5 * MIN, reason: 'busy', pending: {} };
+  const blockedStandby = (over = {}) => [{ id: 'studio', name: 'studio', lastHeartbeat: NOW - 10 * SEC, memPressure: 'normal', cannotAdmit: FLOOR, ...over }];
+
+  test('every runner on a standby host that cannot admit is drained, floor and busy ones included', () => {
+    const runners = fleet({ 'studio-app-api': { workingLocally: true } });
+    const r = decideTiers(input({ runners, standby: blockedStandby(), state: ACTIVE_STATE }));
+    assert.deepEqual(names(r.decision.actions, 'drain'), ['studio-app-api', 'studio-app-ios', 'studio-app-web', 'studio-app-web-2']);
+    assert.ok(r.decision.actions.every((a) => /studio cannot start jobs: 96 GB disk free/.test(a.reason)), r.decision.actions.map((a) => a.reason).join(' | '));
+    assert.equal(r.decision.hosts[0].cannotAdmit, FLOOR.reason);
+  });
+
+  test('a busy primary lane does not resume a standby host that cannot admit', () => {
+    const runners = fleet({ ...resting(), 'laptop-app-web': { workingLocally: true }, 'laptop-app-api': { workingLocally: true } });
+    const state = { ...STANDBY_STATE, atCapSince: { build: NOW - 2 * MIN } };
+    const r = decideTiers(input({ runners, standby: blockedStandby(), state }));
+    assert.deepEqual(names(r.decision.actions, 'resume'), []);
+  });
+
+  test('is no twin: the primary keeps its runners, and resumes the ones it shed', () => {
+    const runners = fleet({
+      'laptop-app-web': { workingLocally: true },
+      'laptop-app-api': { workingLocally: true },
+      'laptop-app-web-2': owned(),
+    });
+    const state = { ...ACTIVE_STATE, atCapSince: { build: NOW - 5 * MIN }, shed: { build: { on: true, since: NOW - 2 * MIN } } };
+    const r = decideTiers(input({ runners, standby: blockedStandby(), state }));
+    assert.deepEqual(names(r.decision.actions.filter((a) => a.tier === 'primary'), 'resume'), ['laptop-app-web-2']);
+    assert.deepEqual(names(r.decision.actions.filter((a) => a.tier === 'primary'), 'drain'), []);
+  });
+
+  test('stays drained until it has been able to admit for admitResumeAfterMs', () => {
+    let runners = fleet();
+    let r = decideTiers(input({ runners, standby: blockedStandby(), state: ACTIVE_STATE }));
+    let state = r.state;
+    // Drains land; then the disk crosses back over the floor.
+    runners = fleet({ 'studio-app-web': owned(), 'studio-app-web-2': owned(), 'studio-app-api': owned(), 'studio-app-ios': owned() });
+    const queue = [{ id: 1, repo: 'o/app-web', labels: ['ci'], queuedSinceMs: 5 * MIN }];
+    for (const t of [1, 2, 4]) {
+      r = decideTiers(input({ now: NOW + t * MIN, runners, queue, standby: blockedStandby({ cannotAdmit: null, lastHeartbeat: NOW + t * MIN }), state }));
+      state = r.state;
+      assert.deepEqual(names(r.decision.actions, 'resume'), [], `still held at ${t} min`);
+      assert.match(r.decision.hosts[0].cannotAdmit, /until \d+s ago|until \d+m ago/);
+    }
+    r = decideTiers(input({ now: NOW + 7 * MIN, runners, queue, standby: blockedStandby({ cannotAdmit: null, lastHeartbeat: NOW + 7 * MIN }), state }));
+    assert.equal(r.decision.hosts[0].cannotAdmit, null);
+    assert.deepEqual(names(r.decision.actions, 'resume'), ['studio-app-api', 'studio-app-ios', 'studio-app-web', 'studio-app-web-2']);
+  });
+
+  test('a fresh block restarts the wait', () => {
+    let r = decideTiers(input({ standby: blockedStandby(), state: ACTIVE_STATE }));
+    r = decideTiers(input({ now: NOW + 4 * MIN, standby: blockedStandby({ cannotAdmit: null, lastHeartbeat: NOW + 4 * MIN }), state: r.state }));
+    r = decideTiers(input({ now: NOW + 5 * MIN, standby: blockedStandby({ lastHeartbeat: NOW + 5 * MIN }), state: r.state }));
+    r = decideTiers(input({ now: NOW + 9 * MIN, standby: blockedStandby({ cannotAdmit: null, lastHeartbeat: NOW + 9 * MIN }), state: r.state }));
+    assert.ok(r.decision.hosts[0].cannotAdmit, 'blocked again at 5 min, so 9 min is only 4 min clear');
+  });
+
+  test('an agent that does not report admission (null) is not blocked', () => {
+    const r = decideTiers(input({ standby: blockedStandby({ cannotAdmit: null }), state: ACTIVE_STATE }));
+    assert.deepEqual(names(r.decision.actions, 'drain'), []);
+    assert.equal(r.decision.hosts[0].cannotAdmit, null);
+  });
+
+  test('a primary that cannot admit wakes the overflow tier and drains its own runners, busy ones too, onto online twins', () => {
+    const runners = fleet({ ...resting(), 'laptop-app-web': { workingLocally: true } });
+    const primary = { id: 'laptop', lastHeartbeat: NOW, memPressure: 'normal', rungs: [], cannotAdmit: FLOOR };
+    let r = decideTiers(input({ runners, primary, state: STANDBY_STATE }));
+    assert.equal(r.decision.triggers[0].id, 'primary-cannot-admit');
+    assert.equal(r.decision.overflow, 'active');
+    assert.deepEqual(names(r.decision.actions, 'resume'), ['studio-app-api', 'studio-app-web', 'studio-app-web-2']);
+    // Next step, with the standby twins online: the primary's runners go,
+    // except the primary-only repo and one with no twin (app-ios-2 shares the
+    // floor twin with app-ios, which is enough).
+    r = decideTiers(input({ runners: fleet({ 'laptop-app-web': { workingLocally: true } }), primary, state: r.state }));
+    const drained = names(r.decision.actions.filter((a) => a.tier === 'primary'), 'drain');
+    assert.ok(drained.includes('laptop-app-web'), 'busy runner drained too');
+    assert.ok(!drained.includes('laptop-app-db'), 'primary-only repo stays');
+    assert.ok(r.decision.actions.filter((a) => a.tier === 'primary').every((a) => /the primary cannot start jobs/.test(a.reason)));
+  });
+
+  test('off mode drains nothing for admission and releases what it drained', () => {
+    const config = { ...CONFIG, mode: 'off' };
+    const runners = fleet({ 'studio-app-ios': owned() });
+    const r = decideTiers(input({ config, runners, standby: blockedStandby(), state: ACTIVE_STATE }));
+    assert.deepEqual(names(r.decision.actions, 'drain'), []);
+    assert.deepEqual(names(r.decision.actions, 'resume'), ['studio-app-ios']);
+  });
+
+  test('primaryRungs: a disk-floor rung about a standby host is not the primary\'s', () => {
+    const v = (hosts) => ({ open: [{ id: 'disk-floor', hosts }] });
+    assert.deepEqual(primaryRungs(v(['studio']), [], { primaryId: 'laptop', primaryIsLocal: true }), []);
+    assert.deepEqual(primaryRungs(v([null]), [], { primaryId: 'laptop', primaryIsLocal: true }), ['disk-floor']);
+    assert.deepEqual(primaryRungs(v(['laptop']), [], { primaryId: 'laptop', primaryIsLocal: false }), ['disk-floor']);
+  });
+
+  test('reads FLEET_TIERS_ADMIT_RESUME_AFTER_S', () => {
+    assert.equal(tiersConfigFromEnv({}).admitResumeAfterMs, 300_000);
+    assert.equal(tiersConfigFromEnv({ FLEET_TIERS_ADMIT_RESUME_AFTER_S: '120' }).admitResumeAfterMs, 120_000);
+  });
+});
+
+// 2026-10-16: ultra sat under its 100 GB disk floor, so it could not admit and
+// every homelake runner there was drained. runner-host's homelake runners then
+// had no standby twin, self-drain left them online at the lane's cap, and every
+// job they took sat in the admission hook, charged to its own timeout-minutes:
+// homelake release-check timed out at 30 min after a 26 min hold for a 4 min
+// job, and `words` hit its 10 min limit six times. Parking keeps such a runner
+// offline instead, so the job waits in GitHub's queue, and brings parked
+// runners back one per free slot.
+describe('parking (no standby twin)', () => {
+  const PARK = { ...CONFIG, park: true };
+  const FLOOR = { kind: 'disk', freeGb: 94, floorGb: 100, reason: '94 GB disk free, below the 100 GB floor' };
+  const blocked = [{ id: 'studio', name: 'studio', lastHeartbeat: NOW - 10 * SEC, memPressure: 'normal', cannotAdmit: FLOOR }];
+  // The standby host's runners, all drained because it cannot admit.
+  const standbyDown = () => ({
+    'studio-app-web': owned(), 'studio-app-web-2': owned(), 'studio-app-api': owned(), 'studio-app-ios': owned(),
+  });
+  // Build lane shedding for two minutes: inside the ten-minute minimum hold.
+  const SHEDDING = {
+    overflow: 'standby', since: NOW - 30 * MIN, reason: 'quiet', pending: {},
+    atCapSince: { build: NOW - 3 * MIN }, freeSince: { simulator: NOW - 30 * MIN },
+    shed: { build: { on: true, since: NOW - 2 * MIN }, simulator: { on: false, since: null } },
+    admit: { studio: { on: true, since: NOW - 60 * MIN, clearSince: null, reason: FLOOR.reason } },
+  };
+  const step = (over) => decideTiers(input({ config: PARK, standby: blocked, state: SHEDDING, ...over }));
+  const queued = (id, repo, ageMin, labels = [], cause = 'runner-down') => ({ id, repo, labels: [...BASE, ...labels], queuedSinceMs: ageMin * MIN, cause });
+  const primaryActions = (r) => r.decision.actions.filter((a) => a.tier === 'primary');
+
+  test('FLEET_TIERS_PARK defaults on; 0 turns it off', () => {
+    assert.equal(tiersConfigFromEnv({}).park, true);
+    assert.equal(tiersConfigFromEnv({ FLEET_TIERS_PARK: '0' }).park, false);
+  });
+
+  test('at cap with no standby twin, idle primary runners are parked, a primary-only repo too', () => {
+    const runners = fleet({ ...standbyDown(), 'laptop-app-web': { workingLocally: true }, 'laptop-app-api': { workingLocally: true } });
+    const r = step({ runners });
+    assert.deepEqual(names(primaryActions(r), 'drain'), ['laptop-app-db', 'laptop-app-ios', 'laptop-app-ios-2', 'laptop-app-web-2']);
+    assert.ok(primaryActions(r).every((a) => /parked, no standby twin/.test(a.reason)));
+    assert.deepEqual(r.decision.deferred.filter((d) => /twin/.test(d.reason)), []);
+  });
+
+  test('parking off keeps the old rule: twinless runners stay online and are deferred', () => {
+    const runners = fleet({ ...standbyDown(), 'laptop-app-web': { workingLocally: true }, 'laptop-app-api': { workingLocally: true } });
+    const r = step({ runners, config: { ...PARK, park: false } });
+    assert.deepEqual(names(primaryActions(r), 'drain'), []);
+    assert.ok(r.decision.deferred.some((d) => d.name === 'laptop-app-web-2' && /no online standby twin/.test(d.reason)));
+  });
+
+  test('a parked runner stays parked while the lane is full; its run waits at GitHub', () => {
+    const runners = fleet({ ...standbyDown(), 'laptop-app-web': { workingLocally: true }, 'laptop-app-api': { workingLocally: true }, 'laptop-app-web-2': owned() });
+    const r = step({ runners, queue: [queued(1, 'o/app-web', 12, ['ci'])] });
+    assert.deepEqual(names(primaryActions(r), 'resume'), []);
+    assert.deepEqual(r.decision.release.slots, { build: 0, simulator: 1 });
+  });
+
+  test('a job held in the hook still fills its slot', () => {
+    // laptop-app-api has a Worker sitting in the hook: workingLocally, so busy.
+    const runners = fleet({ ...standbyDown(), 'laptop-app-web': { workingLocally: true }, 'laptop-app-api': { workingLocally: true }, 'laptop-app-db': owned() });
+    const r = step({ runners, queue: [queued(1, 'o/app-db', 20, ['postgres'])] });
+    assert.deepEqual(names(primaryActions(r), 'resume'), []);
+  });
+
+  test('one slot frees: exactly one parked runner comes back, for the oldest queued run', () => {
+    const runners = fleet({
+      ...standbyDown(),
+      'laptop-app-api': { workingLocally: true },
+      'laptop-app-web': owned(), 'laptop-app-web-2': owned(), 'laptop-app-db': owned(),
+    });
+    const queue = [queued(7, 'o/app-db', 3, ['postgres']), queued(8, 'o/app-web', 9, ['ci'])];
+    const r = step({ runners, queue });
+    const resumed = primaryActions(r).filter((a) => a.action === 'resume');
+    assert.deepEqual(resumed.map((a) => a.name), ['laptop-app-web']);
+    assert.match(resumed[0].reason, /slot is free for queued run 8/);
+    assert.equal(r.decision.lanes.build.shedding, true, 'still inside the hold: the rest stay parked');
+  });
+
+  test('a runner already online and idle for the run takes the slot; nothing is resumed for it', () => {
+    const runners = fleet({ ...standbyDown(), 'laptop-app-api': { workingLocally: true }, 'laptop-app-web-2': owned(), 'laptop-app-db': owned() });
+    const queue = [queued(8, 'o/app-web', 9, ['ci']), queued(7, 'o/app-db', 3, ['postgres'])];
+    const r = step({ runners, queue });
+    assert.deepEqual(names(primaryActions(r), 'resume'), [], 'laptop-app-web is online for run 8; no slot is left for run 7');
+    assert.deepEqual(r.decision.release.runners, { 'laptop-app-web': 8 });
+  });
+
+  test('a runner GitHub has handed a job, whose Worker has not started, spends a slot', () => {
+    const runners = fleet({ ...standbyDown(), 'laptop-app-api': { workingLocally: true }, 'laptop-app-web': { ghBusy: true }, 'laptop-app-db': owned() });
+    const r = step({ runners, queue: [queued(7, 'o/app-db', 3, ['postgres'])] });
+    assert.deepEqual(names(primaryActions(r), 'resume'), []);
+  });
+
+  test('the Simulator lane meters on its own cap as well as the build lane', () => {
+    const runners = fleet({ ...standbyDown(), 'laptop-app-ios': { workingLocally: true }, 'laptop-app-ios-2': owned() });
+    const r = step({ runners, queue: [queued(3, 'o/app-ios', 6)] });
+    // Build has a slot (1/2), but the Simulator lane is 1/1.
+    assert.deepEqual(names(primaryActions(r), 'resume'), []);
+  });
+
+  test('a run GitHub itself is holding gets no slot', () => {
+    const runners = fleet({ ...standbyDown(), 'laptop-app-api': { workingLocally: true }, 'laptop-app-web': owned(), 'laptop-app-web-2': owned() });
+    const r = step({ runners, queue: [queued(8, 'o/app-web', 30, ['ci'], 'concurrency-block')] });
+    assert.deepEqual(names(primaryActions(r), 'resume'), []);
+  });
+
+  test('a primary that cannot admit has no slots: its twinless runners all wait parked', () => {
+    const primary = { id: 'laptop', lastHeartbeat: NOW, memPressure: 'normal', rungs: [], cannotAdmit: FLOOR };
+    const runners = fleet({ ...standbyDown(), 'laptop-app-web': { workingLocally: true } });
+    const r = step({ runners, primary, queue: [queued(8, 'o/app-api', 9)] });
+    const drained = names(primaryActions(r), 'drain');
+    assert.ok(drained.includes('laptop-app-web'), 'the busy one stops after its job');
+    assert.ok(drained.includes('laptop-app-db'));
+    assert.ok(drained.includes('laptop-app-api'));
+    assert.deepEqual(names(primaryActions(r), 'resume'), []);
+    assert.ok(primaryActions(r).every((a) => /parked, no standby twin: the primary cannot start jobs/.test(a.reason)));
+  });
+
+  test('with an online twin, parking changes nothing: the runner drains onto the twin', () => {
+    const runners = fleet({ 'laptop-app-web': { workingLocally: true }, 'laptop-app-api': { workingLocally: true } });
+    const standby = [{ id: 'studio', name: 'studio', lastHeartbeat: NOW - 10 * SEC, memPressure: 'normal' }];
+    const r = step({ runners, standby, state: { ...SHEDDING, overflow: 'active', admit: {} } });
+    const reasons = Object.fromEntries(primaryActions(r).map((a) => [a.name, a.reason]));
+    assert.equal(reasons['laptop-app-web-2'], 'build lane at cap');
+    assert.match(reasons['laptop-app-db'], /parked/, 'primary-only: never sent to the twin, parked instead');
+  });
+
+  test('parked runners all come back once the lane has had room past the hold', () => {
+    const runners = fleet({ ...standbyDown(), 'laptop-app-web-2': owned(), 'laptop-app-db': owned() });
+    const state = { ...SHEDDING, shed: { build: { on: true, since: NOW - 11 * MIN }, simulator: { on: false, since: null } }, atCapSince: {}, freeSince: { build: NOW - 6 * MIN, simulator: NOW - 30 * MIN } };
+    const r = step({ runners, state });
+    assert.deepEqual(names(primaryActions(r), 'resume'), ['laptop-app-db', 'laptop-app-web-2']);
+    assert.equal(r.decision.lanes.build.shedding, false);
+  });
+
+  test('replay: a backlog drains one job per slot, oldest first, with nothing held in the hook', () => {
+    const queue = [queued(7, 'o/app-db', 3, ['postgres']), queued(8, 'o/app-web', 9, ['ci'])];
+    // 1. At cap: the idle runners park.
+    let runners = fleet({ ...standbyDown(), 'laptop-app-web': { workingLocally: true }, 'laptop-app-api': { workingLocally: true } });
+    let r = step({ runners, queue });
+    assert.ok(names(primaryActions(r), 'drain').includes('laptop-app-db'));
+    assert.ok(names(primaryActions(r), 'drain').includes('laptop-app-web-2'));
+    // 2. laptop-app-web's job ends; it is idle and online, and the oldest run
+    //    is its repo's, so it keeps its place and nothing else comes back.
+    runners = fleet({ ...standbyDown(), 'laptop-app-api': { workingLocally: true }, 'laptop-app-web-2': owned(), 'laptop-app-db': owned(), 'laptop-app-ios': owned(), 'laptop-app-ios-2': owned() });
+    r = step({ runners, queue, state: r.state, now: NOW + 15 * SEC });
+    assert.deepEqual(names(primaryActions(r), 'resume'), []);
+    assert.deepEqual(r.decision.release.runners, { 'laptop-app-web': 8 });
+    // 3. It took run 8 (2/2 again); then app-api's job ends: run 7's runner
+    //    is resumed for the one free slot.
+    runners = fleet({ ...standbyDown(), 'laptop-app-web': { workingLocally: true }, 'laptop-app-web-2': owned(), 'laptop-app-db': owned(), 'laptop-app-ios': owned(), 'laptop-app-ios-2': owned() });
+    r = step({ runners, queue: [queue[0]], state: r.state, now: NOW + 4 * MIN });
+    assert.deepEqual(names(primaryActions(r), 'resume'), ['laptop-app-db']);
+    assert.deepEqual(names(primaryActions(r), 'drain'), [], 'laptop-app-api is busy-free but the lane has room: it is not newly parked');
+  });
+});
+
+describe('sole runners (no runner outside the overflow tier carries their labels)', () => {
+  // addisdev/home-agent on 10-19/20: the Mini's release runner (no agent, so no
+  // hostId) and ultra's ci runner. CI runs on [self-hosted, macOS, ci], which
+  // only the ultra runner can take, and the controller drained it with the
+  // rest of the overflow tier every quiet ten minutes.
+  const mini = {
+    ...runner('mini', 'o/home-agent', 1, { labels: ['release'] }),
+    name: 'server-home-agent', hostId: null, local: false, dirName: undefined,
+  };
+  const ultra = (extra = {}) => ({ ...runner('studio', 'o/home-agent', 1, { labels: ['ci'] }), name: 'ultra-home-agent', ...extra });
+  const QUIET = { overflow: 'active', since: NOW - 20 * MIN, reason: 'busy', quietSince: NOW - 11 * MIN, pending: {} };
+
+  test('home-agent: a Mini release runner is no stand-in for ultra\'s ci runner, which stays online', () => {
+    const runners = [...fleet(), mini, ultra()];
+    const r = decideTiers(input({ runners, state: QUIET }));
+    assert.equal(r.decision.overflow, 'standby');
+    assert.deepEqual(names(r.decision.actions, 'drain'), ['studio-app-api', 'studio-app-web', 'studio-app-web-2']);
+    assert.deepEqual(r.decision.sole, ['ultra-home-agent']);
+    assert.equal(r.decision.counts.sole.online, 1);
+    // ...and still online on every later quiet tick.
+    const later = decideTiers(input({ runners, state: r.state, now: NOW + 30 * MIN }));
+    assert.ok(!names(later.decision.actions).includes('ultra-home-agent'));
+  });
+
+  test('home-agent: the controller\'s old drain of ultra-home-agent is released at once', () => {
+    const runners = [...fleet(resting()), mini, ultra(owned())];
+    const r = decideTiers(input({ runners, state: STANDBY_STATE }));
+    assert.equal(r.decision.overflow, 'standby');
+    assert.deepEqual(r.decision.actions.map((a) => [a.name, a.action, a.tier]), [['ultra-home-agent', 'resume', 'sole']]);
+    assert.match(r.decision.actions[0].reason, /only runner for home-agent with labels ci/);
+  });
+
+  test('a runner outside the tier that carries the same labels makes it overflow again', () => {
+    const twin = { ...mini, name: 'server-home-agent-ci', labels: [...BASE, 'ci'] };
+    const r = decideTiers(input({ runners: [...fleet(), mini, twin, ultra()], state: QUIET }));
+    assert.ok(names(r.decision.actions, 'drain').includes('ultra-home-agent'));
+    assert.deepEqual(r.decision.sole, []);
+  });
+
+  test('an operator-drained runner is no stand-in', () => {
+    const runners = fleet({ 'laptop-app-api': operator() });
+    const r = decideTiers(input({ runners, state: QUIET }));
+    assert.deepEqual(r.decision.sole, ['studio-app-api']);
+    assert.ok(!names(r.decision.actions).includes('studio-app-api'));
+  });
+
+  test('labels GitHub did not report keep the last reading', () => {
+    let r = decideTiers(input({ runners: [...fleet(), mini, ultra()], state: QUIET }));
+    const blip = [...fleet(), { ...mini, labels: [] }, ultra({ labels: [], ghStatus: 'unknown', ghUnknown: true })];
+    r = decideTiers(input({ runners: blip, state: r.state, now: NOW + MIN }));
+    assert.deepEqual(r.decision.sole, ['ultra-home-agent']);
+    assert.ok(!names(r.decision.actions).includes('ultra-home-agent'));
+  });
+
+  test('a run only a sole runner fits neither wakes nor holds the overflow tier', () => {
+    const runners = [...fleet(resting()), mini, ultra({ ghBusy: true, workingLocally: true })];
+    const queue = [{ id: 21, repo: 'o/home-agent', labels: ['self-hosted', 'macOS', 'ci'], queuedSinceMs: 10 * MIN }];
+    let r = decideTiers(input({ runners, queue, state: STANDBY_STATE }));
+    assert.equal(r.decision.overflow, 'standby');
+    assert.deepEqual(r.decision.triggers, []);
+    assert.deepEqual(r.decision.actions, []);
+    r = decideTiers(input({ runners: [...fleet(), mini, ultra()], queue, state: QUIET }));
+    assert.equal(r.decision.overflow, 'standby');
+  });
+
+  test('the tier still drains on a host that cannot admit, sole runners included', () => {
+    const standby = [{ id: 'studio', name: 'studio', lastHeartbeat: NOW - 10 * SEC, memPressure: 'normal', cannotAdmit: { reason: 'disk floor' } }];
+    const r = decideTiers(input({ runners: [...fleet(), mini, ultra()], standby, state: QUIET }));
+    assert.ok(r.decision.actions.some((a) => a.name === 'ultra-home-agent' && a.action === 'drain' && a.tier === 'sole'));
+  });
+});
+
+describe('a queued run only overflow runners fit', () => {
+  // laptop-app-web and -2 are dead (offline, not drained): they still stand in
+  // for the studio runners' labels, so those stay overflow, but they take
+  // nothing now.
+  const dead = { ghStatus: 'offline', drainState: null };
+
+  test('wakes one fitting overflow runner at once, not the tier and not after the queue age', () => {
+    const runners = fleet({ ...resting(), 'laptop-app-web': dead, 'laptop-app-web-2': dead });
+    const queue = [{ id: 31, repo: 'o/app-web', labels: ['self-hosted', 'ci'], queuedSinceMs: 5 * SEC, cause: 'runner-down' }];
+    const r = decideTiers(input({ runners, queue, state: STANDBY_STATE }));
+    assert.equal(r.decision.overflow, 'standby');
+    assert.deepEqual(r.decision.sole, []);
+    assert.deepEqual(r.decision.actions.map((a) => [a.name, a.action, a.tier]), [['studio-app-web', 'resume', 'overflow']]);
+    assert.match(r.decision.actions[0].reason, /queued run 31 fits no runner outside the overflow tier/);
+    assert.deepEqual(r.decision.wake, { 'studio-app-web': 31 });
+  });
+
+  test('keeps the woken runner online while its run is queued, and lets it go after', () => {
+    const queue = [{ id: 31, repo: 'o/app-web', labels: ['ci'], queuedSinceMs: 5 * SEC }];
+    const runners = fleet({ 'studio-app-web-2': owned(), 'studio-app-api': owned(), 'laptop-app-web': dead, 'laptop-app-web-2': dead });
+    let r = decideTiers(input({ runners, queue, state: STANDBY_STATE }));
+    assert.deepEqual(r.decision.actions, []);
+    r = decideTiers(input({ runners, state: r.state }));
+    assert.deepEqual(names(r.decision.actions, 'drain'), ['studio-app-web']);
+  });
+
+  test('a run a primary runner can take soon, or that the controller parked, wakes nothing', () => {
+    const queue = [{ id: 32, repo: 'o/app-web', labels: ['ci'], queuedSinceMs: 5 * SEC }];
+    let r = decideTiers(input({ runners: fleet(resting()), queue, state: STANDBY_STATE }));
+    assert.deepEqual(r.decision.actions, []);
+    r = decideTiers(input({ runners: fleet({ ...resting(), 'laptop-app-web': owned(), 'laptop-app-web-2': dead }), queue, state: STANDBY_STATE }));
+    assert.ok(!r.decision.actions.some((a) => a.hostId === 'studio'));
+  });
+
+  test('never onto a standby host under critical memory pressure', () => {
+    const standby = [{ id: 'studio', name: 'studio', lastHeartbeat: NOW - 10 * SEC, memPressure: 'critical' }];
+    const queue = [{ id: 33, repo: 'o/app-web', labels: ['ci'], queuedSinceMs: 5 * SEC }];
+    const r = decideTiers(input({ runners: fleet({ ...resting(), 'laptop-app-web': dead, 'laptop-app-web-2': dead }), standby, queue, state: STANDBY_STATE }));
+    assert.deepEqual(r.decision.actions, []);
+  });
+});
+
+describe('two lanes (FLEET_ADMIT_LANES=enforce): metered as the hook meters them', () => {
+  // forge's caps on 12-02: heavy 4, light 12, total 14, Simulator 2.
+  const LANES = { ...CONFIG, park: true, caps: { build: 8, simulator: 2, heavy: 4, light: 12, total: 14 } };
+  const FLOOR = { kind: 'disk', freeGb: 94, floorGb: 100, reason: '94 GB disk free, below the 100 GB floor' };
+  const blocked = [{ id: 'studio', name: 'studio', lastHeartbeat: NOW - 10 * SEC, memPressure: 'normal', cannotAdmit: FLOOR }];
+  // Twelve twinless primary runners for one repo: no standby runner fits.
+  const web = (n, extra = {}) => runner('laptop', 'o/app-web', n, { labels: ['ci'], ...extra });
+  const many = (spec) => Array.from({ length: 12 }, (_, i) => web(i + 1, spec(i + 1) ?? {}));
+  const heavyShedding = {
+    overflow: 'active', since: NOW - 30 * MIN, reason: 'busy', pending: {},
+    atCapSince: { heavy: NOW - 3 * MIN }, freeSince: { light: NOW - 30 * MIN, total: NOW - 30 * MIN, simulator: NOW - 30 * MIN },
+    shed: {
+      heavy: { on: true, since: NOW - 2 * MIN }, light: { on: false, since: null },
+      total: { on: false, since: null }, simulator: { on: false, since: null },
+    },
+    admit: { studio: { on: true, since: NOW - 60 * MIN, clearSince: null, reason: FLOOR.reason } },
+  };
+  const step = (over) => decideTiers(input({ config: LANES, standby: blocked, state: heavyShedding, ...over }));
+  const queued = (id, lanes, ageMin = 30) => ({ id, repo: 'o/app-web', labels: [...BASE, 'ci'], queuedSinceMs: ageMin * MIN, cause: 'runner-down', lanes });
+  const resumed = (r) => names(r.decision.actions.filter((a) => a.tier === 'primary'), 'resume');
+  const drained = (r) => names(r.decision.actions.filter((a) => a.tier === 'primary'), 'drain');
+
+  test('tiersLaneCaps: the hook\'s lane caps when it enforces lanes, else none', () => {
+    const env = {
+      FLEET_ADMIT_LANES: 'enforce', FLEET_ADMIT_MAX_CONCURRENT: '8', FLEET_ADMIT_TOTAL_MAX_CONCURRENT: '14',
+      FLEET_ADMIT_HEAVY_MAX_CONCURRENT: '4', FLEET_ADMIT_LIGHT_MAX_CONCURRENT: '12', FLEET_ADMIT_SIMULATOR_MAX_CONCURRENT: '2',
+    };
+    assert.deepEqual(tiersLaneCaps(env), { heavy: 4, light: 12, total: 14 });
+    assert.deepEqual(tiersConfigFromEnv(env).caps, { build: 8, simulator: 2, heavy: 4, light: 12, total: 14 });
+    // The hook's defaults: total = FLEET_ADMIT_MAX_CONCURRENT, heavy 4, light 12.
+    assert.deepEqual(tiersLaneCaps({ FLEET_ADMIT_LANES: 'enforce', FLEET_ADMIT_MAX_CONCURRENT: '8' }), { heavy: 4, light: 12, total: 8 });
+    assert.equal(tiersLaneCaps({ ...env, FLEET_ADMIT_LANES: 'observe' }), null, 'observe: the single lane still decides');
+    assert.equal(tiersLaneCaps({ ...env, FLEET_TIERS_BUILD_CAP: '6' }), null, 'FLEET_TIERS_BUILD_CAP overrides: one build lane');
+    assert.deepEqual(tiersConfigFromEnv({ ...env, FLEET_TIERS_BUILD_CAP: '6' }).caps, { build: 6, simulator: 2 });
+  });
+
+  test('12-02: heavy 4/4 running and more held, light empty: light runs get parked runners back', () => {
+    // Six heavy Workers (four running, two held in the hook), six runners parked.
+    const runners = many((n) => (n <= 6 ? { workingLocally: true, lane: 'heavy' } : owned()));
+    const queue = [queued(1, ['heavy'], 240), queued(2, ['light'], 200), queued(3, ['light'], 100), queued(4, ['light'], 50)];
+    const r = step({ runners, queue });
+    assert.deepEqual(r.decision.lanes.heavy.busy, 6);
+    assert.equal(r.decision.lanes.light.busy, 0);
+    assert.equal(r.decision.lanes.total.busy, 4, 'a held job has no slot in the hook');
+    assert.deepEqual(resumed(r), ['laptop-app-web-7', 'laptop-app-web-8', 'laptop-app-web-9']);
+    assert.deepEqual(Object.values(r.decision.release.runners).sort(), [2, 3, 4], 'the heavy run 1 waits at GitHub');
+    assert.deepEqual(r.decision.release.slots, { heavy: 0, light: 9, total: 7, simulator: 2 });
+  });
+
+  test('a heavy queue alone releases nothing past the heavy cap', () => {
+    const runners = many((n) => (n <= 4 ? { workingLocally: true, lane: 'heavy' } : owned()));
+    const r = step({ runners, queue: [1, 2, 3, 4, 5].map((id) => queued(id, ['heavy'], 60 - id)) });
+    assert.deepEqual(resumed(r), []);
+    // Two heavy Workers: two heavy slots, so exactly two of five heavy runs.
+    const two = many((n) => (n <= 2 ? { workingLocally: true, lane: 'heavy' } : owned()));
+    const r2 = step({ runners: two, queue: [1, 2, 3, 4, 5].map((id) => queued(id, ['heavy'], 60 - id)) });
+    assert.equal(resumed(r2).length, 2);
+    assert.deepEqual(Object.values(r2.decision.release.runners).sort(), [1, 2], 'oldest first');
+  });
+
+  test('a run with no lane known is heavy, as the hook treats an unknown job', () => {
+    const runners = many((n) => (n <= 4 ? { workingLocally: true, lane: 'heavy' } : owned()));
+    const r = step({ runners, queue: [queued(1, null)] });
+    assert.deepEqual(resumed(r), []);
+  });
+
+  test('the total cap binds too: heavy 4 and light 10 fill 14', () => {
+    const runners = many((n) => (n <= 4 ? { workingLocally: true, lane: 'heavy' } : n <= 12 ? { workingLocally: true, lane: 'light' } : {}))
+      .concat([web(13, owned()), web(14, owned()), web(15, owned()), web(16, owned())])
+      .concat([web(17, { workingLocally: true, lane: 'light' }), web(18, { workingLocally: true, lane: 'light' })]);
+    const r = step({ runners, queue: [queued(1, ['light'])] });
+    assert.equal(r.decision.lanes.light.busy, 10);
+    assert.equal(r.decision.lanes.total.busy, 14);
+    assert.deepEqual(resumed(r), [], 'light has 2 of 12 free, but the hook would hold at 14 total');
+  });
+
+  test('a released runner GitHub handed a heavy job spends a heavy slot, not a light one', () => {
+    // Three heavy running, one runner handed a heavy job (no Worker yet): heavy full.
+    const runners = many((n) => (n <= 3 ? { workingLocally: true, lane: 'heavy' } : n === 4 ? { ghBusy: true, lane: 'heavy' } : owned()));
+    const r = step({ runners, queue: [queued(1, ['heavy'], 90), queued(2, ['light'], 10)] });
+    assert.deepEqual(Object.values(r.decision.release.runners), [2]);
+    assert.equal(r.decision.release.slots.heavy, 0);
+    // Once its Worker starts the hook's lane (or GitHub's job) says heavy: 4/4.
+    const started = many((n) => (n <= 4 ? { workingLocally: true, lane: 'heavy' } : owned()));
+    assert.equal(step({ runners: started }).decision.lanes.heavy.busy, 4);
+  });
+
+  test('an idle runner kept for a light run is not parked while the heavy lane sheds', () => {
+    const runners = many((n) => (n <= 5 ? { workingLocally: true, lane: 'heavy' } : n <= 7 ? {} : owned()));
+    const r = step({ runners, queue: [queued(2, ['light'])] });
+    const kept = Object.keys(r.decision.release.runners);
+    assert.equal(kept.length, 1);
+    assert.ok(['laptop-app-web-6', 'laptop-app-web-7'].includes(kept[0]));
+    assert.ok(!drained(r).includes(kept[0]), 'the slotted runner stays online');
+    assert.equal(drained(r).length, 1, 'the other idle runner parks: it could take a heavy job');
+    assert.match(r.decision.actions.find((a) => a.action === 'drain').reason, /heavy lane at cap/);
+  });
+
+  test('a Simulator runner\'s job is heavy and Simulator, never light', () => {
+    const ios = (n, extra) => runner('laptop', 'o/app-ios', n, extra);
+    const runners = [
+      ...many((n) => (n <= 4 ? { workingLocally: true, lane: 'heavy' } : owned())),
+      ios(1, owned()),
+    ];
+    const r = step({ runners, queue: [{ id: 9, repo: 'o/app-ios', labels: BASE, queuedSinceMs: 30 * MIN, cause: 'runner-down', lanes: ['light'] }] });
+    assert.deepEqual(resumed(r), [], 'the heavy lane is full, whatever the job\'s own pattern says');
   });
 });

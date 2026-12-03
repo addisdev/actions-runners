@@ -41,7 +41,7 @@ struct RollupTests {
         #expect(Rollup.checkSets(g).first?.state == .green)
     }
 
-    /// jerv-ios PR #181, 2026-10-11: a re-run keeps the run id. Attempt 2's
+    /// jot-ios PR #181, 2026-10-11: a re-run keeps the run id. Attempt 2's
     /// failure and attempt 3, running, are one run; the rollup is pending,
     /// whichever list each copy arrives in.
     @Test func anInProgressRerunOfAFailedAttemptIsPending() throws {
@@ -67,7 +67,7 @@ struct RollupTests {
         #expect(s.state == .red && s.failed.map(\.workflow) == ["e2e"])
     }
 
-    /// greenfolio-web PR #399, 2026-10-02: both checks were cancelled (timed out
+    /// shop-web PR #399, 2026-10-02: both checks were cancelled (timed out
     /// in the admission wait) and the rollup read "2 of 2 green".
     @Test func cancelledChecksAreRedNotGreen() throws {
         let g = try glance(recent: [run(1, "QA Tests", conclusion: "cancelled"), run(2, "Web E2E", conclusion: "cancelled")])
@@ -157,11 +157,57 @@ struct WaiterTests {
         var g = live
         g.runs = [run(1, "ci", status: "in_progress", elapsed: 1, expected: 10)]
         if case .pointless = Waiter.decide(g, verdict: live.verdict, target: target) { Issue.record("quota should not stop a wait") }
-        let blocked = try Fixtures.glance("accountBlocked")
+        let blocked = try Fixtures.glance("accountBlocked") // refuses acme/ion and acme/watchtower
         var g2 = blocked
-        g2.runs = g.runs
-        guard case .pointless = Waiter.decide(g2, verdict: blocked.verdict, target: target) else {
-            Issue.record("billing block should stop a wait"); return
+        g2.runs = [run(1, "ci", status: "queued", repo: "acme/ion")]
+        guard case .pointless(let why) = Waiter.decide(g2, verdict: blocked.verdict, target: WaitTarget(repo: "ion", pr: 96)) else {
+            Issue.record("a billing block on this repo should stop a wait"); return
+        }
+        #expect(why.hasPrefix("GitHub is refusing jobs on 2 repos: ion's jobs are refused"))
+    }
+
+    // taylab-launch-kit #279 and taylab-agent-kit #21, 2026-10-24: hosted
+    // petcam-* and enjoyable-languages-site jobs were refused, and both kit
+    // waits exited 2 while their self-hosted runs were only queued on ultra.
+    @Test func aBillingBlockOnOtherReposDoesNotStopASelfHostedWait() throws {
+        var g = try Fixtures.glance("accountBlocked")
+        var q = queued(1, cause: "host-saturation")
+        q.etaBasis = "every runner for this repo is busy"
+        g.runs = [run(1, "ci", status: "queued")]
+        g.queue = [q]
+        guard case .waiting = Waiter.decide(g, verdict: g.verdict, target: target) else {
+            Issue.record("another repo's billing block must not stop this wait"); return
+        }
+    }
+
+    @Test func aBillingBlockStopsAWaitQueuedForAHostedRunner() throws {
+        var g = try Fixtures.glance("accountBlocked")
+        var q = queued(1, cause: "github-hosted")
+        q.etaBasis = "github-hosted: will not start on its own"
+        g.runs = [run(1, "e2e", status: "queued")]
+        g.queue = [q]
+        guard case .pointless(let why) = Waiter.decide(g, verdict: g.verdict, target: target) else {
+            Issue.record("a hosted run under a billing block will not start"); return
+        }
+        #expect(why.contains("e2e is queued for a GitHub-hosted runner, which the account is refusing"))
+        g.queue[0].etaBasis = "waiting for a GitHub-hosted runner (public repo)"
+        guard case .waiting = Waiter.decide(g, verdict: g.verdict, target: target) else {
+            Issue.record("a public repo's hosted runs are not refused"); return
+        }
+    }
+
+    @Test func anOlderDaemonNamesRefusedReposInTheEvidence() throws {
+        var f = Finding(id: "account-blocked", tone: .warning, title: "GitHub is refusing jobs on 3 repos", sentence: nil,
+                        evidence: ["87 jobs refused", "Repos: enjoyable-languages-site, petcam-android, petcam-nvr"], next: nil)
+        f.blocking = true
+        #expect(f.refusedRepos == ["enjoyable-languages-site", "petcam-android", "petcam-nvr"])
+        var g = try glance(runs: [run(1, "ci", status: "queued")])
+        g.verdict.open = [f]
+        guard case .waiting = Waiter.decide(g, verdict: g.verdict, target: target) else {
+            Issue.record("expected waiting"); return
+        }
+        guard case .pointless = Waiter.decide(g, verdict: g.verdict, target: WaitTarget(repo: "addisdev/petcam-nvr", pr: 96)) else {
+            Issue.record("expected pointless for a refused repo"); return
         }
     }
 
@@ -172,7 +218,7 @@ struct WaiterTests {
     }
 }
 
-/// taylab-launch-kit PR #79, 2026-10-03, run ids as GitHub gave them. 16c0536
+/// site-web PR #79, 2026-10-03, run ids as GitHub gave them. 16c0536
 /// was pushed (kit-ci 37124998303), caf600e on top cancelled it and failed
 /// (37125005925), then the branch was force-pushed back to 16c0536. Until the
 /// daemon saw the new run (37125411032), a wait on the PR read "red" from
@@ -182,12 +228,12 @@ struct PRHeadTests {
     let head = "16c0536773bc"
     var cancelledFirst: RunRow { run(37124998303, "kit-ci", conclusion: "cancelled", sha: "16c0536", pr: 79, updated: 1_000, head: head) }
     var failedOnTop: RunRow { run(37125005925, "kit-ci", conclusion: "failure", sha: "caf600e", pr: 79, updated: 2_000, head: head) }
-    let pr = WaitTarget(repo: "taylab-launch-kit", pr: 79)
-    let headSha = WaitTarget(repo: "taylab-launch-kit", sha: "16c0536773bcd1c6cb6aa99ac3aeb6a0d269114c")
+    let pr = WaitTarget(repo: "site-web", pr: 79)
+    let headSha = WaitTarget(repo: "site-web", sha: "16c0536773bcd1c6cb6aa99ac3aeb6a0d269114c")
 
     private func g(_ runs: [RunRow] = [], _ recent: [RunRow]) throws -> Glance {
-        try glance(runs: runs.map { var r = $0; r.repo = "addisdev/taylab-launch-kit"; return r },
-                   recent: recent.map { var r = $0; r.repo = "addisdev/taylab-launch-kit"; return r })
+        try glance(runs: runs.map { var r = $0; r.repo = "addisdev/site-web"; return r },
+                   recent: recent.map { var r = $0; r.repo = "addisdev/site-web"; return r })
     }
 
     @Test func aWaitOnThePRDoesNotReadAnOlderCommitsRed() throws {
@@ -224,7 +270,7 @@ struct PRHeadTests {
     @Test func aCommitTheBranchMovedPastKeepsItsCancel() throws {
         let g = try g([], [run(1, "ci", conclusion: "cancelled", sha: "aaaaaaa", pr: 79, head: "bbbbbbbbbbbb"),
                            run(2, "ci", status: "in_progress", sha: "bbbbbbb", pr: 79, head: "bbbbbbbbbbbb")])
-        guard case .red = Waiter.decide(g, verdict: g.verdict, target: WaitTarget(repo: "taylab-launch-kit", sha: "aaaaaaa")) else {
+        guard case .red = Waiter.decide(g, verdict: g.verdict, target: WaitTarget(repo: "site-web", sha: "aaaaaaa")) else {
             Issue.record("expected red"); return
         }
         guard case .waiting = Waiter.decide(g, verdict: g.verdict, target: pr) else { Issue.record("expected the head, pending"); return }

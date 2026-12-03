@@ -12,8 +12,9 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import {
   computeVerdict, createVerdictTracker, buildGlance, loadFailureFacts, parseDiskHold, LADDER, GLANCE_SCHEMA,
-  RUNNER_STATES,
+  RUNNER_STATES, NOT_YOUR_CODE,
 } from '../lib/verdict.js';
+import { heldSeconds, classifyCancelled, HOLD_BLAME_MIN_S, FAILURE_CLASSES } from '../lib/failures.js';
 import { openDb } from '../lib/db.js';
 import { SCENARIOS, LIVE_TS } from './fixtures/scenarios.js';
 
@@ -92,6 +93,14 @@ describe('what does not count', () => {
     assert.equal(computeVerdict(s.snapshot, s.facts, { now: s.now }).verdict.id, 'clear');
   });
 
+  test('an account block names the refused repos, not the quota ones', () => {
+    const s = SCENARIOS.accountBlocked();
+    s.facts.account = { ...s.facts.account, quota: 2, repos: ['acme/ion', 'acme/vault', 'acme/watchtower'], blockedRepos: ['acme/ion', 'acme/watchtower'] };
+    const f = computeVerdict(s.snapshot, s.facts, { now: s.now }).verdict.open.find((o) => o.id === 'account-blocked');
+    assert.deepEqual(f.repos, ['acme/ion', 'acme/watchtower']);
+    assert.equal(f.title, 'GitHub is refusing jobs on 2 repos');
+  });
+
   test('an account block older than the window has left the glance', () => {
     const s = SCENARIOS.accountBlocked();
     s.facts.account.lastAt = s.now - 7 * 60 * 60 * 1000;
@@ -115,6 +124,22 @@ describe('what does not count', () => {
     assert.equal(r.runners.get('build-host-comet-web').state, 'held-slot');
   });
 
+  test('a priority hold says so, on the PR\'s job and on the jobs it is ahead of', () => {
+    const s = SCENARIOS.quiet();
+    const since = Math.floor(s.now / 1000) - 60;
+    s.snapshot.admission.waiting = [
+      { runner: 'build-host-comet-web', repo: 'acme/comet-web', since, priority: 'label', pr: 12,
+        reason: '4 heavy job(s) already running, at the heavy limit of 4', busy: 4, limit: 16 },
+      { runner: 'build-host-ember-ios', repo: 'acme/ember-ios', since,
+        reason: 'a priority PR is next: comet-web#12', busy: 4, limit: 16 },
+    ];
+    const r = computeVerdict(s.snapshot, s.facts, { now: s.now, floorGb: 40 });
+    assert.equal(r.verdict.id, 'waiting');
+    assert.equal(r.runners.get('build-host-comet-web').detail,
+      'held (priority PR #12): 4 heavy job(s) already running, at the heavy limit of 4');
+    assert.equal(r.runners.get('build-host-ember-ios').detail, 'held: a priority PR is next: comet-web#12');
+  });
+
   test('once disk is freed, a job held at 38 GB is waiting for a slot, not disk-held', () => {
     // Seen live 2026-09-30: after cleanup took the host to 46.8 GB, two jobs
     // still carried "38 GB disk free, below the 40 GB floor" from when their
@@ -124,6 +149,28 @@ describe('what does not count', () => {
     const r = computeVerdict(s.snapshot, s.facts, { now: s.now, floorGb: 40 });
     assert.equal(r.verdict.id, 'waiting');
     assert.equal(r.runners.get('build-host-comet-web').state, 'held-slot');
+  });
+
+  test('a standby host\'s disk hold is judged by that host\'s disk, not the coordinator\'s', () => {
+    // Seen live 2026-10-15: ultra at 97 GB under its own 100 GB floor held every
+    // job, while runner-host (the coordinator) had 107 GB, so the hold read
+    // "waiting for a slot (disk freed)" and the fleet read all clear.
+    const s = SCENARIOS.diskHold();
+    s.snapshot.host.diskFreeGb = 107;
+    s.snapshot.hosts = [
+      { id: 'build-host', name: 'build-host', local: true, host: s.snapshot.host },
+      { id: 'studio', name: 'studio', host: { diskFreeGb: 96.5 } },
+    ];
+    s.snapshot.admission.waiting = s.snapshot.admission.waiting.map((w) => ({
+      ...w, host: 'studio', reason: '96 GB disk free, below the 100 GB floor',
+    }));
+    const r = computeVerdict(s.snapshot, s.facts, { now: s.now, floorGb: 40 });
+    assert.equal(r.verdict.id, 'disk-floor');
+    assert.deepEqual(r.verdict.open[0].hosts, ['studio']);
+    assert.ok(r.verdict.open[0].evidence.includes('studio: 96.5 GB free, floor 100 GB'), r.verdict.open[0].evidence.join(' | '));
+    // Once the standby host itself has room, it is a slot wait like any other.
+    s.snapshot.hosts[1].host.diskFreeGb = 104;
+    assert.equal(computeVerdict(s.snapshot, s.facts, { now: s.now, floorGb: 40 }).verdict.id, 'waiting');
   });
 
   test('a public repo queued for GitHub-hosted runners is waiting, not drift; a private one is drift', () => {
@@ -319,10 +366,65 @@ describe('loadFailureFacts', () => {
       assert.equal(f.account.blocked, 1);
       assert.equal(f.account.quota, 1);
       assert.deepEqual(f.account.repos, ['acme/b', 'acme/c']);
+      assert.deepEqual(f.account.blockedRepos, ['acme/b'], 'a storage quota is not a refusal');
       assert.equal(f.account.lastAt, Date.parse(iso(29)));
       assert.deepEqual(f.recentFailures.map((x) => x.cls).sort(), ['account-blocked', 'account-quota', 'runner-lost']);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  // A product PR, 2026-10-16: release-check passed every step, then was
+  // cancelled at 30m26s for timeout-minutes after a 26 min admission hold.
+  // GitHub concludes such a job `cancelled`, which this query used to skip.
+  test('a timeout after an admission hold is listed, and is not your code', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'fleet-verdict-'));
+    try {
+      const db = openDb(join(dir, 't.db'));
+      const now = LIVE_TS;
+      const iso = (m) => new Date(now - m * 60000).toISOString();
+      const ins = db.prepare(`INSERT INTO jobs (id, run_id, repo, name, status, conclusion, started_at, completed_at,
+        runner_name, failure_class) VALUES (?,?,?,?,?,?,?,?,?,?)`);
+      ins.run(1, 9, 'acme/a', 'release-check', 'completed', 'cancelled', iso(40), iso(10), 'host-a-2', 'admission-hold');
+      // Superseded by a newer push: cancelled, no class, not a failure.
+      ins.run(2, 8, 'acme/a', 'words', 'completed', 'cancelled', iso(30), iso(28), 'host-a-2', null);
+      const f = loadFailureFacts(db, now);
+      assert.deepEqual(f.recentFailures.map((x) => [x.runId, x.cls]), [[9, 'admission-hold']]);
+      assert.ok(NOT_YOUR_CODE.includes('admission-hold'));
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('held-timeout classification (lib/failures.js)', () => {
+  const T0 = Date.UTC(2026, 9, 16, 10, 24, 54);
+  const job = { runner_name: 'host-app-2', started_at: new Date(T0).toISOString(), completed_at: new Date(T0 + 1826 * 1000).toISOString() };
+  const ev = (dt, event, waited = 0, runner = 'host-app-2') => ({ ts: Math.round(T0 / 1000) + dt, event, runner, waited_s: waited });
+  const TIMEOUT = ['The job has exceeded the maximum execution time of 30m0s'];
+
+  test('heldSeconds takes the closing event\'s total', () => {
+    assert.equal(heldSeconds([ev(36, 'held'), ev(630, 'continued-hold', 600), ev(1556, 'admitted', 1520)], job), 1520);
+  });
+
+  test('heldSeconds: held to the end when the job was cancelled before any closing event', () => {
+    assert.equal(heldSeconds([ev(36, 'held'), ev(636, 'continued-hold', 600)], job), 1790);
+  });
+
+  test('heldSeconds ignores other runners, other attempts and runs with no hold', () => {
+    assert.equal(heldSeconds([ev(36, 'held', 0, 'host-app'), ev(900, 'admitted', 864, 'host-app')], job), 0);
+    assert.equal(heldSeconds([ev(-4000, 'held'), ev(-3000, 'admitted', 1000)], job), 0);
+    assert.equal(heldSeconds([ev(10, 'admitted', 0)], job), 0);
+  });
+
+  test('a timeout after a hold is admission-hold; a short hold or no timeout is not', () => {
+    assert.equal(classifyCancelled(TIMEOUT, 1520), 'admission-hold');
+    assert.equal(classifyCancelled(TIMEOUT, HOLD_BLAME_MIN_S - 1), null, 'a 4 min job that timed out after a 1 min hold is its own');
+    assert.equal(classifyCancelled(['Canceling since a higher priority waiting request for product-ci-refs/heads/main exists'], 900), null);
+    assert.equal(classifyCancelled([], 900), null);
+  });
+
+  test('the class has a label and blames the host', () => {
+    assert.equal(FAILURE_CLASSES['admission-hold'].blame, 'host');
   });
 });

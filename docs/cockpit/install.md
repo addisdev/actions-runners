@@ -75,16 +75,33 @@ Check it took with `sfltool dumpbtm | grep -A6 fleetcockpit` (look for
 `enabled, allowed`). There is deliberately no URL for this: a web page can open
 `fleetcockpit://` links, and it must not be able to add a login item.
 
+## No menu bar icon?
+
+The app has no Dock icon: opening it again from Applications only brings back
+the menu bar item. On a Mac with a notch, a full menu bar drops the items that
+started most recently, and Fleet Cockpit is usually one of them. Check
+**System Settings → Menu Bar** that it is allowed, then pin it near the clock
+(the value is points from the right edge of the screen) and relaunch:
+
+```bash
+defaults write io.github.addisdev.fleetcockpit "NSStatusItem Preferred Position Item-0" -float 420
+osascript -e 'tell application id "io.github.addisdev.fleetcockpit" to quit'
+open "/Applications/Fleet Cockpit.app"
+```
+
+⌘-dragging the icon writes the same setting. ⌃⌥⌘F opens the panel whether or
+not the icon is visible.
+
 ## Reach the dashboard
 
 The dashboard binds to loopback on the runner host. The default route needs
 nothing changed there: the app opens an SSH tunnel through aliases from your
-`~/.ssh/config`, trying each in turn — by default `runner-host`, then
-`runner-ts` for a tailnet route. A minimal entry:
+`~/.ssh/config`, trying each in turn — by default `ultra`, then
+`ultra-ts` for a tailnet route. A minimal entry:
 
 ```
-Host runner-host
-  HostName runner-host.local
+Host ultra
+  HostName ultra.local
   User you
   IdentityFile ~/.ssh/id_ed25519
 ```
@@ -92,7 +109,7 @@ Host runner-host
 Test it the way the app will run it — no prompt allowed:
 
 ```bash
-ssh -o BatchMode=yes runner-host 'curl -s 127.0.0.1:7878/api/health'
+ssh -o BatchMode=yes ultra 'curl -s 127.0.0.1:7878/api/health'
 ```
 
 If you serve the dashboard over
@@ -153,7 +170,9 @@ The CLI pairs separately, with its own token: `cockpit pair`. See
 
 ```bash
 claude mcp add --scope user fleet-cockpit -- ~/.local/bin/cockpit mcp
-mkdir -p ~/.claude/skills && cp -R cockpit/skills/fleet-cockpit ~/.claude/skills/
+mkdir -p ~/.claude/skills ~/.cursor/skills
+ln -sfn "$PWD/cockpit/skills/fleet-cockpit" ~/.claude/skills/fleet-cockpit
+ln -sfn "$PWD/cockpit/skills/fleet-cockpit" ~/.cursor/skills/fleet-cockpit
 ```
 
 What these give a session is on [Agent sessions](agents.md).
@@ -182,7 +201,7 @@ defaults delete io.github.addisdev.fleetcockpit
 rm -rf ~/Library/Application\ Support/FleetCockpit
 security delete-generic-password -s io.github.addisdev.fleetcockpit 2>/dev/null
 rm -f ~/.local/bin/cockpit && rm -rf ~/.local/lib/fleet-cockpit
-claude mcp remove fleet-cockpit -s user; rm -rf ~/.claude/skills/fleet-cockpit
+claude mcp remove fleet-cockpit -s user; rm -rf ~/.claude/skills/fleet-cockpit ~/.cursor/skills/fleet-cockpit
 ```
 
 Then revoke the app's and the CLI's device tokens on the host with

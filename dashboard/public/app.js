@@ -38,10 +38,6 @@ let drawerCloseTimer = null;
 // Matches fleetd CONFIG.collectorStaleMs default; /api/health is authoritative when polled.
 const COLLECTOR_STALE_MS = 240_000;
 let collectorHealth = null;
-let remediation = null;
-let autofixStatus = null;
-let remediationLoading = false;
-let remediationFetched = false;
 
 // ------------------------------------------------------------------ helpers
 
@@ -341,86 +337,6 @@ async function pollHealth() {
   updateConnectionIndicator();
 }
 
-async function loadRemediation() {
-  remediationLoading = true;
-  const [candidates, status] = await Promise.allSettled([
-    fetch('/api/remediation-candidates').then((res) => {
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      return res.json();
-    }),
-    fetch('/api/autofix/status').then(async (res) => {
-      const body = await res.json();
-      if (!res.ok && body.available !== false) throw new Error(`HTTP ${res.status}`);
-      return body;
-    }),
-  ]);
-  remediation = candidates.status === 'fulfilled' ? candidates.value : null;
-  autofixStatus = status.status === 'fulfilled' ? status.value : { available: false };
-  remediationFetched = candidates.status === 'fulfilled';
-  remediationLoading = false;
-  if (view === 'fleet' || view === 'runs') render();
-}
-
-function remediationSection() {
-  if (remediationLoading && !remediationFetched) {
-    return h('div', { class: 'panel' },
-      h('div', { class: 'panel-head' }, h('h3', { text: 'Remediation' })),
-      h('div', { class: 'panel-sub muted', text: 'Loading autofix candidates…' })
-    );
-  }
-  if (!remediationFetched) return null;
-  const list = Array.isArray(remediation) ? remediation : [];
-  const bridgeAvailable = autofixStatus?.available !== false;
-  const bridgePaused = bridgeAvailable && autofixStatus?.fleet?.actionable === false;
-  const escalationDisabled = bridgeAvailable && autofixStatus?.escalation?.enabled === false;
-  const bridgeState = !bridgeAvailable
-    ? h('div', { class: 'callout warn', text: 'Autofix bridge is not reachable; candidates remain visible but no automated action is confirmed.' })
-    : bridgePaused
-      ? h('div', { class: 'callout warn', text:
-          `Autofix paused because fleet data is stale${autofixStatus.fleet.lastError ? `: ${autofixStatus.fleet.lastError}` : '.'}` })
-      : escalationDisabled
-        ? h('div', { class: 'callout warn', text: 'Autofix is running, but escalation is disabled or its credential is unavailable.' })
-        : h('div', { class: 'callout good', text:
-            `Autofix active${autofixStatus.dryRun ? ' in dry-run mode' : ''}; `
-            + `${autofixStatus.reruns?.usedLast24h ?? 0}/${autofixStatus.reruns?.dailyCap ?? '–'} reruns and `
-            + `${autofixStatus.fixes?.usedLast24h ?? 0}/${autofixStatus.fixes?.dailyCap ?? '–'} fixes used in 24h.` });
-  if (!list.length) {
-    return h('div', { class: 'panel' },
-      h('div', { class: 'panel-head' },
-        h('h3', { text: 'Remediation' }),
-        h('span', { class: 'flag good', text: 'nothing pending' })),
-      bridgeState,
-      h('div', { class: 'panel-sub muted', text:
-        'No recent failures are waiting for autofix. The bridge reads this list every minute.' })
-    );
-  }
-  return h('div', { class: 'panel' },
-    h('div', { class: 'panel-head' },
-      h('h3', { text: 'Remediation' }),
-      h('span', { class: 'count warn', text: `${list.length} candidate${list.length === 1 ? '' : 's'}` })),
-    h('div', { class: 'panel-sub', text:
-      'Recently failed runs the autofix bridge may rerun or send to escalation. '
-      + 'Dismissed alerts still repair — this list is independent of notification.' }),
-    bridgeState,
-    h('table', { class: 'mini-table' },
-      h('thead', {}, h('tr', {},
-        h('th', { scope: 'col', text: 'Repo' }), h('th', { scope: 'col', text: 'Workflow' }),
-        h('th', { scope: 'col', text: 'Strategy' }), h('th', { scope: 'col', text: 'Branch' })
-      )),
-      h('tbody', {}, list.slice(0, 12).map((c) =>
-        h('tr', {},
-          h('td', { class: 'mono', text: c.repo?.split('/').pop() ?? '–' }),
-          h('td', {}, c.url
-            ? h('a', { href: c.url, target: '_blank', rel: 'noreferrer', text: c.workflowName ?? 'run' })
-            : (c.workflowName ?? '–')),
-          h('td', {}, h('span', { class: `strategy ${c.strategy}`, text: c.strategy ?? '–' })),
-          h('td', { class: 'mono', text: c.branch ?? '–' })
-        )
-      ))
-    )
-  );
-}
-
 // ------------------------------------------------------------------- header
 
 // Access banner — shown to non-local viewers until they have a device token
@@ -629,6 +545,50 @@ function renderKpis(s) {
     setTimeout(() => root.classList.remove('is-first-paint'), 700);
     firstKpiPaint = false;
   }
+}
+
+// ------------------------------------------------------------ github guard
+// The daily billing guard (lib/billing-guard.js): nothing runs or is kept at
+// GitHub. One line when all is well, a line per repo and SKU when not. The
+// artifacts self-hosted jobs keep instead are one click away.
+function renderGithubGuard(s) {
+  const g = s.billingGuard ?? { state: 'pending' };
+  const el = $('#github-guard');
+  const artifacts = h('a', { href: '/artifacts/', class: 'guard-link', text: 'CI artifacts on this host' });
+  const when = g.checkedAt ? ` · checked ${new Date(g.checkedAt).toLocaleString()}` : '';
+  if (g.state === 'red') {
+    mount(el,
+      h('div', { class: 'section-head' },
+        h('h2', { text: 'GitHub billing guard' }),
+        h('span', { class: 'count', text: `${(g.findings ?? []).length + (g.more ?? 0)} to act on` })
+      ),
+      h('div', { class: 'drift-list guard-list' },
+        (g.findings ?? []).map((f) =>
+          h('div', { class: 'drift-item critical guard-item' },
+            h('span', { class: 'drift-sev', text: f.kind }),
+            h('span', { class: 'drift-subject', text: `${f.repo} · ${f.sku}` }),
+            h('span', { class: 'drift-detail', text: f.detail }))),
+        g.more ? h('div', { class: 'muted', text: `and ${g.more} more: GET /api/billing-guard` }) : null,
+        h('div', { class: 'muted guard-meta' }, `${g.account ?? ''} ${g.window?.from ?? ''}..${g.window?.to ?? ''}${when} · `, artifacts)
+      )
+    );
+    return;
+  }
+  if (g.state === 'unavailable') {
+    mount(el, h('div', { class: 'drift-list guard-list' },
+      h('div', { class: 'drift-item warning guard-item' },
+        h('span', { class: 'drift-sev', text: 'unknown' }),
+        h('span', { class: 'drift-subject', text: 'GitHub billing guard' }),
+        h('span', { class: 'drift-detail' }, g.summary ?? 'not readable', when, ' · ', artifacts))));
+    return;
+  }
+  if (g.state === 'green') {
+    mount(el, h('div', { class: 'all-clear guard-clear' }, h('b', { text: '✓' }),
+      ` Nothing runs or is kept at GitHub: ${g.summary}${when} · `, artifacts));
+    return;
+  }
+  mount(el, h('div', { class: 'muted guard-meta' },
+    g.state === 'off' ? 'GitHub billing guard is off · ' : 'GitHub billing guard: first check pending · ', artifacts));
 }
 
 // -------------------------------------------------------------------- drift
@@ -1036,14 +996,6 @@ function renderFleet(s) {
     mount($('#fleet-queue'));
   }
 
-  let remEl = $('#remediation');
-  if (!remEl) {
-    remEl = document.createElement('section');
-    remEl.id = 'remediation';
-    $('#view-fleet')?.appendChild(remEl);
-  }
-  mount(remEl, remediationSection());
-
   const unserved = (s.repos ?? []).filter((r) => !r.hasRunner && r.workflows > 0);
   mount($('#unserved'),
     ...(unserved.length
@@ -1165,14 +1117,6 @@ function renderRuns(s) {
     ),
     h('div', { class: 'rows' }, recent.map((r) => runRow(r, { live: false, diagnosis: null })))
   );
-
-  let remEl = $('#remediation-runs');
-  if (!remEl) {
-    remEl = document.createElement('section');
-    remEl.id = 'remediation-runs';
-    $('#view-runs')?.appendChild(remEl);
-  }
-  mount(remEl, remediationSection());
 }
 
 // ------------------------------------------------------------------ drawer
@@ -1564,9 +1508,11 @@ function render() {
   const live = view === 'fleet' || view === 'runs';
   $('#kpis').classList.toggle('is-hidden', !live);
   $('#drift').classList.toggle('is-hidden', !live);
+  $('#github-guard').classList.toggle('is-hidden', !live);
   if (live) {
     renderKpis(snap);
     renderDrift(snap);
+    renderGithubGuard(snap);
     if (view === 'fleet') { renderGlanceCard(snap); renderFleet(snap); }
     else renderRuns(snap);
   } else if (view === 'control') {
@@ -1900,8 +1846,6 @@ connect();
 // Paints before the first SSE push arrives, and — through the service worker's
 // cached copy — gives an offline launch something to show.
 refreshState();
-loadRemediation();
-setInterval(loadRemediation, 120_000);
 control.maybeExchangePairCode();
 
 // Every table gets a horizontal scroll container, so a wide one scrolls inside

@@ -49,7 +49,15 @@ export function instanceOf(dirName = '', repo = '') {
 }
 
 const IMPLICIT_LABELS = new Set(['self-hosted', 'macos', 'x64', 'arm64', 'linux', 'windows']);
-const ROLE_LABELS = new Set(['ci', 'ui-web']);
+// Signing runners (`apple-release` on the build hosts, `release` the Launch
+// Kit's default `runs_on` for its release workflows) only take release jobs.
+// They sit beside a repo's CI runner on purpose, like `ui-web`, and are their
+// own role for drift, sizing, the duplicate action and the queue cause. From
+// about 21:43Z on 12-01 forge-homelake-release [apple-release,xcode-27] was
+// grouped with forge-homelake [handoff,homelake] and raised a false
+// label-mismatch for addisdev/homelake.
+export const SIGNING_ROLE_LABELS = new Set(['apple-release', 'release']);
+const ROLE_LABELS = new Set(['ci', 'ui-web', ...SIGNING_ROLE_LABELS]);
 export function roleLabel(extraLabels = []) {
   return extraLabels.find((l) => ROLE_LABELS.has(l)) ?? null;
 }
@@ -115,13 +123,33 @@ export function buildRunners({ dirs, ghRunnersByRepo, launchd, processes, runner
     });
   }
 
+  // A runner GitHub lists under a second repo name is one of ours: a renamed
+  // repo answers under its old name too, so a runner whose .runner still names
+  // the old repo is listed under both. On 2026-11-24 ultra's social runners
+  // (.runner: addisdev/social, repo now addisdev/taylab-social) were parked by
+  // the night cap with their .drain markers, while the copies listed under the
+  // new name came through as "elsewhere" runners with no drain state and a
+  // launchd state guessed from GitHub's `offline`, so every taylab-social run
+  // read runner-down ("launchd state: dead") for the whole night window. The
+  // copy carries this host's state for that runner (lib/fleet.js uses it).
+  const localById = new Map(runners.filter((r) => r.ghId != null).map((r) => [r.ghId, r]));
+  const hostSide = (r) => ({
+    dirName: r.dirName, dir: r.dir, instance: r.instance, launchdLabel: r.launchdLabel,
+    launchdState: r.launchdState, drainState: r.drainState, drainBy: r.drainBy,
+    workingLocally: r.workingLocally, lastExit: r.lastExit, pid: r.pid, rssMb: r.rssMb,
+    uptime: r.uptime, version: r.version,
+  });
+
   // Runners GitHub knows about that have no directory here. Either they live on
   // another machine, or they are a registration nobody cleaned up.
   const elsewhere = [];
   for (const [repo, list] of ghRunnersByRepo) {
     for (const r of list) {
       if (seenGh.has(`${repo}::${r.name}`)) continue;
+      const same = r.id != null ? localById.get(r.id) ?? null : null;
       elsewhere.push({
+        // The same GitHub runner as a local one, listed under another repo name.
+        ...(same ? { sameAs: same.name, local: hostSide(same) } : {}),
         name: r.name,
         repo,
         project: groups.of(repo),
@@ -146,6 +174,98 @@ export function buildRunners({ dirs, ghRunnersByRepo, launchd, processes, runner
   return { runners, elsewhere };
 }
 
+// ---- GitHub says offline, the host shows it working -------------------------
+//
+// GitHub's runner list is not the runner. On 2026-11-24 from ~02:30Z it listed
+// ultra-homelake-2..-5 as `offline busy=false` while homelake-2's _diag logged
+// "Successfully renew job" every minute and five homelake runs were building;
+// in the tick the night cap opened (03:00:36Z) every busy homelake runner read
+// offline at once. Trusting the list alone, the queue classifier called every
+// queued homelake run runner-down ("Run health.sh --repair"), `cockpit wait`
+// gave up as pointless, and a repair would have restarted runners in the
+// middle of other sessions' jobs. The fleet's own runner_events show the same
+// runners flipping busy → offline idle → online busy every few minutes.
+//
+// So "offline" needs the host to agree. A runner GitHub calls offline whose
+// launchd job is running is NOT down when the host has evidence of life:
+//   - its Runner.Worker is running (workingLocally), or
+//   - GitHub's own jobs API has a job in progress on it and its listener is up, or
+//   - its listener is up and a sibling for the same repo on the same host is
+//     working despite GitHub calling it offline too: the list is behind for
+//     the whole repo, not for one runner.
+// Such a runner is counted as online (busy when it is working), and the
+// disagreement is carried as evidence, the way ghUnknown abstains.
+//
+// A dead listener, a launchd job that is not running, a drained runner and a
+// runner the host also shows idle with no sibling evidence keep GitHub's word.
+
+// The listener process was found (buildRunners sets rssMb only then; an agent
+// heartbeat carries the same field).
+const listenerUp = (r) => r.launchdState === 'running' && r.rssMb != null;
+
+const offlineCandidate = (r) =>
+  Boolean(r) && !r.ghUnknown && r.registered !== false && r.ghStatus === 'offline'
+  && !r.drainState && r.launchdState === 'running';
+
+/**
+ * The runner's own evidence of life against GitHub's "offline", or null.
+ * @param {object} r
+ * @param {boolean} [hasJob] - GitHub's jobs API has an in-progress job on it
+ * @returns {{ reason: string, working: boolean }|null}
+ */
+export function ownLifeEvidence(r, hasJob = false) {
+  if (!offlineCandidate(r)) return null;
+  const says = `GitHub says ${r.name} is offline; `;
+  if (r.workingLocally) return { reason: `${says}the host shows it running a job (Runner.Worker is up)`, working: true };
+  if (hasJob && listenerUp(r)) return { reason: `${says}GitHub has a job in progress on it and its listener is up`, working: true };
+  return null;
+}
+
+/** Names of runners GitHub's jobs API shows a job in progress on. */
+export function runnersWithJobs(active = []) {
+  const names = new Set();
+  for (const run of active ?? []) {
+    for (const j of run.jobs ?? []) if (j.status === 'in_progress' && j.runnerName) names.add(j.runnerName);
+  }
+  return names;
+}
+
+/**
+ * Marks, in place, every runner GitHub calls offline that the host shows
+ * alive: `ghDisagrees = { reason, working }` (absent otherwise). Call once per
+ * runner list per tick, after the active runs' jobs are known.
+ *
+ * @param {object[]} runners
+ * @param {object[]} [active] - snapshot.active runs, with jobs
+ * @returns {number} how many runners disagree with GitHub
+ */
+export function markGitHubDisagreement(runners = [], active = []) {
+  const withJob = runnersWithJobs(active);
+  const key = (r) => `${r.hostId ?? 'local'}|${r.repo}`;
+  const working = new Map();
+  for (const r of runners) {
+    delete r.ghDisagrees;
+    const own = ownLifeEvidence(r, withJob.has(r.name));
+    if (!own) continue;
+    r.ghDisagrees = own;
+    if (!working.has(key(r))) working.set(key(r), r.name);
+  }
+  for (const r of runners) {
+    const sibling = working.get(key(r));
+    if (r.ghDisagrees || !sibling || !offlineCandidate(r) || !listenerUp(r)) continue;
+    r.ghDisagrees = {
+      reason: `GitHub says ${r.name} is offline; its listener is up and ${sibling} (same repo, same host) is working while GitHub calls it offline too, so GitHub's runner list is behind`,
+      working: false,
+    };
+  }
+  return runners.filter((r) => r.ghDisagrees).length;
+}
+
+/** The disagreement on a runner: the tick's mark, else its own evidence. */
+export function gitHubDisagreement(r, hasJob = false) {
+  return r?.ghDisagrees ?? ownLifeEvidence(r, hasJob);
+}
+
 export function deriveDrift({ runners, elsewhere, active, repos, now = Date.now(), classify = null }) {
   const drift = [];
   const add = (severity, kind, subject, detail, hint, extra = null) =>
@@ -166,7 +286,10 @@ export function deriveDrift({ runners, elsewhere, active, repos, now = Date.now(
         'no runner plist sets KeepAlive, so launchd will not revive it — health.sh --repair');
     }
 
-    if (!intentionallyStopped && r.launchdState === 'running' && r.registered && !r.ghUnknown && r.ghStatus === 'offline') {
+    // Not when the host shows the runner alive: GitHub's list is behind, and an
+    // `offline` here is a critical alert (or, three at once, `offline-host`).
+    if (!intentionallyStopped && r.launchdState === 'running' && r.registered && !r.ghUnknown && r.ghStatus === 'offline'
+      && !gitHubDisagreement(r)) {
       add('critical', 'offline', r.name,
         'listener is running locally but GitHub reports it offline',
         'the listener is alive but not talking to GitHub — check network and _diag');
@@ -254,7 +377,8 @@ export function deriveDrift({ runners, elsewhere, active, repos, now = Date.now(
     // this fleet has already made once.
     const c = classify?.(run) ?? null;
     if (c) {
-      const severity = c.confidence === 'high' && c.cause !== 'github-delay' ? 'serious' : 'warning';
+      // A run the night cap holds is waiting on purpose: never serious.
+      const severity = c.confidence === 'high' && c.cause !== 'github-delay' && c.cause !== 'night-cap' ? 'serious' : 'warning';
       add(severity, 'stuck-queue', `${run.repo.split('/').pop()} · ${run.workflowName}`,
         `queued ${Math.round(waited / 60000)}m — ${c.cause}`,
         c.recommended,
@@ -332,7 +456,28 @@ export function shapeRun(repo, run, groups = FLAT) {
   };
 }
 
+// A job no runner ever claimed has not been built, however long it waited.
+// GitHub still fills in started_at for it, as a copy of created_at, and stamps
+// completed_at when a newer run cancels it out of the queue. Read naively those
+// two make the whole queue wait look like build time: homelake's `stitch` showed
+// 131 build-hours in 14 days of which 129.8 were jobs cancelled in the queue.
+//
+// So a completed job with no runner is read as having left the queue when it
+// completed: the wait goes to queuedMs, durationMs is zero, and startedAt moves
+// to completedAt. Moving startedAt keeps the two identities every consumer
+// relies on, createdAt + queuedMs = startedAt (the forecast and the simulator
+// rebuild arrival times from it) and startedAt + durationMs = completedAt.
+// Nothing is lost: GitHub's started_at for these jobs is createdAt, which is kept.
+// Skipped jobs are left as GitHub sends them: they never counted as build time,
+// and thousands carry a completed_at before their started_at.
+function unrunJob(job) {
+  return !job.runner_name && job.status === 'completed' && Boolean(job.completed_at)
+    && job.conclusion !== 'skipped';
+}
+
 export function shapeJob(repo, job) {
+  const unrun = unrunJob(job);
+  const startedAt = unrun ? job.completed_at : job.started_at;
   return {
     id: job.id,
     runId: job.run_id,
@@ -341,7 +486,7 @@ export function shapeJob(repo, job) {
     status: job.status,
     conclusion: job.conclusion,
     createdAt: job.created_at,
-    startedAt: job.started_at,
+    startedAt,
     completedAt: job.completed_at,
     // GitHub sends "" — not null — for a job no runner ever claimed. Left as an
     // empty string it is a value that looks present in SQL and reads as absent
@@ -349,8 +494,8 @@ export function shapeJob(repo, job) {
     runnerName: job.runner_name || null,
     runnerId: job.runner_id || null,
     labels: job.labels ?? [],
-    queuedMs: ms(job.created_at, job.started_at),
-    durationMs: ms(job.started_at, job.completed_at),
+    queuedMs: ms(job.created_at, startedAt),
+    durationMs: unrun ? 0 : ms(job.started_at, job.completed_at),
     url: job.html_url,
   };
 }

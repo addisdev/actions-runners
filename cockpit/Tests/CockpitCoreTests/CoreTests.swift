@@ -223,6 +223,19 @@ struct SnapshotFileTests {
         let mode = try FileManager.default.attributesOfItem(atPath: url.path)[.posixPermissions] as? Int
         #expect(mode == 0o600)
     }
+
+    /// The app writes its connection state with String(describing:); a
+    /// snapshot from an app retrying a dead route must not read as connected.
+    @Test func connectedOnlyWhileTheAppTalksToADashboard() throws {
+        let g = try Fixtures.glance("live")
+        func snap(_ c: ConnectionState) -> SnapshotFile {
+            SnapshotFile(writtenAt: 1000, route: "ultra", connection: String(describing: c), verdict: g.verdict, glance: g)
+        }
+        #expect(snap(.live).isConnected)
+        #expect(snap(.collectorStale).isConnected)
+        #expect(!snap(.connecting).isConnected)
+        #expect(!snap(.reconnecting(attempt: 26, error: "No route to the dashboard (tried runner-host, runner-ts)")).isConnected)
+    }
 }
 
 @Suite("transport and client against a stub daemon", .serialized)
@@ -349,5 +362,38 @@ struct StoreTests {
         }
         #expect(attempt == 1)
         store.stop()
+    }
+}
+
+@Suite("cockpit priority")
+struct PriorityLabelTests {
+    @Test("on creates the label, then adds it to the PR")
+    func on() {
+        let c = PriorityLabel.commands(repo: "acme/app", pr: 12, on: true)
+        #expect(c.count == 2)
+        #expect(Array(c[0].prefix(3)) == ["label", "create", "priority"])
+        #expect(c[0].contains("acme/app"))
+        #expect(c[1] == ["pr", "edit", "12", "-R", "acme/app", "--add-label", "priority"])
+    }
+
+    @Test("off only removes it, and the label can be named")
+    func off() {
+        #expect(PriorityLabel.commands(repo: "acme/app", pr: 7, on: false, label: "urgent")
+            == [["pr", "edit", "7", "-R", "acme/app", "--remove-label", "urgent"]])
+    }
+
+    @Test("a PR is a number, with or without #")
+    func pr() {
+        #expect(PriorityLabel.prNumber("512") == 512)
+        #expect(PriorityLabel.prNumber("#512") == 512)
+        #expect(PriorityLabel.prNumber("abc") == nil)
+        #expect(PriorityLabel.prNumber("0") == nil)
+    }
+
+    @Test("the confirmation says how to turn it off and what it cannot do")
+    func text() {
+        let t = PriorityLabel.text(repo: "acme/app", pr: 12, on: true)
+        #expect(t.contains("cockpit priority app 12 --off"))
+        #expect(t.contains("not GitHub's queue"))
     }
 }

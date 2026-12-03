@@ -6,9 +6,681 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 This project does not use Semantic Versioning — it uses simple sequential
 version numbers (`v0.1.0`, `v0.1.1`, etc.).
 
-## [v0.3.0] — unreleased
+## [Unreleased]
 
-Portable, mobile-first dashboard.
+### Added
+
+- **`cleanup.sh` erases idle simulators and wipes idle CI AVDs.** On ultra
+  (2026-11-30) the admission floor held every job while `cleanup.sh --apply`
+  found 6 GB; clearing by hand what it never looked at took df free from 31
+  to 66 GB. Now, after `FLEET_CLEANUP_DEVICE_IDLE_DAYS` (3) untouched:
+  - any simulator outside CI's own (Xcode's default set, per-runner
+    `duo-<runner>` devices, a session's) is erased with `simctl erase`, never
+    deleted, while it is shut down, holds `FLEET_CLEANUP_SIM_ERASE_MIN_MB`
+    (256) or more, Load Warden and the Fleet Runner registry do not list it,
+    and no runner named in it is building;
+  - a runner's snapshot AVD (the kit's `emulator_snapshot`) is wiped to its
+    base images: its `*.img.qcow2` overlays, `snapshots/` and
+    `ci-snapshot.key` go, the AVD stays. Never with an emulator running on it
+    or a `hardware-qemu.ini.lock` present. Below the admission floor, any
+    idle one is wiped first, where only its snapshot went before.
+  `FLEET_CLEANUP_DEVICE_KEEP` (`fleet* gf-*-own wear-shots-* dzh-* r4-*`, the
+  Fleet Runner lab's devices) names what neither step touches. A wiped AVD,
+  booted on ultra with the kit's flags, came up cold in 34-37 s against
+  android-emulator-runner's 600 s boot timeout, saved a snapshot, and the
+  next boot loaded it in 1.2-1.4 s.
+- **`FLEET_CLEANUP_GRADLE_CREATED_DAYS`.** Set, `cleanup.sh` writes
+  `~/.gradle/init.d/fleet-cache-retention.gradle` so Gradle's own cleanup
+  drops transform outputs unused that many days instead of 7; unset, it
+  removes the script. ultra's `caches/8.14.5/transforms` held 198,000 entries
+  (21 GB), 79,000 of them created on one day. Checked on Gradle 8.14.5 and
+  9.8.2.
+- **Short jobs first in the heavy line (`FLEET_ADMIT_ORDER`).** With lanes
+  enforced, the next heavy slot can go to the waiting job with the shortest
+  median run from `/api/job-class` (too few runs counts as long), instead of
+  the oldest. A job that has waited `FLEET_ADMIT_ORDER_AGE_S` (600 s) goes
+  back to arrival order ahead of the rest, and a priority PR still goes first.
+  `off` by default; `observe` keeps arrival order and logs on each heavy
+  admission which job the order would have picked (`order_*` fields), so its
+  effect can be read before `enforce` (CI speed plan S4).
+
+### Changed
+
+- **A light lane pin by name beats a heavy wildcard.** `admit_classify` now
+  checks exact `repo:job` entries (no `*`, `?` or `[`) before wildcards:
+  exact heavy, exact light, wildcard heavy, wildcard light, then the
+  dashboard's history. Until now the heavy list (`*:test`, `*:e2e`,
+  `*:release*`) won outright, so light pins such as `waiting-board:test`,
+  `kitproof:e2e` or `jerv:release-event` did nothing and those 30-second jobs
+  queued for a heavy slot. Two exact entries for the same job still go heavy
+  first (CI speed plan S1).
+
+### Added
+
+- **Nightly suites start at night.** `scripts/nightly-dispatch.sh`, a
+  LaunchAgent every 10 minutes, starts each entry of the host's
+  `nightly-dispatch.tsv` with `gh workflow run` in its slot between 00:30 and
+  04:00 Eastern, at most three heavy ones at a time, after the kit's idle rule
+  (skip a branch that has not moved in 26 h). GitHub had been firing this
+  account's crons about eight hours late, so every "nightly" ran in the
+  working day. The crons stay. fleetd opens a `nightly-dispatch` alert when an
+  entry was not dispatched or its run had not started two hours later
+  (`GET /api/nightly`). CI speed plan S2.
+
+- **A weekly check that lane pins have not rotted.** fleetd reads the slot log
+  once a week (last 14 days) and opens one alert row, `lane-pins`, listing
+  every job admitted to the heavy lane whose 90th-percentile run is under 90 s
+  over at least 20 runs (the `repo:job` to add to
+  `FLEET_ADMIT_LIGHT_PATTERNS`) and every light-lane job whose median run is
+  over 3 minutes (the pattern to remove, or the job to pin heavy).
+  `cockpit speed` prints the same list. No GitHub call. CI speed plan S1.
+
+- **`cockpit speed`: the CI speed plan's measures in one command.** Heavy-lane
+  slot-hours, hours waited and wait p90 (slot log, duplicates removed),
+  scheduled job-hours that start 08:00–20:00 Eastern, job-hours on pushes to a
+  default branch and release runs from tag pushes, each beside its target, with
+  the lanes split by host and trigger. Served by `GET /api/speed` (no GitHub
+  call). CI speed plan S3.
+- **The slot log records what started each job.** The hooks add `gh_event`
+  (`GITHUB_EVENT_NAME`: pull_request, push, schedule, workflow_dispatch, ...)
+  to every admission line, stored in `admission_events.gh_event`, so slot-hours
+  split by trigger.
+
+- **A runner label that names an Xcode must be true.** `xcode-<major>` and
+  `xcode-<major>.<minor>` must match the Xcode a job on that runner gets: the
+  runner's `DEVELOPER_DIR` if its `.env` sets one, else the host's selected
+  Xcode (`xcodebuild -version`). One rule, `scripts/xcode-label.sh`:
+  `register.sh` refuses a wrong label before downloading anything
+  (`--force-xcode-label` registers anyway), `scripts/join-host.sh` applies it
+  to `FLEET_HOST_LABELS` in place of its own check, and fleetd re-checks every
+  runner and host label once a day (`FLEET_XCODE_CHECK_HOURS`) against the
+  Xcode each host reports, opening `config-drift` (drift kind `xcode-label`)
+  for a label Xcode has moved out from under. The labels come from fleetd's
+  runner polling: no GitHub call. A runner that should build with a second,
+  non-selected Xcode gets it with `FLEET_RUNNER_DEVELOPER_DIR` at
+  registration. Seen 11-19: ultra and forge advertised `xcode-26` with Xcode
+  27.2 selected (Apple SDK floor plan, X6).
+
+### Fixed
+
+- **`test_outcomes` grows again.** It had no row since 2026-10-24, the day the
+  products' web apps moved into one repo each: the kit's `web-e2e` now runs
+  from `app_dir: web/app`, and `job-completed.sh` looked for the Playwright
+  report only in `app/` and the checkout's root. It now finds
+  `test-results/results.json` and `playwright-report/results.json` up to five
+  levels down (skipping `node_modules`, `.git` and build trees), skips a report
+  older than the job's slot, and runs on every way out of the hook, so a host
+  with admission off records its tests too. Since the coordinator moved to
+  forge (11-24) a run on any other host spooled to that host's own file, which
+  nothing read: the agent now ships the spool's new lines on its heartbeat, the
+  way it ships admission lines, and fleetd inserts them and acknowledges by
+  count (`testOutcomesAccepted`).
+- **The swap-in rate test no longer flakes under load.** "held on the swap-in
+  rate" expected exactly 5000/s, but its `vm_stat` stub counts by one `date`
+  and the hook times by another, so on a loaded host the two samples can be
+  a second apart on one clock and not the other (3333 to 6000/s seen). It now
+  checks the reason's words and a rate of at least twice the limit.
+- **The priority test no longer flakes.** `hooks/tests/run.sh` "...and so does
+  the next one" waited for two `hold-reason` lines. When h-2's second poll came
+  before h-p's priority mark it first logged, rightly, that it waited behind
+  h-1, so the second line could be h-1's priority line with h-2's still to
+  come. The test now waits for each waiter's newest reason.
+
+- **A signing runner is its own role, not configuration drift.** `apple-release`
+  (the build hosts' signing runners) and `release` (the Launch Kit's default
+  `runs_on`) are now role labels beside `ci` and `ui-web`. From about 21:43Z on
+  12-01 forge-homelake-release [apple-release,xcode-27] was grouped with
+  forge-homelake [handoff,homelake] and raised a false label-mismatch for
+  addisdev/homelake. Sizing, the duplicate action and the queue cause read the
+  same roles, so a signing runner no longer counts as capacity for CI jobs.
+  Tiers still sheds signing runners with the build lane: their jobs are heavy
+  (`*:release*`), so a full lane would hold them in the hook anyway.
+- `scripts/nightly-dispatch.sh` and its test are executable.
+- **Wide runs are stored whole.** The collector asked GitHub for one page of a
+  run's jobs at the default 30, so a run of more jobs (an agents kit change is
+  about 47) was cut off and its repo undercounted. It now asks for 100 a page
+  and follows every page; a run of up to 100 jobs is still one call.
+- **Every job keeps its setup steps.** "Set up runner" (where the admission
+  hook holds a job) and "Set up job" are stored from the job lists the
+  collector already fetches, at no extra call, so a job's work and its wait can
+  be told apart. Before, `steps` had them for about 3% of jobs.
+- **Slot totals no longer count the 2026-11 duplicates twice.** Until 11-25 the
+  slot log wrote every event twice. A view, `admission_events_dedup`, keeps the
+  first of any pair with the same event, repo, job, run and runner within 5 s;
+  the admission summary, the job-class samples, the day timeline and
+  `cockpit speed` read it. No row is deleted.
+- **The day timeline's "held today" summed every wait ever logged.** It
+  compared millisecond timestamps with midnight in seconds.
+
+- **`health.sh --repair` no longer stops runners that are running a job.**
+  GitHub's runner list showed every live runner on forge and ultra offline at
+  03:01Z on 2026-11-25, busy ones too, while their listeners were polling the
+  broker without an error (it does this most nights near 03:00 UTC). Each
+  sweep restarted all 60 forge and 80 ultra runners; a restarted listener meets
+  "A session for this runner already exists" and stays offline a minute or
+  two, so the next sweep restarted them again, until 03:29Z. 16 jobs lost
+  contact mid-step, aliquant PR #158 among them. Now a runner with a
+  `Runner.Worker` under its directory is never stopped (checked again right
+  before the stop), a runner restarted for "offline" gets
+  `FLEET_HEALTH_RESTART_COOLDOWN_S` (600) to reconnect, and when
+  `FLEET_HEALTH_MASS_OFFLINE` (3) or more listeners running here are listed
+  offline in one sweep none is restarted. A dead or unloaded launchd job is
+  still restarted.
+
+- **A fleetd restart no longer re-downloads everything from GitHub.** The ETag
+  cache lived only in memory, so every restart paid full price once: 531
+  workflow files plus every repo's runs, runners and jobs, about 800 counted
+  calls. Four restarts during the coordinator move (2026-11-24) ran the login's
+  5,000 out on their own. fleetd now keeps the cache in
+  `state/github-etags.json`, saved from the slow loop and on SIGTERM.
+- **`health.sh` on an agent host reads its runners from the coordinator.** It
+  read only `.runners`, which is the coordinator's own host, so after the
+  coordinator moved to forge ultra asked GitHub about its 80 runners every
+  minute (~250 calls an hour). It now reads `.fleetRunners` too.
+
+- **`cleanup.sh` no longer trims a runner whose job started during the pass.**
+  The busy list was read once, at the start of a pass that takes minutes, and a
+  runner held by admission counts as idle there. On 2026-11-23 ultra's
+  aliquant-4 was held when the 19:51 pass began; the hold lifted at 00:51:37Z,
+  `npm ci` started, and the work-tree trim moved `web/app/node_modules`
+  (295 MB) out from under it: 2,136 `TAR_ENTRY_ERROR ENOENT` lines, npm still
+  exited 0, `node_modules/.bin/playwright` was missing and the e2e job failed
+  with 127. Every step that deletes under a runner's `_work` (work tree and
+  caches, leftover self-update, Playwright browsers) now asks again just before
+  it, from local state: held when the pass began, a `Runner.Worker` running
+  from the runner's directory, or a live admission slot or waiter naming it.
+  It asks holding the admission mutex the job-started hook needs to admit a
+  job, and holds it only for the renames into the trash (sizes are measured
+  afterwards), at most `FLEET_CLEANUP_LOCK_BUDGET_S` (40 s) per runner.
+
+- **A runner listed under its repo's old and new names keeps this host's
+  state.** A renamed repo answers GitHub's runner list under its old name too, so
+  a runner whose `.runner` still names the old repo is listed under both. On
+  2026-11-24 ultra's social runners (`.runner`: `addisdev/social`, repo now
+  `addisdev/taylab-social`) were parked by the night cap, but the copies listed
+  under the new name came through as "elsewhere" runners with no drain state and
+  a launchd state guessed from `offline`: `queue_events` has 87 runner-down rows
+  for taylab-social 03:01–03:50Z while the same runs read night-cap under
+  `addisdev/social`. An elsewhere entry with the same GitHub runner id as a local
+  runner now carries `sameAs` and the local runner's host-side state (launchd,
+  drain, Worker), which `buildFleetRunners` uses in place of the guess.
+- **Runner-down needs the host to agree with GitHub.** On 2026-11-24 from ~02:30Z
+  GitHub's runner list called ultra-homelake-2..-5 `offline busy=false` while
+  homelake-2's `_diag` logged "Successfully renew job" every minute and five
+  homelake runs were building; fleetd's own `runner_events` show the same runners
+  flipping busy → offline idle → online busy every few minutes. In the tick the
+  night cap opened (03:00:36Z) every queued homelake run read runner-down (high),
+  "will not start on its own → Run health.sh --repair", and `wait_for_checks`
+  returned `pointless`. A runner GitHub calls offline whose launchd job is
+  running now counts as online when the host shows it alive: its `Runner.Worker`
+  is up, GitHub's jobs API has a job in progress on it with its listener up, or
+  (for an idle one) its listener is up and a same-repo sibling on the same host is
+  working while GitHub calls it offline too (`markGitHubDisagreement` in
+  `lib/state.js`). The disagreement is carried as evidence on the queue row and the
+  runner's verdict detail, and such a runner raises no `offline` drift, so no
+  per-runner or `offline-host` critical alert. A dead listener, a launchd job that
+  is not running, a hand drain, or a runner both sides see as down still reads
+  runner-down. Parked runners already carry their `.drain` marker
+  (`drain-runner.sh` writes it before it stops the service, and fleetd rereads
+  markers every tick), so they read night-cap / host-saturation; `wait_for_checks`
+  now asks the night cap before the "no other runner serves it" test, which used to
+  give up when every runner was parked but one GitHub listed offline.
+- **A job no runner ever claimed records no build time.** GitHub fills in
+  `started_at` (a copy of `created_at`) and `completed_at` for a job cancelled
+  while still queued, so fleetd stored the whole queue wait as `duration_ms`. On
+  ultra that was 3,655 rows and 4,740 "build hours" of pure waiting; homelake's
+  `stitch` showed 131 build-hours in 14 days of which 129.8 were jobs cancelled
+  in the queue by a newer run. A completed job with no runner now leaves the
+  queue when it completes: the wait is `queued_ms`, `duration_ms` is 0, and
+  `started_at` moves to `completed_at`, so `created_at + queued_ms = started_at`
+  still holds for the forecast and the simulator. Stored rows are corrected in
+  place on start (`correctUnrunJobs`, idempotent, count kept in `meta`):
+  nothing is lost because GitHub's `started_at` for these jobs equals
+  `created_at`, and every reader (the dashboard, the HomeLake lake's
+  `fct_ci_job`, ad-hoc build-hour queries) gets the right number without a flag.
+- **Simulator cleanup never shuts down a simulator a job is still using.** When
+  the last runner matching `FLEET_SIMULATOR_RUNNERS` finished, the hook shut down
+  every simulator booted since its baseline, including ones that runners outside
+  the patterns were testing on. On ultra on 2026-11-12, each of four
+  `greenfolio-ios` job ends (21:09:44, 21:14:52, 21:29:21, 21:43:29 UTC) shut
+  down homelake's agent-shots simulator mid-test within a second ("Test crashed
+  with signal term"), and Jerv's UI suite twice. A device a live host process
+  outside it still names (`xcodebuild -destination id=…`) is now kept: the rule
+  `cleanup.sh`'s stray pass already used.
+
+- **`fleetctl.sh install` carries `FLEET_FAST_MS`, `FLEET_IDLE_MS` and
+  `FLEET_GITHUB_SHARE`.** The plist template had none of them, so a cadence set in `fleet.env` never reached
+  fleetd, and one set by hand in the plist was lost on the next install. On
+  2026-11-12 the 15 s busy poll spent ~3,800 of the login's 5,000 calls an
+  hour and the allowance ran out three times; ultra now runs 45 s. Defaults
+  are unchanged (15000 / 45000 / 0.5) and never empty: `Number("")` is 0.
+
+### Added
+
+- **fleetd can cancel queued runs of merged or closed PRs.** GitHub leaves a
+  PR's queued runs in place when the PR closes, and a later push that misses
+  the workflow's `paths:` filter never supersedes them: on 2026-11-23 homelake
+  had six `Public mirror (dry run)` runs queued for PRs merged hours before. The
+  closed-PR sweep (`lib/pr-sweep.js`) runs on the fast loop every five minutes
+  and cancels a run only if it is `queued`, from a `pull_request` event, in an
+  allow-listed repo, every PR on its head branch is closed, and it was
+  triggered before the PR closed. A cancel that leaves the run still `queued`
+  20 s later (as seven homelake runs waiting on a self-hosted runner did) is
+  followed by force-cancel, never for a run that has started. Each cancel is logged to the action log and
+  `/api/timeline` (`sweeps`); `/api/sweeps/closed-prs` shows the last pass.
+  Off by default (`sweepClosedPr`), a dry run once on (`sweepClosedPrDryRun`),
+  and empty `sweepClosedPrRepos` touches nothing.
+
+- **A Team use issue form** and a README line that links to it, for teams
+  running this fleet to say what they would need (#135).
+
+- **The daemon keeps to half of the login's GitHub allowance.** With CI busy,
+  every active-run list changes between 15-second polls, so ETags save little:
+  on 2026-11-12 fleetd alone spent 4,600 to 5,400 counted calls an hour (3,790
+  in the 19:00 hour despite 11 minutes of backoff, 2,345 of them active-run
+  lists) and ran the login's 5,000 out twice. Every session, agent and held hook
+  on the login stalled with it, and a held release job timed out. `GitHub`
+  now counts its spend in GitHub's own rate window (`x-ratelimit-reset`, shown
+  as `collector.apiWindow`), and `budgetCadenceMs` slows the fast loop to 30,
+  60 or 120 s as that spend outruns `FLEET_GITHUB_SHARE` (0.5) of the
+  allowance, on top of the existing give-way at half the login's allowance left.
+
+- **Stale CI simulators go after 24 hours, not 2 days.** `cleanup.sh`'s
+  daily full pass (the cleanup LaunchAgent) deletes a `ci-<runner> …` or
+  `agent-shots-<runner>` simulator that is shut down and untouched for
+  `FLEET_CLEANUP_SIM_STALE_HOURS` (24; the newer of device.plist and
+  `lastBootedAt`), its runner not building. Never a booted one, never one
+  Load Warden (`warden status --json`) or the Fleet Runner registry
+  (`:8789/api/devices`, which lists two `ci-` watchOS devices on ultra) names,
+  and if either does not answer, nothing changes in that pass. A device of a
+  runner that no longer exists now waits the 24 h too, and one whose age
+  cannot be read is never deleted. `simctl delete unavailable` runs while
+  jobs run too: a device without its runtime cannot be in use. The dry run
+  prints each device with its size and a summary line. ultra, 2026-11-05: 63
+  devices, 50 GB under `CoreSimulator/Devices`; the default set, the lab's
+  `fleet-…` devices and sessions' own (`hl-lanes-ios`) stay.
+- **Priority lane in admission.** A PR labelled `priority` gets the next free
+  slot in its lane on the host; jobs without the label wait while one of its
+  jobs waits (`hooks/common.sh`, PRIORITY LANE). `cockpit priority <repo> <pr>`
+  adds the label (creating it in the repo) and `--off` removes it. The hook
+  asks the daemon (`GET /api/job-priority`, the run's PR and its labels with
+  the daemon's token) once a job has to wait, then every 30 s, so a label
+  added while a job waits takes effect. Starvation guard: a job held 45 min
+  (`FLEET_ADMIT_PRIORITY_STARVE_MIN`) behind a priority job stops yielding.
+  Held jobs read `held: a priority PR is next: <repo>#<pr>` in `cockpit why`,
+  the Overview and the Capacity tab; the PR's own runner reads `held
+  (priority PR #N): …`. New log events `hold-reason` (a hold's reason changed)
+  and `promoted` (the guard), and `priority`/`pr` columns. A runner whose
+  newest line is `continued-hold` now counts as waiting too: on a strict host
+  every hold past `FLEET_ADMIT_MAX_WAIT_S` dropped out of "Waiting now".
+  ultra, 2026-11-05: the owner's PR sat for hours behind 40-odd queued jobs
+  from parallel Claude sessions. It orders the host's slots, not GitHub's
+  queue: a job still waiting at GitHub for one of its repo's runners waits for
+  one first.
+- **Each job gives its disk back as it ends** (`hooks/work-trim.sh`, run last
+  by the job-completed hook). The checkout's ignored output (`build/`,
+  `node_modules`, test output) goes every time, since the next checkout's
+  `git clean -ffdx` would delete it anyway. Under the cleanup pressure line
+  (admission floor + 20 GB) the warm caches beside the checkout
+  (`DerivedData-*`, `venvs`, `venv-kit-*`, `duckdb-native-work`, …) go too.
+  Renamed into `.work-trash/` and deleted detached, so a job's completion waits
+  a second, not the deletion. On ultra (2026-11-05) a homelake runner's
+  `_work/homelake` was 11 GB for a 1.4 GB checkout, and a busy night went from
+  80 to 59 GB free in 40 minutes, faster than the 15-minute cleanup tick.
+  `FLEET_WORK_TRIM=0` turns it off; `FLEET_WORK_TRIM_KEEP` spares named caches.
+- **`cleanup.sh` trims every idle runner's work tree the same way.** Any cache
+  beside the checkout counts, not only `DerivedData*`, `spm*` and
+  `.build-cache*`, and the checkout's ignored output goes too.
+  `agent-shots-<runner>` simulators count as CI devices (erased past the size
+  limit, deleted with their runner). A CI device not booted for
+  `FLEET_CLEANUP_SIM_IDLE_DAYS` (2) is deleted rather than kept. Robolectric's
+  day-old native runtimes leave the temp folder, and `_diag` logs are kept
+  `FLEET_CLEANUP_DIAG_DAYS` (5, was 14).
+- **CI artifacts viewer: `~/ci-artifacts` at `/artifacts/`, read-only.**
+  Self-hosted jobs keep their screenshots, reports and test bundles on the
+  runner host (`~/ci-artifacts/<repo>/<run_id>-<run_attempt>/`) instead of
+  GitHub, whose Free-plan artifact storage ran out on 2026-11-05. fleetd lists
+  repos and runs (newest first, size, age, run-log link), lays images out as a
+  grid, opens `.html` reports as pages, serves logs as text and the rest as
+  downloads, and zips any folder in a run on the fly (`?zip=1`, for
+  `.xcresult` bundles). Paths are resolved and confined to the folder, dot
+  files and symlinks out of it are refused, and every file is served under
+  `Content-Security-Policy: sandbox` so a report's scripts cannot reach the
+  dashboard's token. `remote tailscale on <port>` serves the dashboard on a
+  tailnet port of its own when 443 is taken.
+- **One-day prune of `~/ci-artifacts`** (`hooks/ci-artifacts-prune.sh`): the
+  job-completed hook runs it detached at most every 10 minutes, and it never
+  removes a folder written in the last hour. `cleanup.sh` reports the folder's
+  size and prunes it with `--apply`.
+- **Billing guard: nothing runs or is kept at GitHub.** Once a day fleetd reads
+  the user billing usage API and each private repo's caches and artifacts, and
+  goes red, naming repo and SKU, on any GitHub-hosted minute outside
+  actions-runners and fleet-runner, Actions storage over 1 GB-h a day, or a
+  private repo holding GitHub artifacts or caches. On the dashboard, at
+  `GET /api/v1/billing-guard` (`fleet billing`, MCP `billing_guard`), and in
+  `state/checks.json` for the Homelab Map. Needs the token's `user` scope;
+  without it the guard reads unavailable, not green.
+
+- **Night cap: at most 2 busy CI runners on the host from 22:00 to 06:00.**
+  The night queue's batch jobs share ultra with CI, and its own gate allows
+  them only beside 2 busy runners (`CI_MAX_BUSY`, night-queue decision D4).
+  `FLEET_NIGHT_CAP_MODE=enforce` makes fleetd park every idle runner beyond the
+  free slots inside `FLEET_NIGHT_CAP_WINDOW` (22:00-06:00, local time, DST
+  handled on the wall clock) with `drain-runner.sh --by=night-cap`, so the jobs
+  wait in GitHub's queue rather than against their timeout, and bring one back
+  per free slot for the oldest queued job; all come back when the window ends.
+  It never stops a running job. The headroom gate refuses scale-up inside the
+  window. Queued runs it holds read cause `night-cap` (not your code), and
+  `wait_for_checks` / `cockpit wait` / `cockpit why` say "held by the night cap
+  until 06:00". Off by default; read from `fleet.env` every tick, so `off`
+  needs no restart.
+
+- **Admission holds heavy jobs while the host thrashes.** Lanes counted jobs
+  and the floors counted disk, so on ultra, 2026-11-02, heavy jobs kept starting
+  through half an hour of 1–7k swap-ins/s and critical pressure, until
+  WindowServer aborted and the logout stopped every runner. `job-started.sh` now
+  holds a job outside the light lane while swap-ins exceed
+  `FLEET_ADMIT_HEAVY_MAX_SWAPINS_PER_S` (500) or kernel pressure is at
+  `FLEET_ADMIT_HEAVY_PRESSURE_LEVEL` (4, critical) or above. 0 turns either
+  off. Light jobs are never held; a failed read holds nothing.
+- **`cleanup.sh` shuts down stray simulators.** A session or tool that boots a
+  simulator and walks away left it running for hours (ultra, 2026-10-30: a
+  plain "iPhone 17" ran Jerv for 5 h with nothing attached). On every tick, a
+  simulator whose `launchd_sim` is older than `FLEET_CLEANUP_SIM_STRAY_S`
+  (21600) is shut down when no host process outside the device names its id
+  and Simulator.app is closed. Shut down only, never erased or deleted.
+- **`cleanup.sh` prunes Apple's simulator daemon crash reports.** iOS 27.0's
+  daemons crash ~150 times a day in CI devices (1,332 reports on ultra). The
+  daily full pass deletes `.ips` reports older than
+  `FLEET_CLEANUP_SIM_CRASH_KEEP_DAYS` (3) whose coalition is a CoreSimulator
+  device and whose process is Apple's; an installed app's crash, a bundle id of
+  our own, and every host report are kept.
+
+- **`cleanup.sh` keeps runners' quick-boot snapshot AVDs.** The launch kit's
+  android-ci `emulator_snapshot` boots each runner's emulator from a snapshot
+  saved in its own AVD, `ci-<runner>-a<api>-<target>-<profile>` (~6 GB). The
+  AVD step deleted every idle runner's `ci-` AVD after 30 minutes, so the next
+  job would have booted three times (initialise, save, test) instead of once.
+  Now a snapshot AVD is kept while its runner exists and booted it in the last
+  `FLEET_CLEANUP_AVD_KEEP_DAYS` (14); the snapshot AVDs in all are held under
+  `FLEET_CLEANUP_AVD_KEEP_GB` (30) by dropping the least recently used idle
+  snapshots (even on a quiet `--auto` tick), and below the admission floor every
+  idle snapshot goes first, before any other step. Plain `ci-<runner>` AVDs,
+  recreated every job, still go after 30 idle minutes, and an AVD of a runner
+  that no longer exists still goes.
+- **Orphaned CI emulators are stopped.** android-emulator-runner leaves its
+  emulator detached, and a cancelled or timed-out job left it running (ultra,
+  2026-10-23: two greenfolio emulators for 9 h); shims/ps answers the runner's
+  own orphan scan, so nothing stopped them. The job-completed hook now stops an
+  emulator left on its runner's AVD (`hooks/emulator-control.sh`), and every
+  cleanup tick stops one whose parent is launchd and whose runner runs no job.
+  Both use `adb emu kill`, then SIGTERM, SIGKILL last (dropping that AVD's
+  snapshot if the boot could have been saving), so a snapshot is never cut off
+  mid-save.
+
+- **Admission lanes (`FLEET_ADMIT_LANES`).** One host-wide FIFO made a
+  5-second job wait behind 12-minute Xcode builds: on ultra load rose about 8
+  per concurrent job on 30 cores, and 74 % of jobs finish in under 90 s. Each
+  job is now `light`, `heavy` or `simulator` (which also takes a heavy slot),
+  by the Simulator runner rule, `FLEET_ADMIT_HEAVY_PATTERNS` /
+  `FLEET_ADMIT_LIGHT_PATTERNS` (`repo:job` shell patterns), then the
+  dashboard's history (`GET /api/job-class`: light when the job's recent
+  median run is under `FLEET_ADMIT_SHORT_JOB_S`, cached by the hook), else
+  heavy. Limits `FLEET_ADMIT_HEAVY_MAX_CONCURRENT` (4) and
+  `FLEET_ADMIT_LIGHT_MAX_CONCURRENT` (12; `FLEET_ADMIT_SHORT_MAX_CONCURRENT`,
+  set in fleet.env but read by nothing until now, is its alias) under
+  `FLEET_ADMIT_TOTAL_MAX_CONCURRENT`, with the waiting line kept per lane.
+  `observe` keeps the single lane deciding and logs what the lanes would have
+  done (`lane_would_hold`, `lane_reason`, `lane_wait_s`); `enforce` lets them
+  decide; `off` (default) is the old behaviour, byte for byte in the log.
+  Admission rows carry the lane, the Capacity tab shows per-lane counts and
+  the lanes' 24 h tally. See
+  [Lanes](docs/admission-and-scaling.md#lanes).
+- **`cockpit load` and `GET /api/load-by-busy`**: host load1 p50/p90 by number
+  of busy runners from the per-minute host samples, to re-tune the heavy
+  limit when the job mix changes.
+- **`cleanup.sh` erases warm build caches nobody uses.** The kit is moving iOS
+  builds to per-runner `_work/<repo>/DerivedData-*` and `spm-*` so they are
+  incremental; cleanup now removes an idle runner's (and `.build-cache-*`)
+  after `FLEET_CLEANUP_RUNNER_CACHE_DAYS` (7) without a build, and all of them
+  under disk pressure. It also writes the Spotlight marker
+  `_work/.metadata_never_index` for any runner missing it, and
+  `scripts/ephemeral-runner.sh` writes it as `register.sh` already did.
+- **`shims/ps`: a finishing job no longer pins a core for minutes.** At "Complete job" the GitHub
+  runner checks every process that started during the job for its `RUNNER_TRACKING_ID`; macOS has no
+  `/proc`, so it spawns `ps e -p <pid> -o command` once per process. On a busy shared host that is
+  hundreds of spawns per job, quadratic in load: on ultra (2026-10-22) 81,867 spawns over 400 jobs, a
+  3-minute "Complete job" after a 1-minute job, ~15 Runner.Workers at ~96 % CPU at once (load ~240 on 30
+  cores), and zero orphans ever killed. The scan cannot be disabled from a workflow (`process.clean` is a
+  runner variable GitHub never sends). `shims/ps` answers exactly that call with "could not read" (exit 1,
+  the outcome the runner already reached) and passes every other `ps` to `/bin/ps`;
+  `scripts/install-ps-shim.sh --apply` links it into the runners' first PATH directory
+  (`/opt/homebrew/bin`), effective on the next spawn with no restarts. `FLEET_PS_SHIM=off` restores the
+  scan. Tests: `scripts/test-ps-shim.sh` (in CI).
+
+- **Parking: held time becomes queue time, not job time.** A held job is in
+  progress as far as GitHub is concerned, so the admission hook's wait counts
+  against `timeout-minutes`, and the hook cannot see that limit to budget
+  against it. Self-drain only took a primary runner offline when a standby
+  twin was online, so on 2026-10-16, with ultra under its disk floor, runner-host's
+  runners for one repo stayed online at the lane cap and every job they took sat in
+  the hook: a PR's `release-check` passed every step and was
+  cancelled at 30m26s after a 26 min hold, and `words` (10 min) timed out six
+  times. The tiers controller now parks a twinless primary runner at cap (primary-only repos too), so its jobs
+  wait in GitHub's queue, and brings parked runners back one per free lane
+  slot, oldest queued run first, so they do not all take a job and refill the
+  hook. `FLEET_TIERS_PARK=0` restores the old rule. See
+  [tiers](docs/design/tiers.md#parking-no-twin).
+- **`admission-hold`, a failure class that is not your code.** A job that
+  times out while the hook holds it concludes `cancelled`, like a superseded
+  run, so the cockpit never listed it. The fast failure pass now checks
+  cancelled runs the hook held, and a job whose annotation says it exceeded
+  its maximum execution time after a hold of 2 min or more on its runner is
+  classed `admission-hold` and listed with `notYourCode`.
+
+- **`cleanupctl.sh`, the disk-cleanup timer as a command.** It installs
+  `<prefix>.runner-cleanup`, which runs `cleanup.sh --apply --auto` every
+  15 minutes, the way `healthctl.sh` installs health repair; runner-host's
+  agent had been written by hand. `join-host.sh --apply` now installs it too.
+  ultra got it on 2026-10-15 (floor 100 GB, so it acts under 120 GB), after a
+  manual cleanup there freed 29 GB that runner workspaces and CI simulators
+  refill in a day or two.
+
+- **Versioned API (`/api/v1`).** A stable read API for scripts and agent
+  tools: fleet status, a per-repository diagnosis, the queue, runners, hosts
+  and the action catalogue. Lists are wrapped in `items`, errors share one
+  `{ error: { code, message, hint } }` shape, unknown query parameters are
+  refused, and `GET /api/v1/openapi.json` is generated from the same route
+  table that validates requests. See [API Reference](docs/api.md#version-1-apiv1).
+- **Orphaned jobs, detected by the daemon.** `GET /api/v1/orphans` and the
+  repository diagnosis list jobs that passed every step but were left in
+  progress because their runner was drained or lost during "Complete job",
+  with the force-cancel and re-run commands that clear them. Until now only
+  the Mac app could see these, by calling `gh` from the laptop.
+- **`fleet`, a command line for `/api/v1`.** `dashboard/bin/fleet.mjs` is a
+  single file with no dependencies, and it builds its commands from the
+  daemon's OpenAPI document on each run, so it has nothing to keep in step
+  with the daemon. `fleet status`, `fleet why owner/repo`,
+  `fleet wait owner/repo --pr N`, `fleet run <action> [--yes]`, and one
+  command for every other route. Each route names its command in the route
+  table (`x-fleet-cli`).
+- **The MCP server for chat tools, over a tunnel, with OAuth sign-in.**
+  `fleetctl.sh remote funnel on` (Tailscale Funnel) or `remote cloudflare on
+  <hostname>` (Cloudflare Tunnel) publishes a second, loopback-bound listener
+  that serves only `/mcp` and an OAuth 2.1 authorization server in front of
+  it: discovery (RFC 9728, RFC 8414), dynamic client registration, PKCE, and
+  rotating refresh tokens. The sign-in page asks for a pairing code from
+  `fleetctl.sh pair --scopes read,act`, whose scopes become the connector's.
+  Connectors are listed by `fleetctl.sh devices` and revoked like a device.
+  The dashboard itself is still never public. See
+  [Chat tools](docs/remote-access.md#chat-tools-claudeai-chatgpt).
+- **One agent guide for the skill and the MCP server.** The fleet-cockpit
+  skill now covers all three ways in (MCP tools, `fleet`, `cockpit`): the
+  order to ask in, what each verdict means for an agent, and what never to
+  do. Its tables are generated from `dashboard/lib/guide.js` and the new
+  `AGENT_GUIDE` in `verdict.js` by `dashboard/scripts/make-skill.mjs`,
+  checked in CI, and the MCP server's `instructions` are the same text. The
+  docs install it for Cursor (`~/.cursor/skills`) as well as Claude Code.
+- **`cockpit why`, `wait`, `run` and `mcp` ask `/api/v1`.** The daemon
+  now diagnoses the repo, decides when checks are done and finds orphaned
+  jobs, so the command line prints its answer instead of rebuilding it from a
+  glance stream (`WaitLoop.swift` and `OrphanedJob.swift` are gone; their
+  incident cases live in `dashboard/test/checks.test.js` and
+  `orphans.test.js`). `cockpit wait` still survives an unreachable dashboard,
+  asking GitHub itself once a minute for a PR. `--recover` runs the
+  dashboard's `run.recoverOrphan` action, recorded in its action log instead
+  of `~/Library/Logs/FleetCockpit/orphan-recover.ndjson`. `cockpit run`
+  previews, then confirms; any `--flag` is passed as the action's argument.
+  `cockpit mcp` is a stdio bridge to the dashboard's `/mcp`, so its tools are
+  the dashboard's: `why_queued` is now `diagnose_repo`, `fleet_queue` is
+  `list_queue`, and `wait_for_checks` takes `wait` in seconds (up to 300)
+  instead of `timeout_minutes`. It stays read-only unless `FLEET_API_TOKEN`
+  holds a scoped token. `why --json` and `wait --json` print the daemon's
+  answer. The diagnosis gains `checks`. Swift decodes `Fixtures/v1/`, which
+  the fixture script makes with the daemon's own handler, so CI fails when
+  the two disagree. Needs a dashboard with `/api/v1`.
+- **MCP over HTTP at `/mcp`.** The daemon serves its v1 routes as MCP tools,
+  each named by its route id and answered by the route itself, so a tool and
+  its REST route can't disagree. Actions go through the same preview and
+  confirmation. Stateless Streamable HTTP; checked against the MCP Inspector.
+- **Scoped tokens and confirmed actions.** Tokens now carry scopes: `read`,
+  `act` (checks, previews, drain and resume, re-run, cancel, orphan recovery)
+  and `act:danger` (everything else). `./fleetctl.sh api-token <name>
+  --scopes read,act` issues one for an agent. `POST /api/v1/actions/{id}`
+  previews first and runs only with the single-use confirmation the preview
+  returned, bound to the caller and the exact arguments, and the action log
+  records who ran each action. The master token and existing paired devices
+  keep every scope.
+- **`run.recoverOrphan`.** Force-cancels a run whose job was orphaned and
+  re-runs it once GitHub has completed it. It refuses a run that isn't
+  orphaned or whose work had already failed.
+- **Waiting on checks, in the daemon.**
+  `GET /api/v1/repos/{owner}/{repo}/checks?pr=N&wait=300` answers green, red,
+  pending or pointless for a PR's head commit, holding the request open until
+  the checks finish. It applies the same rules as `cockpit wait`: cancelled is
+  red, an older commit never answers for the PR, a failed run is checked
+  again before red is believed, an orphaned job makes waiting pointless, and
+  GitHub is asked directly when the fleet view is stale.
+
+### Fixed
+
+- **The dashboard takes its share of the API allowance into account.** The
+  allowance belongs to the login, and every agent and session on it stalls when
+  it runs out. The fast loop now stretches to 60 s when the share of the allowance
+  left falls below half the share of the window left, and to 120 s below a quarter.
+  `/api/state` reports what the daemon spent by endpoint family this hour and last
+  (`collector.apiUsage`). A held job's run lookup is now a conditional request, so
+  an unchanged answer costs nothing.
+- **`health.sh` spent half the account's API allowance.** One `gh api` per runner
+  per sweep was 2,500 of 5,000 calls an hour on a 68-runner host, and the account
+  ran out before every reset. A sweep now reads GitHub's view from this host's
+  dashboard (`FLEET_HEALTH_STATE_URL`), which costs nothing. Without a dashboard,
+  or if it has stopped collecting, it asks GitHub through `gh`'s cache
+  (`FLEET_HEALTH_GH_CACHE`, 10 minutes), which is one call per repo. Anything but
+  online or busy is asked again fresh before it counts as a fault or restarts a
+  runner, so only GitHub itself can convict one. Each sweep logs its direct calls.
+
+- **An account block stops `cockpit wait` only on a repo GitHub is refusing.**
+  2026-10-24: GitHub refused hosted jobs on three private repos (petcam-android,
+  petcam-nvr, enjoyable-languages-site; the account's included minutes were
+  spent), and `cockpit wait taylab-launch-kit --pr 279` and
+  `cockpit wait taylab-agent-kit --pr 21` exited 2 at once, though their
+  self-hosted runs were only queued on a busy ultra. The `account-blocked`
+  finding now carries `repos` (the repos with refused jobs; a storage quota
+  repo is not one), and the wait is pointless only when the target is one of
+  them, or when one of the target's own checks is queued for a GitHub-hosted
+  runner (a public repo's hosted queue still waits). Both deciders changed: the
+  daemon's (`lib/checks.js`) and the CLI/MCP's (`Waiter.decide`); with an older
+  daemon the CLI reads the repos from the finding's `Repos:` evidence line.
+- **`cockpit wait` and `wait_for_checks` no longer go green before a PR's
+  checks have all registered.** On acme/stream-app PR #5 (2026-10-24) a
+  wait that started 8 s after a push returned `1 of 1 green` at once, from the
+  previous head's run: the fleet view learns a new head only from its first
+  run, and the new head's run 40116718009 (nine jobs, six of them behind
+  `needs:`) was still queued. GitHub's own check list had the same gap, since
+  a `needs:`-gated job has no check run until its needs finish. Now GitHub
+  names the head (an open PR's branch ref, which moves before the PR's
+  `head.sha` does), and a green ends the wait only when GitHub has every
+  workflow run for that head (`actions/runs?head_sha=`, newest per workflow)
+  completed, every job of each and every other check passed, and nothing new
+  for 30 s (runs for separate events and `workflow_run` runs register later).
+  Until then the answer is `pending` with GitHub's reason; GitHub not
+  answering is not a yes. A green carries `verified` (runs, jobs, checks
+  covered), and the CLI confirms a green itself with `gh` when an older
+  daemon sends none. The CLI's GitHub fallback uses the same rule.
+- **The Hosts tab no longer lists the coordinator as a second, stale host.**
+  `buildHostList` already dropped a heartbeat record under the coordinator's
+  own id, but the `/api/hosts` handler and the `/metrics` stale-host count
+  read every record, and startup restored the coordinator's own row from the
+  `hosts` table. A row left over from 2026-09-30 put "1 of 3 hosts are stale"
+  in a serious banner for three weeks. All three now skip it.
+- **A runner offline for a minute no longer raises a critical.** The verdict
+  already called an offline runner "settling" for its first 5 minutes, but the
+  alert opened, and notified, on the first tick. In the week to 2026-10-20,
+  234 of 238 per-runner offline alerts closed within 20 minutes, most within a
+  minute, and 199 of those opened within 5 minutes of the runner coming back
+  from a drain: GitHub catching up while the listener reconnects. A runner now has to stay offline for `offlineSettleMs`
+  (5 min) before it gets an alert. The host-wide outage alert still opens at
+  once.
+- **Queue causes judge only runners that can take the job.** The
+  "idle runner exists, GitHub is holding this run" test counted every runner
+  of the repo, so one repo's runs waiting for its `ci` runner read
+  `concurrency-block` because its `release` runner on the Mini was idle, and
+  the tiers controller ignores such runs. A fitting runner that is offline now
+  makes the run `runner-down`, not a label mismatch. One the tiers controller
+  parked makes it `host-saturation` ("parked until a host slot frees"): the
+  controller brings that runner back for it, so `runner-down` would claim the
+  run never starts, which on 2026-10-20 raised a critical, recommended a
+  repair, and told anyone waiting on the PR's checks that waiting was
+  pointless.
+- **A GitHub burst limit no longer takes the dashboard off GitHub for an
+  hour.** A 429 (or a secondary-rate-limit 403) used to back off until the
+  hourly reset even with 4,995 of 5,000 calls left (2026-10-14). The client
+  now honours `Retry-After`, waits for the reset only when the allowance is
+  really spent, and otherwise backs off for a minute, doubling per repeat up
+  to 15 minutes (`rateLimitBackoffUntil` in `lib/github.js`). An ordinary 403
+  is reported as an error, not a rate limit. The fast tick now reads at most
+  `FLEET_REPO_FETCH_CONCURRENCY` repos at once (default 6). Unbounded, it put
+  ~195 requests in flight, past GitHub's 100-concurrent limit.
+
+- **Two hosts held each other's cleanup.** GitHub lists every runner of a
+  repository, so with the same repos mirrored on runner-host and ultra each
+  host's `cleanup.sh` counted the other's busy runners as its own and skipped
+  its host-wide steps (old DerivedData, dead simulators, stale Playwright
+  locks) whenever the other host was building. It now counts only the busy
+  runners that live on this host.
+- **`cleanup.sh` exited 1 after a partial run.** Its last line was the
+  full-run stamp test, so every tick that skipped the host-wide steps because
+  a job was building ended non-zero, and the Homelab Map read the cleanup
+  LaunchAgent as failing (`launchd.exit-nonzero`). It exits 0 now.
+
+## [v0.3.0] — 2026-10-13
+
+More than one Mac, and one answer for the whole fleet. A second host joins in
+one command, standby tiers run CI on a primary host first, and a switch takes a
+host out of rotation. The fleet verdict reduces everything the dashboard knows
+to one ordered answer, and Fleet Cockpit, its CLI and MCP server carry it to
+the menu bar and to agent sessions. The dashboard also works away from the
+desk: LAN and Tailscale access, per-device pairing, and a mobile layout. The
+autofix bridge is removed.
+
+- **Runners on a host that cannot start jobs go offline.** A runner cannot
+  refuse a job GitHub has given it. Its admission hook can only hold the job
+  at "Set up runner", and under the disk floor that hold lasts until GitHub
+  cancels it. Each host now reports whether its hook would hold every job
+  (`admission` in the agent heartbeat, `lib/admit-gate.js`). The tiers
+  controller drains every runner on such a host, floor runners included. It no
+  longer uses the host as an overflow target or a twin. If the host is the
+  primary, the controller sends its work to the standby. It trusts the host
+  again after 5 min of room (`FLEET_TIERS_ADMIT_RESUME_AFTER_S`). Seen
+  2026-10-15: ultra at 97 GB under its 100 GB floor held every job it took for
+  30–60 min while runner-host had room.
+- **A standby host's disk hold reads as a disk hold.** The verdict compared
+  every held job with the coordinator's disk, so ultra's 97 GB under its own
+  100 GB floor read as "waiting for a slot (disk freed)" and the fleet as all
+  clear. Each held job is now compared with its own host's disk. The
+  `disk-floor` rung names the hosts it is about (`hosts`), so the tiers
+  controller no longer treats a standby host's floor as the primary's.
 
 ### Added
 
@@ -27,7 +699,7 @@ Portable, mobile-first dashboard.
 
 - **Jobs orphaned by a draining runner are named, not waited on.** A job that
   passed every step but whose runner went away during "Complete runner" stays
-  `in_progress` on GitHub until someone force-cancels the run (addisdev/homelake
+  `in_progress` on GitHub until someone force-cancels the run (addisdev/lake-api
   PR #73, 2026-10-12/13: three jobs, 10-25 minutes each, while `cockpit why` said
   "0 of 1 done" and `cockpit wait` kept waiting). The cockpit now asks GitHub
   for the jobs of runs active past three minutes; a job whose work steps have
@@ -186,6 +858,64 @@ Portable, mobile-first dashboard.
   `fleet_queue` and `wait_for_checks`.
 - **Release workflow** for signed, notarized cockpit builds, gated on secrets.
 
+- **LAN access.** `./fleetctl.sh remote lan on|off` sets `FLEET_HOST` in
+  `fleet.env` and regenerates the LaunchAgent, which is where the bind address
+  actually lives. `./fleetctl.sh remote status` shows the running daemon's real
+  bind, every reachable URL, the Serve config, and the firewall state.
+- **Tailscale Serve integration.** `./fleetctl.sh remote tailscale on|off`
+  configures Tailscale Serve for HTTPS access on your tailnet, finding the CLI
+  in Homebrew or the Mac App Store app bundle. `off` removes only the
+  dashboard's listener. Never Funnel — the dashboard is never exposed to the
+  public internet.
+- **DNS-rebinding protection.** Browser requests are validated against the
+  server's own identity (hostname, Bonjour name, LAN IPs, Tailscale MagicDNS,
+  coordinator URLs, `FLEET_ALLOWED_HOSTS`). Unknown `Host` headers get 421
+  before any route logic runs, and the refused name is logged. Agent routes are
+  exempt; they are token-authenticated.
+- **Per-device pairing.** `./fleetctl.sh pair` generates a 6-digit pairing code
+  (+ terminal QR if `qrencode` is installed) and a link on an address the phone
+  can reach. It warns if no such address exists. Remote devices scan, tap, or
+  type the code to get their own revocable bearer token; the master token never
+  leaves the host. Guessing is capped per client and globally. The Control tab
+  shows a QR code with a countdown, notices when pairing succeeds, and detects a
+  revoked token. `./fleetctl.sh devices` and `./fleetctl.sh revoke <name>`
+  manage devices from the terminal.
+- **Mobile bottom nav.** Below 640 px: fixed bottom bar (Fleet, Runs, Alerts,
+  Hosts, More), More sheet for secondary tabs, collapsing top bar.
+- **Mobile glance card.** Busy / Idle / Queued / Alerts at the top of Fleet,
+  counted the same way as the KPI row, each tappable to its tab.
+- **Hash routing.** URLs like `#/runs`, `#/alerts`, `#/hosts` are bookmarkable,
+  restorable on refresh, and shareable. The Back gesture closes an open drawer
+  before it leaves the tab.
+- **Resilient SSE.** Jittered exponential backoff on reconnect (1s → 30s cap).
+  On return to a suspended tab it reconnects only if the stream has gone quiet.
+  The last snapshot stays on screen through an outage. Elapsed timers pause
+  while the tab is hidden.
+- **PWA improvements.** `viewport-fit=cover` + safe-area padding for notches.
+  `apple-touch-icon` PNG (180 px). Manifest shortcuts (Runs, Alerts). Service
+  worker (`sw.js`) registered only on secure contexts (localhost / Tailscale
+  HTTPS). It fetches the shell network-first, so upgrades reach phones
+  immediately, and keeps the last `/api/state` for offline launch.
+- **Touch-friendly controls.** Dismiss buttons always visible and 44 px targets
+  under `@media (hover: none)`. `tip.js` shows `title` text on tap, which touch
+  browsers otherwise never display.
+- **Scrolling tables.** Every table is wrapped in a `table-scroll` container
+  with edge shadows, so wide tables scroll inside their panel on a phone.
+- **Connection pill states.** "Offline", "Reconnecting…" (stream down, last
+  data shown), "Stale" / "Collector stalled" (health check), "Live".
+- **Access banner.** Non-local viewers see their connection context (LAN /
+  Tailscale user) and a link to the pairing flow.
+- **Alerts tab** now polls every 30 s while open, matching Hosts.
+- **`/api/access`** endpoint returns viewer context (via, tailscale user, URLs).
+- **`lib/remote.js`** — host allowlist, proxy-aware origin/sameOrigin, reachable
+  URL list. **`lib/devices.js`** — pairing codes, hashed device tokens, rate limiting.
+- **`dashboard/public/tip.js`** — tap-to-reveal popovers for touch devices.
+- **`dashboard/public/sw.js`** — service worker for offline/PWA support.
+- **`dashboard/public/vendor/qrcodegen.js`** — vendored Nayuki QR Code generator
+  (MIT licensed, no npm dependency, no build step).
+- **New docs:** `docs/remote-access.md` covering LAN, Tailscale, pairing, and
+  the security model. `mkdocs.yml` nav updated.
+
 ### Changed
 
 - **Hosts tile replaces the federation strip.** The one-line strip above the
@@ -197,11 +927,10 @@ Portable, mobile-first dashboard.
   narrow to a 132px minimum so all nine still fit one row at 1440px. The docs
   fixture fleet is now two hosts, so `fleet-tab.png` shows the tile.
 - **Automated agents stay off the operator's Waiting Board.** `register.sh`
-  writes `WB_SKIP=1` into each new runner's `.env`, and `autofixctl.sh install`
-  sets it for the bridge, so CI jobs and the Cursor SDK fix and escalation
-  agents, which load the same user-level Claude Code and Cursor hooks as
-  interactive sessions, never file waits or inbox items. Existing runners need
-  the line added once; `install-hooks.sh` preserves it.
+  writes `WB_SKIP=1` into each new runner's `.env`, so CI jobs, which load the
+  same user-level Claude Code and Cursor hooks as interactive sessions, never
+  file waits or inbox items. Existing runners need the line added once;
+  `install-hooks.sh` preserves it.
 - The `saturated` verdict no longer fires on a run the headroom gate is
   holding; on a busy host that is most of the day, and it is `waiting`.
 - **Offline alerts: one per host outage, one per flap episode.** Three or more
@@ -210,9 +939,27 @@ Portable, mobile-first dashboard.
   saturated", and every offline runner folds into it while it is open. One or
   two runners still alert on their own. Offline alerts stay open for
   `offlineDebounceMs` (15 min) after the runner reconnects and close dated at
-  the reconnect, so a runner that flaps is one alert; autofix skips an alert
-  that is only clearing. Replayed over the recorded intervals, 2026-09-20 goes
-  from 1,284 offline alerts (264 notifications) to 21 (41).
+  the reconnect, so a runner that flaps is one alert. Replayed over the
+  recorded intervals, 2026-09-20 goes from 1,284 offline alerts (264
+  notifications) to 21 (41).
+- `lib/auth.js` `authorize()` now accepts a `checkDevice` parameter so it can
+  validate device tokens alongside the master token.
+- `isLocalRequest()` and `sameOrigin()` moved from `lib/auth.js` to
+  `lib/remote.js`. They are re-imported in `fleetd.js` — no external API change.
+- `isLocalRequest()` now returns `false` when a loopback request carries proxy
+  headers (Tailscale Serve). Previously, Tailscale requests looked local.
+
+### Removed
+
+- **The autofix bridge.** `dashboard/autofix/` is gone: the `fleet-autofix`
+  LaunchAgent, infra reruns, Cursor-agent escalations and fix PRs, and with them
+  the project's only Cursor SDK dependency. Alerts notify and nothing acts on
+  them unattended; `health.sh --repair` remains the response to `launchd-dead`,
+  `launchd-missing` and `offline`. `GET /api/remediation-candidates`,
+  `GET /api/autofix/status`, `FLEET_AUTOFIX_STATUS_URL` and the dashboard's
+  Remediation panel went with it. To clean up a host that ran it: unload and
+  delete `~/Library/LaunchAgents/<prefix>.fleet-autofix.plist`, and delete
+  `~/.cursor/sdk/auth.json` or `dashboard/.cursor-api-key`.
 
 ### Fixed
 
@@ -259,7 +1006,7 @@ Portable, mobile-first dashboard.
   `dashboard/logs/shm.ndjson`. `FLEET_SHM_*`.
 - **`cockpit wait` read a failed attempt under its in-progress re-run.** It
   (and the MCP `wait_for_checks`) returned red at once while a re-run of the
-  failed run was in progress (jerv-ios PR #181, run 38163415231,
+  failed run was in progress (jot-ios PR #181, run 38163415231,
   2026-10-11: attempt 2 failed, `gh run rerun --failed` started attempt 3, and
   the wait printed "1 failed · 1 of 1 done" twice). A re-run keeps the run id,
   and the daemon's view still held attempt 2. Before a red ends the wait, each
@@ -285,8 +1032,8 @@ Portable, mobile-first dashboard.
   only to a stalled collector or a dashboard with no open stream.
 
 - **`cockpit wait` outlived its deadline by hours.** On 2026-10-09 three
-  `cockpit wait --pr` sessions (aliquant-backend #54, aliquant-web #116,
-  homelab-map #11) ran 1 h 37 min with no timeout while all three PRs were
+  `cockpit wait --pr` sessions (quant-api #54, quant-web #116,
+  map-web #11) ran 1 h 37 min with no timeout while all three PRs were
   merged and green. `sample` put each one in `-[NSConcreteTask waitUntilExit]`
   inside the GitHub cross-check, with the `gh` child already gone: `gh` had
   overrun its 20 s budget, the timer called `terminate()` while a worker sat
@@ -349,7 +1096,7 @@ Portable, mobile-first dashboard.
 - **`cockpit wait` sat on a frozen view and never returned.** On 2026-10-07
   runner-host's fast loop finished its last tick about 12:32Z under load.
   fleetd publishes only after a tick, so every client kept that glance
-  (greenfolio-ios PR #445 "0 of 1 done", greenfolio-android PR #280
+  (shop-ios PR #445 "0 of 1 done", shop-android PR #280
   "instrumentation · 12 min") while keepalives held the stream open, and both
   checks went green on GitHub minutes later. The wait decided, and checked its
   deadline, only when a glance arrived, so it could neither finish nor time
@@ -390,12 +1137,12 @@ Portable, mobile-first dashboard.
 - **A cancelled job held by admission kept its runner for minutes.** The
   worker never signals the job-started hook, and GitHub keeps the run and the
   job `in_progress` until it force-completes the job, about four minutes later
-  (measured 2026-10-07, homelab-map run 37236945666), so the run-status poll
+  (measured 2026-10-07, map-web run 37236945666), so the run-status poll
   could not fire sooner. The hook now reads its worker's `_diag` log every
   poll and leaves as soon as the worker logs the cancel.
 - **`cockpit wait --pr` read red from a commit that was no longer the PR.** It
   picked whichever of the PR's commits had the latest update, and nothing said
-  which commit was the head. On taylab-launch-kit PR #79 (2026-10-03) the branch
+  which commit was the head. On site-web PR #79 (2026-10-03) the branch
   was force-pushed back off a failing commit, and before the daemon saw the new
   run, the wait answered "red" from the old commit. A wait on the re-pushed sha
   answered "cancelled" from that sha's first run. The glance's runs now carry
@@ -472,79 +1219,15 @@ Portable, mobile-first dashboard.
   aged out it read as a second host that had stopped reporting.
 - `dashboard/.fleet-vapid.json`, the web-push private key, was not ignored.
 
-- **LAN access.** `./fleetctl.sh remote lan on|off` sets `FLEET_HOST` in
-  `fleet.env` and regenerates the LaunchAgent, which is where the bind address
-  actually lives. `./fleetctl.sh remote status` shows the running daemon's real
-  bind, every reachable URL, the Serve config, and the firewall state.
-- **Tailscale Serve integration.** `./fleetctl.sh remote tailscale on|off`
-  configures Tailscale Serve for HTTPS access on your tailnet, finding the CLI
-  in Homebrew or the Mac App Store app bundle. `off` removes only the
-  dashboard's listener. Never Funnel — the dashboard is never exposed to the
-  public internet.
-- **DNS-rebinding protection.** Browser requests are validated against the
-  server's own identity (hostname, Bonjour name, LAN IPs, Tailscale MagicDNS,
-  coordinator URLs, `FLEET_ALLOWED_HOSTS`). Unknown `Host` headers get 421
-  before any route logic runs, and the refused name is logged. Agent routes are
-  exempt; they are token-authenticated.
-- **Per-device pairing.** `./fleetctl.sh pair` generates a 6-digit pairing code
-  (+ terminal QR if `qrencode` is installed) and a link on an address the phone
-  can reach. It warns if no such address exists. Remote devices scan, tap, or
-  type the code to get their own revocable bearer token; the master token never
-  leaves the host. Guessing is capped per client and globally. The Control tab
-  shows a QR code with a countdown, notices when pairing succeeds, and detects a
-  revoked token. `./fleetctl.sh devices` and `./fleetctl.sh revoke <name>`
-  manage devices from the terminal.
-- **Mobile bottom nav.** Below 640 px: fixed bottom bar (Fleet, Runs, Alerts,
-  Hosts, More), More sheet for secondary tabs, collapsing top bar.
-- **Mobile glance card.** Busy / Idle / Queued / Alerts at the top of Fleet,
-  counted the same way as the KPI row, each tappable to its tab.
-- **Hash routing.** URLs like `#/runs`, `#/alerts`, `#/hosts` are bookmarkable,
-  restorable on refresh, and shareable. The Back gesture closes an open drawer
-  before it leaves the tab.
-- **Resilient SSE.** Jittered exponential backoff on reconnect (1s → 30s cap).
-  On return to a suspended tab it reconnects only if the stream has gone quiet.
-  The last snapshot stays on screen through an outage. Elapsed timers pause
-  while the tab is hidden.
-- **PWA improvements.** `viewport-fit=cover` + safe-area padding for notches.
-  `apple-touch-icon` PNG (180 px). Manifest shortcuts (Runs, Alerts). Service
-  worker (`sw.js`) registered only on secure contexts (localhost / Tailscale
-  HTTPS). It fetches the shell network-first, so upgrades reach phones
-  immediately, and keeps the last `/api/state` for offline launch.
-- **Touch-friendly controls.** Dismiss buttons always visible and 44 px targets
-  under `@media (hover: none)`. `tip.js` shows `title` text on tap, which touch
-  browsers otherwise never display.
-- **Scrolling tables.** Every table is wrapped in a `table-scroll` container
-  with edge shadows, so wide tables scroll inside their panel on a phone.
-- **Connection pill states.** "Offline", "Reconnecting…" (stream down, last
-  data shown), "Stale" / "Collector stalled" (health check), "Live".
-- **Access banner.** Non-local viewers see their connection context (LAN /
-  Tailscale user) and a link to the pairing flow.
-- **Alerts tab** now polls every 30 s while open, matching Hosts.
-- **`/api/access`** endpoint returns viewer context (via, tailscale user, URLs).
-- **`lib/remote.js`** — host allowlist, proxy-aware origin/sameOrigin, reachable
-  URL list. **`lib/devices.js`** — pairing codes, hashed device tokens, rate limiting.
-- **`dashboard/public/tip.js`** — tap-to-reveal popovers for touch devices.
-- **`dashboard/public/sw.js`** — service worker for offline/PWA support.
-- **`dashboard/public/vendor/qrcodegen.js`** — vendored Nayuki QR Code generator
-  (MIT licensed, no npm dependency, no build step).
-- **New docs:** `docs/remote-access.md` covering LAN, Tailscale, pairing, and
-  the security model. `mkdocs.yml` nav updated.
+## [v0.2.0] — 2026-09-22
 
-### Changed
-
-- `lib/auth.js` `authorize()` now accepts a `checkDevice` parameter so it can
-  validate device tokens alongside the master token.
-- `isLocalRequest()` and `sameOrigin()` moved from `lib/auth.js` to
-  `lib/remote.js`. They are re-imported in `fleetd.js` — no external API change.
-- `isLocalRequest()` now returns `false` when a loopback request carries proxy
-  headers (Tailscale Serve). Previously, Tailscale requests looked local.
-
-## [v0.2.0] — unreleased
-
-The documentation release, plus a dismiss button — writing the alerts page down
-made it obvious that the fleet had no way to say "yes, I know" about a condition
-that is real, understood and not going to change. Otherwise: one corrected name
-and two corrected doc claims.
+The documentation release, and the control plane grown up. A handbook site with
+concepts, design notes, a scripts reference and screenshots; optional
+two-replica HA on managed PostgreSQL; host-first fleet controls; per-role
+capacity planning and burst-aware autoscaling; and a dismiss button, because
+writing the alerts page down made it obvious that the fleet had no way to say
+"yes, I know" about a condition that is real, understood and not going to
+change.
 
 ### Added
 
@@ -791,3 +1474,8 @@ back up `fleet.db` before upgrading.
 Releases after v0.1.0 use the format `v0.1.N` for patches and `v0.N.0` for
 backwards-compatible feature releases. Tags are only applied to the public
 repository (`addisdev/actions-runners`).
+
+[Unreleased]: https://github.com/addisdev/actions-runners/compare/v0.3.0...HEAD
+[v0.3.0]: https://github.com/addisdev/actions-runners/compare/v0.2.0...v0.3.0
+[v0.2.0]: https://github.com/addisdev/actions-runners/compare/v0.1.0...v0.2.0
+[v0.1.0]: https://github.com/addisdev/actions-runners/releases/tag/v0.1.0

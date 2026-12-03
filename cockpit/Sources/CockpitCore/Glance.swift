@@ -31,6 +31,8 @@ public struct Glance: Codable, Sendable, Equatable {
     public var admission: Admission?
     /// Standby tiers (docs/design/tiers.md). Absent while the controller is off.
     public var tiers: Tiers?
+    /// The night cap (dashboard/lib/night-cap.js). Absent while it is off.
+    public var nightCap: NightCap?
     public var collector: Collector?
     public var api: RateLimit?
 
@@ -84,6 +86,18 @@ public struct Finding: Codable, Sendable, Equatable, Identifiable {
     public var next: NextMove?
     /// account-blocked only: GitHub refuses to start jobs (not merely a full quota).
     public var blocking: Bool?
+    /// account-blocked only: the repos whose jobs GitHub refused (full names).
+    /// Nil from a daemon older than the field: see `refusedRepos`.
+    public var repos: [String]?
+
+    /// The repos an account block refused jobs on. An older daemon named them
+    /// only in its evidence, by short name ("Repos: a, b").
+    public var refusedRepos: [String] {
+        if let repos { return repos }
+        guard let line = evidence?.first(where: { $0.hasPrefix("Repos: ") }) else { return [] }
+        return line.dropFirst("Repos: ".count).split(separator: ",")
+            .map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+    }
 
     public init(id: String, tone: Tone, title: String, sentence: String?, evidence: [String]?, next: NextMove?) {
         self.id = id; self.tone = tone; self.title = title
@@ -243,6 +257,8 @@ public struct QueueItem: Codable, Sendable, Equatable, Identifiable {
     public var etaStartMs: [Double]?
     public var etaDoneMs: [Double]?
     public var etaBasis: String?
+    /// Held on purpose (the night cap): the host caused the wait, not the code.
+    public var notYourCode: Bool?
 
     /// This run will not start without someone acting. The daemon says so in
     /// `etaBasis` (it knows, for example, that a public repo on GitHub-hosted
@@ -284,7 +300,7 @@ public struct RunRow: Codable, Sendable, Equatable, Identifiable {
     public var passed: Bool { ["success", "skipped", "neutral"].contains(conclusion ?? "") }
     /// Finished without passing. This includes `cancelled`, which used to count
     /// as neither failed nor active and so rolled up as green. That happened on
-    /// greenfolio-web PR #399 (2026-10-02), where both checks timed out in the
+    /// shop-web PR #399 (2026-10-02), where both checks timed out in the
     /// admission wait on a saturated host. `action_required`, `stale` and any
     /// conclusion GitHub adds later land here too.
     public var failed: Bool { !isActive && !passed }
@@ -292,7 +308,7 @@ public struct RunRow: Codable, Sendable, Equatable, Identifiable {
 
     /// Of two rows for one run, the one describing its latest attempt: the
     /// higher `runAttempt`, else the later `updatedAt`; a tie keeps `a`.
-    /// jerv-ios PR #181 (2026-10-11): attempt 2 had failed and attempt 3 was
+    /// jot-ios PR #181 (2026-10-11): attempt 2 had failed and attempt 3 was
     /// running under the same id, and a wait read attempt 2.
     public static func latest(_ a: RunRow, _ b: RunRow) -> RunRow {
         if let x = a.runAttempt, let y = b.runAttempt, x != y { return y > x ? b : a }
@@ -352,9 +368,11 @@ public struct FailureRow: Codable, Sendable, Equatable, Identifiable {
     public var label: String {
         switch cls {
         case "runner-lost": "Runner lost contact — the host, not the code"
+        case "host-broken": "Host needs attention — fix it, then re-run"
         case "account-blocked": "Refused by GitHub — billing, not the code"
         case "account-quota": "Storage quota full — the job ran, publishing failed"
         case "no-runner": "No runner matched — configuration, not the code"
+        case "admission-hold": "Timed out while the fleet held it — re-run, not the code"
         case "job-failed": "A step failed"
         default: "Cause not recorded"
         }
@@ -382,6 +400,37 @@ public struct Tiers: Codable, Sendable, Equatable {
         if let r = reason, !r.isEmpty { s += " — \(r)" }
         if let d = drainInMs, overflow == "active" { s += "; drains in \(Int((d / 60_000).rounded(.up)))m if it stays quiet" }
         return s
+    }
+}
+
+/// The night cap: at most `maxBusy` busy CI runners on `host` inside its
+/// window (22:00-06:00 local by default). `active` means it is holding jobs.
+public struct NightCap: Codable, Sendable, Equatable {
+    public var mode: String?
+    public var active: Bool?
+    public var inWindow: Bool?
+    public var window: String?
+    public var timeZone: String?
+    public var host: String?
+    public var maxBusy: Int?
+    public var busy: Int?
+    public var until: String?
+    public var endsAt: Double?
+    public var startsAt: Double?
+    public var parked: Int?
+    public var held: [Int]?
+    public var reason: String?
+
+    /// One line for `cockpit status` and `cockpit why`.
+    public var line: String {
+        let window = (self.window ?? "?").replacingOccurrences(of: "-", with: " to ")
+        if active == true {
+            let held = self.held?.count ?? 0
+            return "night cap: held until \(until ?? "?") — at most \(maxBusy ?? 0) busy CI runners on \(host ?? "the host") from \(window); "
+                + "\(busy ?? 0) busy, \(held) run\(held == 1 ? "" : "s") waiting for a slot. Not your code: they start as slots free."
+        }
+        if inWindow == true, mode == "observe" { return "night cap (observe): would hold \(host ?? "the host") at \(maxBusy ?? 0) busy CI runners now; holds nothing" }
+        return "night cap (\(mode ?? "?")): \(window), at most \(maxBusy ?? 0) busy; not in the window"
     }
 }
 

@@ -1,10 +1,13 @@
 {
   "name": "fleet-dashboard",
-  "version": "0.1.0",
+  "version": "0.3.0",
   "private": true,
   "description": "Actions Runners fleet dashboard, with optional PostgreSQL HA support.",
   "type": "module",
   "main": "fleetd.js",
+  "bin": {
+    "fleet": "bin/fleet.mjs"
+  },
   "engines": {
     "node": ">=22.5.0"
   },

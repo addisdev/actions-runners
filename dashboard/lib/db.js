@@ -5,6 +5,23 @@ import { DatabaseSync } from 'node:sqlite';
 import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 
+// admission_events without the duplicates. Until 2026-11-25 every event was
+// logged twice (30,648 extra rows on forge: same event, repo, job, run and
+// runner within 5 s, gone once the coordinator moved to forge), which doubled
+// any slot-hour or wait total read from the table. The rows stay: this view
+// keeps the first of each such pair, and every figure that sums or counts
+// admission events reads it instead of the table (CI speed plan S3). Runner
+// names carry their host, so two hosts' events never collapse into one.
+export const ADMISSION_DEDUP_VIEW_DDL = `
+CREATE VIEW IF NOT EXISTS admission_events_dedup AS
+SELECT a.* FROM admission_events a
+WHERE NOT EXISTS (
+  SELECT 1 FROM admission_events b
+  WHERE b.repo IS a.repo AND b.job IS a.job AND b.event = a.event
+    AND b.run_id IS a.run_id AND b.runner IS a.runner
+    AND b.ts BETWEEN a.ts - 5000 AND a.ts AND b.id < a.id
+);`;
+
 // Workflow YAML, cached by content sha. The lint runs over this rather than
 // refetching: 27 files across 14 repos is cheap, but not every 15 seconds, and
 // an ETag'd refetch of unchanged files costs nothing against the rate limit.
@@ -405,6 +422,28 @@ export function openDb(path) {
   addColumn(db, 'admission_events', 'host_id', 'TEXT');
   addColumn(db, 'host_samples', 'host_id', 'TEXT');
 
+  // Admission lanes (FLEET_ADMIT_LANES in hooks/common.sh). Written only by a
+  // hook with lanes on; NULL everywhere else. `lanes` is the policy mode
+  // (observe/enforce), `lane` the job's lane, lane_would_hold/lane_reason/
+  // lane_wait_s what the lanes decided or, in observe, would have.
+  for (const [col, type] of [
+    ['lanes', 'TEXT'], ['lane', 'TEXT'], ['lane_source', 'TEXT'],
+    ['heavy_busy', 'INTEGER'], ['light_busy', 'INTEGER'],
+    ['heavy_limit', 'INTEGER'], ['light_limit', 'INTEGER'], ['total_limit', 'INTEGER'],
+    ['lane_would_hold', 'INTEGER'], ['lane_wait_s', 'INTEGER'], ['lane_reason', 'TEXT'],
+  ]) addColumn(db, 'admission_events', col, type);
+  // The priority lane (hooks/common.sh, PRIORITY LANE): `priority` is label
+  // (the job's PR carries the label) or starved (promoted by the guard), `pr`
+  // the PR number. NULL for every job without priority.
+  for (const [col, type] of [['priority', 'TEXT'], ['pr', 'TEXT']]) addColumn(db, 'admission_events', col, type);
+  // /api/job-class reads a job's recent releases by repo and job id.
+  db.exec('CREATE INDEX IF NOT EXISTS idx_admission_repo_job ON admission_events(repo, job, ts DESC)');
+  // The workflow's trigger (GITHUB_EVENT_NAME: pull_request, push, schedule,
+  // workflow_dispatch, ...), so slot-hours can be split by what started them.
+  // Named gh_event because TRIGGER is an SQL keyword. NULL before 2026-12-01.
+  addColumn(db, 'admission_events', 'gh_event', 'TEXT');
+  db.exec(ADMISSION_DEDUP_VIEW_DDL);
+
   // Which branch the repo considers canonical. Needed to tell "this finding is
   // on the branch you would open a PR against" from "this finding is on a branch
   // that merely still gets pushes".
@@ -415,6 +454,9 @@ export function openDb(path) {
   // needing a fetch; 'unknown' means looked at and GitHub had nothing left.
   addColumn(db, 'jobs', 'failure_class', 'TEXT');
   addColumn(db, 'jobs', 'failure_detail', 'TEXT');
+  // Who ran an action: the master token, a paired device or a scoped token,
+  // by name. NULL for the daemon's own actions (autoscale, standby tiers).
+  addColumn(db, 'action_log', 'caller', 'TEXT');
   // Partial index: only failed jobs are ever queried by class, and on this fleet
   // they are ~6% of rows.
   db.exec(
@@ -586,7 +628,32 @@ export function openDb(path) {
   `);
   addColumn(db, 'host_commands', 'attempts', 'INTEGER NOT NULL DEFAULT 0');
 
+  correctUnrunJobs(db);
+
   return db;
+}
+
+// Rows stored before shapeJob learned that a job no runner claimed has no build
+// time (see unrunJob in state.js) carry the whole queue wait as duration_ms.
+// Corrected in place rather than flagged: the right values follow from columns
+// every row already has (GitHub's started_at for these jobs is a copy of
+// created_at), so nothing is lost, and every reader — the dashboard, the lake's
+// fct_ci_job, ad-hoc build-hour queries — gets the true number without having to
+// know about a flag. Idempotent: a corrected row no longer matches, so this is a
+// no-op on every start after the first.
+export function correctUnrunJobs(db) {
+  db.exec(`UPDATE jobs SET runner_name = NULL WHERE runner_name = ''`);
+  const res = db.prepare(`
+    UPDATE jobs SET
+      started_at  = completed_at,
+      queued_ms   = MAX(0, CAST(ROUND((julianday(completed_at) - julianday(created_at)) * 86400000) AS INTEGER)),
+      duration_ms = 0
+    WHERE runner_name IS NULL AND status = 'completed' AND completed_at IS NOT NULL
+      AND created_at IS NOT NULL AND conclusion IS NOT 'skipped'
+      AND (COALESCE(duration_ms, -1) <> 0 OR started_at IS NOT completed_at)`).run();
+  const n = Number(res.changes ?? 0);
+  if (n > 0) setMeta(db, 'migration.unrun_job_duration', `${n} rows corrected at ${new Date().toISOString()}`);
+  return n;
 }
 
 export function getMeta(db, key, fallback = null) {

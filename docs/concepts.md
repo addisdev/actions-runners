@@ -67,8 +67,8 @@ while every other repo looks completely fine.
 That is the single most important fact on this page. It is a silent failure
 with a slow tell, which is why `health.sh` exists and why `health.sh --repair`
 is the response to three separate alert conditions. It is also the difference
-between the runner plists and the fleet's own: the dashboard, autofix and watch
-LaunchAgents all set `KeepAlive` deliberately, because a watchdog that dies
+between the runner plists and the fleet's own: the dashboard and watch
+LaunchAgents both set `KeepAlive` deliberately, because a watchdog that dies
 quietly is worse than no watchdog.
 
 Two dashboard badges name the two ways this shows up:
@@ -134,9 +134,9 @@ level.
 | `unserved` | No runner exists for the repo at all | Register one |
 | `role-unserved` | The repo has runners, but none for a known role such as `ci` or `ui-web` | Register that role with the queued job's labels |
 | `label-mismatch` | The job's `runs-on:` matches no runner's labels | **No** — a copy has the same labels |
-| `runner-down` | Every runner for the repo is offline, dead or draining | No — repair it |
+| `runner-down` | Every runner for the repo is offline, dead or drained by hand, and the host agrees: a runner GitHub lists as offline while the host shows it working (its `Runner.Worker` is up, or a job is in progress on it with its listener up) counts as online, and the disagreement is listed as evidence | No — repair it |
 | `concurrency-block` | An idle runner exists and the run is still not dispatched; a workflow `concurrency:` group is holding it | No |
-| `host-saturation` | No runner is free and the headroom gate is refusing additions | No — it would be refused |
+| `host-saturation` | No runner is free and the headroom gate is refusing additions, or the tiers controller parked the runner until a lane slot frees | No — it would be refused |
 | `repo-capacity` | Every runner for the repo is busy, and there is headroom | **Yes** |
 | `github-delay` | Nothing is wrong here; dispatch is slow | No |
 
@@ -266,8 +266,7 @@ The same conditions, in the order that makes the others meaningless, are the
 the host conditions — the alerting rules and the drift table are deliberately
 the same vocabulary.
 
-See [Alerts and autofix](design/alerts.md) for what happens after an alert
-opens.
+See [Alerts](design/alerts.md) for what happens after an alert opens.
 
 ## Where to go next
 

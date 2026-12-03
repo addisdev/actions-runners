@@ -58,8 +58,19 @@ export const DEFAULTS = {
   // On 2026-10-03, 5,873 of the 7,646 offline re-opens came within an hour of
   // the same runner's previous alert closing.
   offlineDebounceMs: 15 * 60 * 1000,
+  // How long one runner must stay offline before it gets an alert: the verdict's
+  // settle window, inside which a listener usually reconnects. In the week to
+  // 2026-10-20, 234 of 238 per-runner offline alerts closed within 20 minutes,
+  // most within a minute, 199 of them within 5 minutes of the runner coming back
+  // from a drain. Every one notified.
+  offlineSettleMs: 5 * 60 * 1000,
   // How long a runner must have run zero jobs before the unused-runner alert fires.
   unusedRunnerWindowMs: 7 * 24 * 60 * 60 * 1000,
+  // A runner_state row the collector has not refreshed for this long is a runner
+  // that was deregistered: the row keeps its last gh_status ('online') for ever.
+  // Long enough that a collector stall or a rate-limit backoff does not close
+  // and re-sustain every unused alert.
+  runnerSeenWithinMs: 6 * 60 * 60 * 1000,
   // Long-running in-progress runs vs historical p95 baselines (see lib/long-running.js).
   longRunningHistoryDays: LONG_RUNNING_DEFAULTS.historyDays,
   longRunningPercentile: LONG_RUNNING_DEFAULTS.percentile,
@@ -120,6 +131,8 @@ const QUEUE_CAUSE_ALERTS = {
   'host-saturation': { severity: 'warning', title: 'Host is saturated and work is queued' },
   'repo-capacity': { severity: 'warning', title: 'Every runner for this repo is busy' },
   'github-delay': { severity: 'info', title: 'Probable GitHub dispatch delay' },
+  // Held on purpose (lib/night-cap.js); it starts as slots free or at the end.
+  'night-cap': { severity: 'info', title: 'Held by the night cap' },
 };
 
 // The condition, not the instance it was noticed on.
@@ -128,11 +141,6 @@ const QUEUE_CAUSE_ALERTS = {
 // operator dismissing "this workflow is failing" means the workflow, and would
 // be very surprised to be told again by the next commit. Every other rule's key
 // already names its condition, so it is its own scope.
-//
-// bridge.js and autofix/escalate/run.mjs each hold these same three lines for
-// their cooldowns, which found the same problem first. They are separate
-// processes that deliberately import nothing from the dashboard core, so the
-// duplication is the price of that isolation rather than an oversight.
 export function alertScope(alert) {
   return alert.key.startsWith('newfail:')
     ? alert.key.split(':').slice(0, 3).join(':')
@@ -190,7 +198,7 @@ export class Alerts {
   // ---- dismissals --------------------------------------------------------
   //
   // Dismissing decides one thing: whether a condition is allowed to interrupt
-  // someone. It never closes the interval and never reaches autofix.
+  // someone. It never closes the interval.
 
   dismissals() {
     return new Map(this.dismissalRows.all().map((d) => [d.scope, d.dismissed_at]));
@@ -283,7 +291,7 @@ export class Alerts {
     }
 
     const host = snapshot.host ?? {};
-    const superseded = this.offlineFindings(offline, host, add);
+    const superseded = this.offlineFindings(offline, host, add, now);
 
     if (host.diskFreeGb != null) {
       const critical = host.diskFreeGb < c.diskCriticalGb;
@@ -449,7 +457,8 @@ export class Alerts {
           `API rate limit low: ${apiRemaining}/${apiLimit} remaining`,
           'Under 10% of the hourly budget for 10+ minutes. The fast loop polls every repo every ' +
             `${Math.round((snapshot.collector?.fastMs ?? 15000) / 1000)}s; fewer repos or a longer ` +
-            'cadence (FLEET_FAST_MS) would reduce consumption.');
+            'cadence (FLEET_FAST_MS) would reduce consumption. collector.apiUsage in /api/state ' +
+            'says what this daemon spent; the rest of the login\'s spending is elsewhere.');
       }
     }
 
@@ -482,12 +491,13 @@ export class Alerts {
     try {
       const unusedWindowMs = c.unusedRunnerWindowMs ?? 7 * 24 * 60 * 60 * 1000;
       const unusedSince = new Date(now - unusedWindowMs).toISOString();
+      const seenSince = now - (c.runnerSeenWithinMs ?? 6 * 60 * 60 * 1000);
       const unusedRunners = this.db.prepare(`
         SELECT name FROM runner_state
-        WHERE gh_status = 'online' AND name NOT IN (
+        WHERE gh_status = 'online' AND updated_at >= ? AND name NOT IN (
           SELECT DISTINCT runner_name FROM jobs
           WHERE runner_name IS NOT NULL AND started_at >= ?
-        )`).all(unusedSince);
+        )`).all(seenSince, unusedSince);
       for (const r of unusedRunners) {
         const key = `runner:unused:${r.name}`;
         if (this.sustained(key, true, unusedWindowMs * 0.1, now)) {
@@ -530,6 +540,14 @@ export class Alerts {
     // the condition closes exactly when a newer green run appears.
     for (const f of this.newlyFailing(now)) found.set(f.key, f);
 
+    // Checks fleetd runs on its own clock rather than every tick (the weekly
+    // lane-pin check, the nightly dispatcher's report): each hands over a
+    // finished { key, rule, severity, title, body } and stays open while it is
+    // handed over.
+    for (const f of snapshot.periodicAlerts ?? []) {
+      if (f?.key && f.rule && f.title) found.set(f.key, { severity: 'info', body: '', ...f });
+    }
+
     return this.reconcile(found, now, superseded);
   }
 
@@ -545,7 +563,7 @@ export class Alerts {
   // offline is a runner problem again and gets its own alert. Returns the keys
   // of per-runner alerts the host alert replaces, which close at once rather
   // than sitting out a debounce for a condition that is now reported elsewhere.
-  offlineFindings(offline, host, add) {
+  offlineFindings(offline, host, add, now = Date.now()) {
     const c = this.config;
     const threshold = c.offlineHostThreshold ?? DEFAULTS.offlineHostThreshold;
     const hostWide = offline.length >= threshold;
@@ -571,9 +589,18 @@ export class Alerts {
     }
 
     const meta = DRIFT_ALERTS.offline;
+    const settleMs = c.offlineSettleMs ?? DEFAULTS.offlineSettleMs;
     for (const d of offline) {
-      add(`drift:offline:${d.subject}`, 'offline', meta.severity, `${meta.title}: ${d.subject}`,
+      const key = `drift:offline:${d.subject}`;
+      const settled = settleMs <= 0 || this.sustained(`settle:${key}`, true, settleMs, now);
+      if (!settled && !this.open.has(key)) continue;
+      add(key, 'offline', meta.severity, `${meta.title}: ${d.subject}`,
         `${d.detail}${d.hint ? `\n${d.hint}` : ''}`);
+    }
+    for (const key of [...this.pending.keys()]) {
+      if (key.startsWith('settle:drift:offline:') && !offline.some((d) => key === `settle:drift:offline:${d.subject}`)) {
+        this.pending.delete(key);
+      }
     }
     return superseded;
   }

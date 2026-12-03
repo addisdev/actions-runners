@@ -26,6 +26,9 @@ const API = 'https://api.github.com';
 const TRANSIENT_STATUS = new Set([500, 502, 503, 504]);
 const RETRY_BACKOFF_MS = [300, 900];
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+// A run's job list, 100 a page: 10 pages is a 1,000-job matrix, far past any
+// run this fleet has had, and a bound on what one bad answer can cost.
+export const JOB_PAGES_MAX = 10;
 
 // Workflow-run statuses that mean work is still live on GitHub's side. Kept as
 // a set so fleetd can filter consistently and tests can assert without HTTP.
@@ -53,7 +56,7 @@ export function filterActiveRuns(runs) {
 /**
  * Of two copies of one workflow run, the one describing its latest attempt.
  * A re-run keeps the run id, so two pages fetched in one tick can disagree:
- * on jerv-ios PR #181 (2026-10-11) a failed attempt and its in-progress re-run
+ * on jot-ios PR #181 (2026-10-11) a failed attempt and its in-progress re-run
  * were the same id. Higher `run_attempt` wins, then the later `updated_at`;
  * on a tie, `a` (the copy already held).
  *
@@ -108,6 +111,76 @@ export function activeRunQueryPaths(repo, { perPage = 100, maxPages = 5, statuse
   return paths;
 }
 
+const SECONDARY_BACKOFF_MS = 60_000;
+const SECONDARY_BACKOFF_MAX_MS = 15 * 60_000;
+
+/**
+ * When to try GitHub again after a rate-limit response. GitHub's guidance:
+ * honour Retry-After; wait for the reset only when the primary allowance is
+ * spent; otherwise it is the secondary (burst) limit, so wait at least a minute,
+ * longer if it keeps happening. Waiting for the reset on every 429 took the
+ * dashboard off GitHub for up to an hour with 4,995 of 5,000 calls left
+ * (2026-10-14).
+ */
+export function rateLimitBackoffUntil({ now, retryAfterS, remaining, resetAt, strikes = 0 }) {
+  if (Number.isFinite(retryAfterS) && retryAfterS > 0) return now + retryAfterS * 1000;
+  if (remaining === 0 && resetAt > now) return resetAt;
+  return now + Math.min(SECONDARY_BACKOFF_MS * 2 ** strikes, SECONDARY_BACKOFF_MAX_MS);
+}
+
+/**
+ * How long the fast loop should wait, given what is left of the hourly allowance.
+ *
+ * The allowance belongs to the login, not to this daemon: every agent, session
+ * and script on it shares the 5,000. When the account ran out 15 minutes before
+ * each reset (2026-11-02), this loop spent most of those 15 minutes failing and
+ * everything else on the login stalled with it. So it gives way once the
+ * remaining share of the allowance falls well behind the remaining share of the
+ * window. 0 means no opinion: use the normal cadence.
+ */
+//
+// That alone was not enough. With CI busy, every active-run list changes between
+// 15-second polls, so ETags save little and this daemon alone spent 4,600 to
+// 5,400 counted calls an hour (2026-11-12: 3,790 in the 19:00 hour despite 11
+// minutes of backoff, 2,345 of them active-run lists), running the login out
+// twice in a day. Giving way at half the allowance left came too late: by then the
+// sessions and agents on the login had nothing. So it also keeps to its own
+// share (`share` of `limit`, FLEET_GITHUB_SHARE): `ownSpent` is what this daemon
+// spent in the current window (GitHub.window), paced the same way.
+export function budgetCadenceMs({ remaining, limit, resetAt, now = Date.now(), ownSpent, share } = {}) {
+  if (remaining == null || !limit || !resetAt || resetAt <= now) return 0;
+  const windowLeft = Math.min(1, (resetAt - now) / 3_600_000);
+  const pace = (remaining / limit) / windowLeft;
+  let ms = 0;
+  if (pace < 0.25) ms = 120_000;
+  else if (pace < 0.5) ms = 60_000;
+  if (Number.isFinite(ownSpent) && share > 0 && share < 1) {
+    const ownLeft = Math.max(0, 1 - ownSpent / (limit * share));
+    const ownPace = ownLeft / windowLeft;
+    if (ownLeft === 0) ms = Math.max(ms, 120_000);
+    else if (ownPace < 0.5) ms = Math.max(ms, 60_000);
+    else if (ownPace < 1) ms = Math.max(ms, 30_000);
+  }
+  return ms;
+}
+
+/** The endpoint family a request belongs to, for counting what a window spent. */
+export function endpointClass(path) {
+  const p = String(path).replace(/^https:\/\/api\.github\.com/, '').replace(/^\//, '');
+  if (/\/actions\/runners/.test(p)) return 'runners';
+  if (/\/actions\/runs\/\d+\/jobs/.test(p)) return 'run-jobs';
+  if (/\/actions\/runs\/\d+/.test(p)) return 'run';
+  if (/\/actions\/runs\?.*status=/.test(p)) return 'runs-active';
+  if (/\/actions\/runs/.test(p)) return 'runs';
+  if (/\/actions\/jobs\//.test(p)) return 'job';
+  if (/\/check-runs\/\d+\/annotations/.test(p)) return 'annotations';
+  if (/\/(check-runs|status)(\?|$)|\/pulls\/|\/git\/ref\/|\/commits\//.test(p)) return 'checks';
+  if (/\/actions\/workflows|\/contents\//.test(p)) return 'workflows';
+  if (/^user\/repos/.test(p)) return 'roster';
+  if (/billing/.test(p)) return 'billing';
+  return 'other';
+}
+
 export class GitHub {
   constructor({ log }) {
     this.token = null;
@@ -116,11 +189,64 @@ export class GitHub {
     this.cache = new Map();
     this.rate = { remaining: null, limit: null, resetAt: null };
     this.backoffUntil = 0;
+    this.rateStrikes = 0;
     // Counter only. There is deliberately no shared `lastError` field: the fast
     // loop fans out across every repo at once, so a single mutable "last error"
     // is written by whichever request happened to finish last. Errors are thrown
     // and the caller aggregates them per tick.
     this.transientRetries = 0;
+    // By hour of the clock, so "what did this daemon spend" needs no log. A 304
+    // costs nothing, which is why it is counted apart from what does.
+    this.usage = { hour: null, previous: null };
+    // Counted calls in GitHub's current rate window (x-ratelimit-reset), which is
+    // not the clock hour: what budgetCadenceMs paces this daemon's own share by.
+    this.window = { resetAt: null, spent: 0 };
+  }
+
+  countWindow(status) {
+    const resetAt = this.rate.resetAt;
+    if (!resetAt) return;
+    if (this.window.resetAt !== resetAt) this.window = { resetAt, spent: 0 };
+    if (status !== 304) this.window.spent++;
+  }
+
+  count(path, status) {
+    const hour = new Date().toISOString().slice(0, 13);
+    if (this.usage.hour?.at !== hour) {
+      this.usage = { hour: { at: hour, spent: 0, free: 0, byClass: {} }, previous: this.usage.hour };
+    }
+    const u = this.usage.hour;
+    const row = (u.byClass[endpointClass(path)] ??= { spent: 0, free: 0 });
+    if (status === 304) { u.free++; row.free++; } else { u.spent++; row.spent++; }
+  }
+
+  // The ETag cache, for keeping across a restart. A conditional request is free
+  // only while this process remembers the ETag and the body it stands for, so a
+  // restart used to re-download everything once: 531 workflow files plus every
+  // repo's runs, runners and jobs, about 800 counted calls. Four restarts in an
+  // afternoon (2026-11-24, the coordinator move) ran the login out on their own.
+  // A kept entry can never be wrong: GitHub still checks the ETag, and a changed
+  // resource comes back 200 with the new body.
+  exportCache() {
+    const entries = [];
+    for (const [url, etag] of this.etags) {
+      if (this.cache.has(url)) entries.push([url, etag, this.cache.get(url)]);
+    }
+    return { version: 1, savedAt: Date.now(), entries };
+  }
+
+  importCache(saved) {
+    if (saved?.version !== 1 || !Array.isArray(saved.entries)) return 0;
+    let n = 0;
+    for (const e of saved.entries) {
+      if (!Array.isArray(e) || typeof e[0] !== 'string' || typeof e[1] !== 'string') continue;
+      // What this process fetched itself is newer than anything on disk.
+      if (this.etags.has(e[0])) continue;
+      this.etags.set(e[0], e[1]);
+      this.cache.set(e[0], e[2]);
+      n++;
+    }
+    return n;
   }
 
   async resolveToken() {
@@ -156,8 +282,9 @@ export class GitHub {
   // says so. Reporting a one-off blip as a dashboard error just trains people
   // to ignore the error line.
   //
-  // 429 and 403 are deliberately NOT retried: those are rate limiting, they need
-  // backoff on a timescale of minutes, and retrying immediately makes it worse.
+  // 429 and rate-limit 403s are deliberately NOT retried: they need backoff on a
+  // timescale of minutes (rateLimitBackoffUntil), and retrying immediately makes
+  // it worse.
   async get(path, { etag = true, attempts = 3 } = {}) {
     if (Date.now() < this.backoffUntil) {
       throw Object.assign(
@@ -193,6 +320,7 @@ export class GitHub {
         continue;
       }
 
+      this.count(path, res.status);
       const remaining = res.headers.get('x-ratelimit-remaining');
       if (remaining !== null) {
         this.rate = {
@@ -200,9 +328,11 @@ export class GitHub {
           limit: Number(res.headers.get('x-ratelimit-limit')),
           resetAt: Number(res.headers.get('x-ratelimit-reset')) * 1000,
         };
+        this.countWindow(res.status);
       }
 
       if (res.status === 304) {
+        this.rateStrikes = 0;
         return { data: this.cache.get(url), notModified: true, status: 304 };
       }
 
@@ -213,17 +343,26 @@ export class GitHub {
         throw new Error(`${path}: 401 unauthorized (token dropped, will re-resolve)`);
       }
 
-      if (res.status === 429 || (res.status === 403 && this.rate.remaining === 0)) {
-        const retryAfter = Number(res.headers.get('retry-after'));
-        const resetAt = this.rate.resetAt ?? 0;
-        this.backoffUntil = Number.isFinite(retryAfter) && retryAfter > 0
-          ? Date.now() + retryAfter * 1000
-          : Math.max(Date.now() + 60_000, resetAt);
+      if (res.status === 429 || res.status === 403) {
         const body = await res.text().catch(() => '');
-        throw Object.assign(
-          new Error(`${path}: ${res.status} rate limited; backing off until ${new Date(this.backoffUntil).toISOString()} ${body.slice(0, 120)}`),
-          { status: res.status, rateLimited: true, resetAt: this.backoffUntil }
-        );
+        const retryAfterS = Number(res.headers.get('retry-after'));
+        const limited = res.status === 429 || this.rate.remaining === 0
+          || Number.isFinite(retryAfterS) && retryAfterS > 0
+          || /secondary rate limit/i.test(body);
+        if (!limited) {
+          throw Object.assign(new Error(`${path}: ${res.status} ${body.slice(0, 200)}`), { status: res.status });
+        }
+        this.backoffUntil = rateLimitBackoffUntil({
+          now: Date.now(),
+          retryAfterS,
+          remaining: this.rate.remaining,
+          resetAt: this.rate.resetAt ?? 0,
+          strikes: this.rateStrikes,
+        });
+        if (this.rate.remaining !== 0) this.rateStrikes++;
+        const message = `${path}: ${res.status} rate limited (${this.rate.remaining ?? '?'} of ${this.rate.limit ?? '?'} left); backing off until ${new Date(this.backoffUntil).toISOString()} ${body.slice(0, 120)}`;
+        this.log?.(`WARN github: ${message}`);
+        throw Object.assign(new Error(message), { status: res.status, rateLimited: true, resetAt: this.backoffUntil });
       }
 
       if (TRANSIENT_STATUS.has(res.status)) {
@@ -238,6 +377,7 @@ export class GitHub {
         throw Object.assign(new Error(`${path}: ${res.status} ${body.slice(0, 200)}`), { status: res.status });
       }
 
+      this.rateStrikes = 0;
       const data = await res.json();
       const newEtag = res.headers.get('etag');
       if (etag && newEtag) {
@@ -268,6 +408,7 @@ export class GitHub {
       body: body ? JSON.stringify(body) : undefined,
       signal: AbortSignal.timeout(20000),
     });
+    this.count(path, res.status);
     const text = await res.text().catch(() => '');
     if (!res.ok) {
       const err = new Error(`${res.status} ${text.slice(0, 300)}`);
@@ -321,14 +462,38 @@ export class GitHub {
     // Job lists change while a run is active, but GitHub changes their ETag with
     // the representation. A 304 therefore means the cached body is still the
     // current answer and saves the fleet's largest source of fast-loop calls.
-    const { data } = await this.get(`repos/${repo}/actions/runs/${runId}/jobs`);
-    return data?.jobs ?? [];
+    //
+    // 100 a page and every page. GitHub's default page is 30, and this used to
+    // ask for one: a wide run (an agents kit change is about 47 jobs) was stored
+    // cut off at 30, so its repo's job-hours undercounted (CI speed plan S3).
+    // A run of up to 100 jobs is still one call, and each page keeps its own ETag.
+    const base = `repos/${repo}/actions/runs/${runId}/jobs?per_page=100`;
+    const { data } = await this.get(base);
+    const jobs = [...(data?.jobs ?? [])];
+    const total = Number(data?.total_count) || 0;
+    for (let page = 2; jobs.length < total && page <= JOB_PAGES_MAX; page++) {
+      const { data: more } = await this.get(`${base}&page=${page}`);
+      const list = more?.jobs ?? [];
+      if (!list.length) break;
+      jobs.push(...list);
+    }
+    return jobs;
   }
 
-  // One run by id, for a run the fast loop lost sight of (lib/settle.js).
+  // One run by id, for a run the fast loop lost sight of (lib/settle.js) and for
+  // held jobs asking whether their run ended (lib/run-status.js). The hooks ask
+  // for as long as a job is held, so an unchanged answer has to be a free 304.
   async run(repo, runId) {
-    const { data } = await this.get(`repos/${repo}/actions/runs/${runId}`, { etag: false });
+    const { data } = await this.get(`repos/${repo}/actions/runs/${runId}`);
     return data;
+  }
+
+  // A PR's label names, for held jobs asking whether they are a priority PR's
+  // (lib/priority.js). Asked at most twice a minute per PR, and an unchanged
+  // answer is a free 304.
+  async issueLabels(repo, number) {
+    const { data } = await this.get(`repos/${repo}/issues/${number}/labels?per_page=100`);
+    return Array.isArray(data) ? data.map((l) => l?.name).filter((n) => typeof n === 'string') : [];
   }
 
   // One job by id. Uncached: it is asked once, about a job whose row stopped

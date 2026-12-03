@@ -25,9 +25,12 @@ without `--repair` — have no `--apply` because there is nothing to guard.
 | `status.sh` | Every runner, its status, and what the fleet costs idle | read-only |
 | `health.sh` | launchd + GitHub state per runner; `--repair` restarts dead services | read-only without `--repair` |
 | `healthctl.sh` | Install a LaunchAgent that runs `health.sh --repair` on a timer | n/a — subcommands |
+| `cleanupctl.sh` | Install a LaunchAgent that runs `cleanup.sh --apply --auto` every 15 minutes | n/a — subcommands |
 | `runs.sh` | What is building across every repo, and on which machine | read-only |
-| `cleanup.sh` | Erase idle CI simulators; prune stale DerivedData, dead simulators, old `_diag`, superseded runner versions | **yes** |
+| `cleanup.sh` | Erase idle CI simulators and AVDs (keeping runners' snapshot AVDs), stop orphaned CI emulators; prune stale DerivedData, dead simulators, old `_diag`, superseded runner versions | **yes** |
 | `preflight.sh` | Check a host against what the workflows assume | read-only, installs nothing |
+| `scripts/nightly-dispatch.sh` | Start each nightly suite with `gh workflow run` in its slot (00:30–04:00 Eastern) from `nightly-dispatch.tsv`; `--plan`, `--check`, `--dry-run`, `--install` | no — `--dry-run` and `--check` dispatch nothing |
+| `scripts/test-nightly-dispatch.sh` | Shell tests for the nightly dispatcher | a stand-in `gh` and a temporary folder |
 | `scripts/deregister.sh` | Remove one named runner completely | **yes** |
 | `scripts/drain-runner.sh` | Stop a runner gracefully, or resume it | no — every state it writes is reversible |
 | `scripts/restart-runner.sh` | Restart one runner service by directory name | no |
@@ -36,20 +39,29 @@ without `--repair` — have no `--apply` because there is nothing to guard.
 | `scripts/ephemeral-runner.sh` | One job in a fresh directory, then delete it | **yes** |
 | `scripts/reap-ephemeral.sh` | Remove ephemeral directories a crash left behind | **yes** |
 | `scripts/install-hooks.sh` | Point every runner at the job hooks | **yes** |
+| `scripts/bootstrap-host.sh` | Build a new runner host to a peer's toolchain (Brewfile, Xcode and SDK copies, runtimes, caches, `fleet.env`) | **yes** |
+| `scripts/bootstrap-host-root.sh` | The root half of a new host: Xcode licence, power, Spotlight, Rosetta, tailscaled (the owner runs it with sudo) | **yes** |
+| `scripts/host-manifest.sh` | Every version a job can see, as sorted lines; `--diff <peer>` is the parity test | read-only |
+| `scripts/handoff-label.sh` | Add or remove the hand-off routing label on one host's runners | **yes** |
+| `scripts/test-bootstrap.sh` | Shell tests for `bootstrap-host.sh` and `host-manifest.sh --compare` | a temporary folder |
+| `scripts/install-ps-shim.sh` | Put `shims/ps` first on the runners' PATH so the runner's orphan scan stops spawning `ps` per process | **yes** (one symlink; `--remove`) |
 | `scripts/release-check.sh` | Fail if anything host-specific reached a tracked file | read-only except `--install-hook` |
 | `scripts/check-docs.sh` | Verify the docs are internally consistent | read-only |
 | `scripts/test-drain.sh` | Shell tests for drain and resume | runs against a temporary fleet |
 | `scripts/test-ephemeral.sh` | Shell tests for the ephemeral reaper | runs against a temporary fleet |
 | `scripts/test-cleanup.sh` | Shell tests for disk cleanup | runs against a temporary fleet |
 | `scripts/test-health.sh` | Shell tests for `health.sh` | runs against a temporary fleet |
+| `scripts/test-ps-shim.sh` | Shell tests for `shims/ps` and its installer | a temporary PATH directory |
 | `scripts/test-preflight-tools.sh` | Shell tests for the CLI-tool checks | stub PATH and a temporary database |
+| `scripts/xcode-label.sh` | The rule for `xcode-*` labels: `check`, `version`, `facts`; sourced by `register.sh` and `join-host.sh` | read-only |
+| `scripts/test-xcode-label.sh` | Shell tests for the `xcode-*` label rule and `register.sh`'s refusal | a stand-in `xcodebuild` and a temporary fleet |
 | `scripts/infer-checks.py` | Work out which preflight checks this fleet needs | read-only |
 | `scripts/check-tools.sh` | Check the CLI tools in `scripts/cli-tools.txt` on the runners' PATH | read-only |
 | `dashboard/fleetctl.sh` | Install, run, inspect, back up and restore the dashboard daemon | n/a — subcommands |
 | `dashboard/agentctl.sh` | Install, run and inspect the fleet agent on an agent Mac | n/a — subcommands |
+| `dashboard/bin/fleet.mjs` | The `fleet` command line for `/api/v1`, built from the daemon's OpenAPI document | reads; actions preview first and need `--yes` |
 | `install.sh` | One-command setup for coordinator or agent role | n/a — runs preflight then fleetctl/agentctl |
 | `dashboard/watch/watchctl.sh` | Install, run and inspect the watchdog | n/a — subcommands |
-| `dashboard/autofix/autofixctl.sh` | Install, run and inspect the auto-remediation bridge | `dryrun` subcommand |
 
 ## Fleet management
 
@@ -71,17 +83,28 @@ Examples:
 ./register.sh owner/project-web ci playwright
 ```
 
-It parses no flags. The repository is the first positional argument; every
-argument after it is an extra label. Multiple labels are passed to `config.sh`
-as a single comma-separated `--labels` value (`ci,playwright`).
+It parses one flag, `--force-xcode-label` (below). The repository is the first
+positional argument; every other argument after it is an extra label. Multiple
+labels are passed to `config.sh` as a single comma-separated `--labels` value
+(`ci,playwright`).
 
 | Variable | Effect |
 |---|---|
 | `RUNNER_INSTANCE` | Which instance this is. `1` (the default) keeps the bare directory name; anything else appends `-<n>`, so instance 2 of `app-ios` lives in `app-ios-2`. |
 | `FLEET_ROOT` | Where runners are registered. Defaults to the script's own directory, so a clone somewhere else registers into itself rather than silently building a second fleet. |
 | `RUNNER_TOKEN` | A registration token supplied by the caller instead of being minted with `gh`. See the SSH note in [Get started](../getting-started.md). |
+| `FLEET_RUNNER_DEVELOPER_DIR` | An Xcode for this runner other than the host's selected one, e.g. `/Applications/Xcode-26.6.app/Contents/Developer`. Written to the runner's `.env` as `DEVELOPER_DIR`, so every job on it builds with that Xcode, and its `xcode-*` label is checked against it. |
 
 What it refuses to do:
+
+- **It will not register a label that names an Xcode its jobs would not get.**
+  `xcode-<major>` and `xcode-<major>.<minor>` must match `xcodebuild -version`
+  under the runner's `DEVELOPER_DIR` (`FLEET_RUNNER_DEVELOPER_DIR`) or, without
+  one, the host's `xcode-select -p`: `xcode-27` matches any 27.x, `xcode-26.6`
+  only 26.6.x. Other labels are not checked. The check runs before anything is
+  downloaded or created, and the message names the label that would be true.
+  `--force-xcode-label` registers anyway, with a warning. The rule is
+  [`scripts/xcode-label.sh`](#scriptsxcode-labelsh).
 
 - **It will not register on top of an existing runner.** If the target
   directory already has a `.runner` file it exits and prints the commands to
@@ -101,6 +124,26 @@ are inert: both hooks exit immediately unless `FLEET_ADMIT_MODE` is set in
 When `gh` cannot authenticate locally, the post-registration status check is
 skipped rather than reported as a failure — `svc.sh install` and `svc.sh start`
 are the real evidence that it worked.
+
+### `scripts/xcode-label.sh`
+
+The one rule for runner labels that name an Xcode, shared by `register.sh`
+(refuses a wrong label), `scripts/join-host.sh` (checks `FLEET_HOST_LABELS`) and
+the fleet's daily re-check (fleetd and the agent run `facts`).
+
+```bash
+scripts/xcode-label.sh check [--developer-dir DIR] ci,xcode-27   # exit 1 and one line per wrong label
+scripts/xcode-label.sh version [--developer-dir DIR]             # e.g. 27.2
+scripts/xcode-label.sh facts [--root FLEET_ROOT]                 # selected Xcode, and runners with their own DEVELOPER_DIR
+```
+
+A label names the Xcode a job **gets**: the runner's `DEVELOPER_DIR` if its
+`.env` sets one, else the selected Xcode. There is no label for "installed but
+not selected": a runner that should build with a second Xcode gets it in its
+`.env` (`FLEET_RUNNER_DEVELOPER_DIR` at registration) and that Xcode's label.
+A host where `xcodebuild` does not answer has no Xcode, so every `xcode-*`
+label there is wrong. `scripts/xcode-label-cases.tsv` is the case table the
+shell and JavaScript copies of the rule are both tested against.
 
 ### `status.sh`
 
@@ -184,6 +227,13 @@ What it refuses to do:
   `register.sh` are untouched.
 - **It will not revive drained runners.** Repair behaviour is delegated entirely
   to `health.sh --repair`, which skips any runner with a `.drain` file.
+- **It will not stop a runner that is running a job.** `health.sh --repair`
+  checks for a `Runner.Worker` under the runner's directory before every stop,
+  whatever GitHub says. GitHub lists live runners offline, busy ones too, for a
+  whole host at a time (nightly near 03:00 UTC); a sweep that sees
+  `FLEET_HEALTH_MASS_OFFLINE` or more such runners restarts none of them, and a
+  runner restarted for "offline" is left `FLEET_HEALTH_RESTART_COOLDOWN_S` to
+  reconnect before it can be restarted again.
 
 Logs default to `logs/fleet-health-repair.log` under `FLEET_ROOT`. The wrapper
 resolves `gh` once at install time into the plist's `PATH`, because launchd gets
@@ -255,6 +305,15 @@ Source: [`cleanup.sh`](https://github.com/addisdev/actions-runners/blob/main/cle
 | `FLEET_CLEANUP_SIM_MAX_GB` | 3 | Erase a runner's `ci-` simulator past this size |
 | `FLEET_CLEANUP_SIM_PRESSURE_GB` | 1 | ...and past this under pressure |
 | `FLEET_CLEANUP_FULL_EVERY_S` | 86400 | `--auto` runs a full pass at least this often |
+| `FLEET_CLEANUP_AVD_KEEP_DAYS` | 14 | Keep a runner's snapshot AVD until this long without a boot |
+| `FLEET_CLEANUP_AVD_KEEP_GB` | 30 | Snapshot AVDs in all; over it, least recently used snapshots go |
+| `FLEET_CLEANUP_EMU_ORPHAN_MIN_S` | 300 | Age at which an unowned CI emulator is stopped |
+| `FLEET_CLEANUP_SIM_STRAY_S` | 21600 | Age at which an unused booted simulator is shut down |
+| `FLEET_CLEANUP_DEVICE_IDLE_DAYS` | 3 | Untouched this long, a runner's snapshot AVD is wiped and any other shut-down simulator erased |
+| `FLEET_CLEANUP_DEVICE_KEEP` | `fleet* gf-*-own wear-shots-* dzh-* r4-*` | Simulator and AVD names never touched |
+| `FLEET_CLEANUP_SIM_ERASE_MIN_MB` | 256 | An idle simulator smaller than this is left alone |
+| `FLEET_CLEANUP_GRADLE_CREATED_DAYS` | (unset) | Gradle's retention for transform outputs, by an init.d script |
+| `FLEET_CLEANUP_SIM_CRASH_KEEP_DAYS` | 3 | Age at which Apple simulator daemon crash reports are deleted |
 
 Host-wide steps, only while no job is building: DerivedData directories older
 than 7 days, simulators whose runtime is no longer installed, and stale
@@ -269,6 +328,34 @@ deleted. Under pressure, idle runners' Playwright browsers in
 `_work/_tool/ms-playwright` are removed; the next job that needs them downloads
 them again.
 
+Runners' Android emulators, first of the deleting steps. A plain
+`ci-<runner>` (or `shots-<runner>`) AVD, which android-emulator-runner recreates
+every job, goes once its runner is idle and it is 30 minutes untouched. A
+snapshot AVD, `ci-<runner>-a<api>-<target>-<profile>` (the launch kit's
+`emulator_snapshot`), is kept while its runner exists and has booted it in the
+last `FLEET_CLEANUP_AVD_KEEP_DAYS`: deleting it would make that runner's next
+job boot three times instead of once. One untouched for
+`FLEET_CLEANUP_DEVICE_IDLE_DAYS` is wiped instead: its qcow2 overlays and
+snapshot go and the AVD stays, so the next job boots it clean (about 35 s on
+ultra, 2026-11-30) and saves a new snapshot. Below the admission floor every
+idle one is wiped before anything else. Over `FLEET_CLEANUP_AVD_KEEP_GB`, idle
+runners' snapshots (`snapshots/`, not the AVD) go least recently used first. A
+building runner's AVD, one an emulator has open or that has a
+`hardware-qemu.ini.lock`, and one written in the last 30 minutes are never
+touched.
+
+Every other simulator (Xcode's default set, a session's own, a per-runner
+`duo-<runner>`), once shut down and untouched for
+`FLEET_CLEANUP_DEVICE_IDLE_DAYS`, is erased with `simctl erase`, never deleted,
+unless `FLEET_CLEANUP_DEVICE_KEEP` names it, Load Warden or the Fleet Runner
+registry lists it, a runner named in it is building, or it holds less than
+`FLEET_CLEANUP_SIM_ERASE_MIN_MB`.
+
+Every tick, even a quiet `--auto` one: a CI emulator (`-avd ci-…`/`shots-…`)
+whose parent is launchd, older than `FLEET_CLEANUP_EMU_ORPHAN_MIN_S`, whose
+runner runs no job (no `Runner.Worker` under its directory) or no longer exists
+is stopped as `hooks/emulator-control.sh` does it.
+
 Always: runner `_diag` logs older than 14 days and runner versions older than
 the linked one (a self-update leaves the previous pair behind). It prints free
 disk before and after.
@@ -282,9 +369,12 @@ What it refuses to do:
 - **Nothing host-wide while any runner is building.** Deleting DerivedData out
   from under a live `xcodebuild` produces a failure that looks like a code
   problem and is not reproducible afterwards.
-- **It never touches a simulator outside CI.** Only devices named `ci-…` are
-  erased, only while shut down, and never runs `simctl shutdown all` or kills
-  `CoreSimulatorService`. `simctl delete unavailable` removes only devices
+- **It never touches a simulator outside CI.** Only devices named `ci-…` or
+  `agent-shots-…` are erased or deleted, only while shut down, never one Load
+  Warden or the Fleet Runner registry lists (if either does not answer, none
+  is), and never runs `simctl shutdown all` or kills `CoreSimulatorService`.
+  The default device set (`iPhone 17`, `Apple TV`, …), the lab's `fleet-…`
+  devices and anything a person named are left alone. `simctl delete unavailable` removes only devices
   whose runtime is already gone.
 - **It never touches a runner's checkouts or build caches in `_work`.** Wiping
   them makes every job re-clone and recompile from cold. The one exception is
@@ -293,6 +383,35 @@ What it refuses to do:
 Dry run is the default because the build host is usually somebody's laptop too,
 and everything above is shared with their interactive Xcode.
 
+
+### `cleanupctl.sh`
+
+Installs the LaunchAgent that runs `cleanup.sh --apply --auto` every
+`FLEET_CLEANUP_INTERVAL` seconds (900), so the disk is reclaimed before the
+admission floor holds the fleet.
+Source: [`cleanupctl.sh`](https://github.com/addisdev/actions-runners/blob/main/cleanupctl.sh).
+
+```bash
+./cleanupctl.sh install     # write the LaunchAgent and load it
+./cleanupctl.sh status      # is it loaded, and what did the last run say
+./cleanupctl.sh logs [n]    # tail the cleanup log (default 60 lines)
+./cleanupctl.sh restart
+./cleanupctl.sh uninstall
+./cleanupctl.sh run         # one cleanup.sh --apply --auto in the foreground
+```
+
+| Subcommand | What it does |
+|---|---|
+| `install` | Write `<FLEET_LABEL_PREFIX>.runner-cleanup.plist`, bootstrap it into `gui/<uid>`, and report status. |
+| `uninstall` | Boot the agent out and delete the plist. |
+| `start` / `stop` | Bootstrap or boot out the agent. |
+| `restart` | Boot out, bootstrap, and report status. |
+| `status` | **The default.** launchd state and run count, interval, pressure line, last run's free-disk lines. |
+| `logs [n]` | Tail the cleanup log. Default 60 lines. |
+| `run` | One `cleanup.sh --apply --auto` in the foreground with the agent's PATH. |
+
+The plist has no `RunAtLoad`; the first tick comes one interval after login.
+`cleanup.sh` keeps its own lock, so ticks never overlap.
 ### `preflight.sh`
 
 Checks a prospective runner host against what the fleet's workflows actually
@@ -353,6 +472,36 @@ one primary resolver, and five successful resolutions of `codeload.github.com` �
 are there because a VPN alongside the LAN makes DNS a race, and the resulting
 job failure names no cause and points at GitHub rather than at the network.
 
+### `scripts/nightly-dispatch.sh`
+
+GitHub can fire an account's `schedule:` crons hours late: on this fleet every
+scheduled job from 2026-11-17 to 11-30 was created between 08:00 and 17:00
+Eastern, so the "nightly" suites ran on the day's heavy lane. This starts them
+from the host instead, each in its own slot, and leaves the crons alone.
+
+```console
+$ cp nightly-dispatch.example.tsv nightly-dispatch.tsv   # then list your own
+$ scripts/nightly-dispatch.sh --check     # gh can read each workflow and branch; dispatches nothing
+$ scripts/nightly-dispatch.sh --plan      # tonight's slots and what each did
+$ scripts/nightly-dispatch.sh --install   # LaunchAgent com.addisdev.nightly-dispatch, every 10 minutes
+```
+
+A manifest line is `<HH:MM Eastern> <heavy|light> <owner/repo> <workflow file>
+<ref> [idle hours]`. Each run dispatches the entries whose slot has come and that
+have not been handled tonight, at most `FLEET_NIGHTLY_MAX_HEAVY` (3) heavy ones,
+and nothing after `FLEET_NIGHTLY_CUTOFF` (06:00 Eastern); a slot that passed
+while the host was away is logged `missed`. A dispatch runs every lane, so the
+script applies the kit's idle rule first: a branch whose head has not moved in
+the entry's idle hours (default 26; `0` always runs) is `skipped-idle`. A
+refused dispatch is retried on the next two ticks. Every decision is a line in
+`dashboard/logs/nightly-dispatch.ndjson`; fleetd reads it with the manifest
+(`GET /api/nightly`) and opens a `nightly-dispatch` alert for an entry with no
+record 45 minutes after its slot, one that failed or was missed, and a dispatch
+whose run has not started two hours later. Each workflow must have a
+`workflow_dispatch` trigger. `gh` runs as the host's user, so its login must be
+readable from a LaunchAgent (a `hosts.yml` token is; a keychain one may not be
+over ssh).
+
 ## Runner lifecycle
 
 ### `scripts/join-host.sh`
@@ -367,13 +516,91 @@ Source: [`scripts/join-host.sh`](https://github.com/addisdev/actions-runners/blo
 
 ```bash
 scripts/join-host.sh                                  # check everything, change nothing
-scripts/join-host.sh --apply --only peertest,radiator # pilot a few repos
+scripts/join-host.sh --apply --only peer-api,widget-web # pilot a few repos
 scripts/join-host.sh --apply --install-tools          # also brew-install what is missing
 ```
 
 `--install-tools` installs the missing tools that have a Homebrew formula
 (gh, jq, node, openjdk@21, and from `cli-tools.txt` shellcheck, deno). Tools
 macOS ships, such as make, are reported with their own fix instead.
+
+### `scripts/bootstrap-host.sh`
+
+Builds a new runner host to the same toolchain as a peer that already runs the
+fleet's jobs, before its first runner registers: `examples/Brewfile.ci`, every
+`/Applications/Xcode*.app` the peer has (copied over ssh into a temp folder,
+then renamed into place; no Apple ID), the Metal toolchain for each, the peer's
+simulator runtimes, the Android SDK and the warm Playwright cache, Gradle's
+worker and idle-daemon limits, PyYAML for both pythons, Colima as a small
+build-only VM, and `fleet.env` from `examples/fleet.env.build-box` with the
+peer's labels, lanes and Xcode version copied in (never over an existing one).
+Each step says when its result is already there. Dry run unless `--apply`.
+The root half is `scripts/bootstrap-host-root.sh`. Afterwards
+`scripts/host-manifest.sh --diff <peer>` must show hardware lines only.
+Source: [`scripts/bootstrap-host.sh`](https://github.com/addisdev/actions-runners/blob/main/scripts/bootstrap-host.sh).
+
+```bash
+scripts/bootstrap-host.sh --peer old-mac                       # what it would do
+scripts/bootstrap-host.sh --peer old-mac --apply --only xcode  # the long copy first
+scripts/bootstrap-host.sh --peer old-mac --coordinator http://old-mac:7878 --apply
+```
+
+### `scripts/bootstrap-host-root.sh`
+
+The settings only an administrator can change on a new runner host, run by its
+owner with sudo: the Xcode licence and first launch for every Xcode, never
+sleep and restart after a power cut, Spotlight off on every volume (indexing
+runner work trees has starved a host), Rosetta, and tailscaled as a system
+daemon. It never touches FileVault, auto-login, sharing or accounts. Dry run
+unless `--apply`; safe to run again once Xcode has been copied.
+Source: [`scripts/bootstrap-host-root.sh`](https://github.com/addisdev/actions-runners/blob/main/scripts/bootstrap-host-root.sh).
+
+```bash
+sudo scripts/bootstrap-host-root.sh            # what it would change
+sudo scripts/bootstrap-host-root.sh --apply
+```
+
+### `scripts/host-manifest.sh`
+
+Prints every version a job on this Mac can see, one sorted `key value` line
+each: macOS, every Xcode build and its Metal toolchain, simulator runtimes, the
+Brewfile's formulae, node, both pythons and PyYAML, Java, Android SDK packages,
+Gradle limits, Playwright browser builds, the runner version and the fleet's
+`FLEET_XCODE_VERSION`. `hw.*` lines (cores, memory, disk) may differ between
+hosts; any other difference is a parity gap, fixed in the bootstrap, not by
+hand. `--diff` runs it on a peer over ssh and exits 1 on a gap.
+Source: [`scripts/host-manifest.sh`](https://github.com/addisdev/actions-runners/blob/main/scripts/host-manifest.sh).
+
+```bash
+scripts/host-manifest.sh                  # this host
+scripts/host-manifest.sh --diff old-mac   # parity with a peer
+scripts/host-manifest.sh --compare a.txt b.txt
+```
+
+### `scripts/handoff-label.sh`
+
+Adds the hand-off routing label (`handoff`) to one host's runners, or removes
+it, through GitHub's runner labels API, with no re-registration. Jobs that hand
+files to each other through the host's `~/ci-artifacts` (a stitch or report
+merge reading what earlier jobs kept) ask for this label, so with two runner
+hosts the whole hand-off still lands on one disk; `mirror-runners.sh` drops the
+label when another host copies the runners (`FLEET_HOST_ONLY_LABELS`). Label the
+runners before merging a workflow that asks for it. Serial calls; stops under
+an API budget floor. Dry run unless `--apply`.
+Source: [`scripts/handoff-label.sh`](https://github.com/addisdev/actions-runners/blob/main/scripts/handoff-label.sh).
+
+```bash
+scripts/handoff-label.sh --host old-mac --repos owner/app,owner/site
+scripts/handoff-label.sh --host old-mac --repos owner/app --apply
+scripts/handoff-label.sh --host old-mac --repos owner/app --remove --apply
+```
+
+### `scripts/test-bootstrap.sh`
+
+Shell tests for the `fleet-env` step of `bootstrap-host.sh` (values copied from
+the peer verbatim, its own identity kept, never overwriting a `fleet.env`) and
+`host-manifest.sh --compare`. No ssh, no Homebrew: a temporary folder.
+Source: [`scripts/test-bootstrap.sh`](https://github.com/addisdev/actions-runners/blob/main/scripts/test-bootstrap.sh).
 
 ### `scripts/mirror-runners.sh`
 
@@ -388,7 +615,7 @@ Source: [`scripts/mirror-runners.sh`](https://github.com/addisdev/actions-runner
 
 ```bash
 scripts/mirror-runners.sh                    # the plan
-scripts/mirror-runners.sh --apply --only peertest
+scripts/mirror-runners.sh --apply --only peer-api
 while read -r repo; do printf '%s %s\n' "$repo" "$(gh api -X POST repos/$repo/actions/runners/registration-token --jq .token)"; done < repos.txt \
   | ssh build-mac-2 'cd ~/actions-runners && scripts/mirror-runners.sh --apply --tokens-from -'
 ```
@@ -665,9 +892,12 @@ crash cannot leave the host muted indefinitely.
 When `FLEET_SIMULATOR_CLEANUP=1`, runners named in
 `FLEET_SIMULATOR_RUNNERS` also acquire a simulator lease. The first overlapping
 job records every already-booted device as a baseline. After the final job ends,
-only devices absent from that baseline are shut down. A detached guardian
-releases the lease and performs the same cleanup if `Runner.Worker` exits
-without reaching the completion hook.
+only devices absent from that baseline are shut down, and never one a live
+host process outside the device still names (`xcodebuild -destination id=…`,
+`simctl`, a test driver): a runner outside `FLEET_SIMULATOR_RUNNERS` takes no
+lease but may be mid-test on its own simulator. A detached guardian releases the
+lease and performs the same cleanup if `Runner.Worker` exits without reaching
+the completion hook.
 
 Nothing in the fleet throttles execution — there is no scheduler, every
 registered runner listens independently, and if 27 of them are offered work in
@@ -736,10 +966,26 @@ Source: [`hooks/audio-control.sh`](https://github.com/addisdev/actions-runners/b
 
 Internal helper used by both job hooks when simulator cleanup is enabled. It
 records the devices booted before the first overlapping selected job, then
-shuts down only newly booted devices after the final selected job ends. Each
+shuts down only newly booted devices that no host process names after the
+final selected job ends. Each
 lease has a detached `Runner.Worker` guardian, so cancellation and abrupt worker
 failure follow the same cleanup path.
 Source: [`hooks/simulator-control.sh`](https://github.com/addisdev/actions-runners/blob/main/hooks/simulator-control.sh).
+
+### `hooks/emulator-control.sh`
+
+Internal helper used by the job-completed hook (`complete`) and sourced by
+`cleanup.sh`. It stops an Android emulator the job left running on its
+runner's own AVD (`ci-<runner>…`, `shots-<runner>…`) the way a quick-boot
+snapshot survives: the console's `adb emu kill`, then SIGTERM, then SIGKILL; a
+save-capable boot that needed SIGKILL has its snapshot removed, since it may
+have been mid-save. Night QA's `fleet-explore-*` and any other AVD are never
+touched. `FLEET_EMULATOR_CLEANUP=0` turns the hook path off.
+Source: [`hooks/emulator-control.sh`](https://github.com/addisdev/actions-runners/blob/main/hooks/emulator-control.sh).
+
+```bash
+hooks/tests/emulator.sh   # stand-in emulators, fake adb; no real emulator is touched
+```
 
 ### `hooks/shm-reap.sh`
 
@@ -754,6 +1000,69 @@ Source: [`hooks/shm-reap.sh`](https://github.com/addisdev/actions-runners/blob/m
 
 ```bash
 hooks/tests/shm.sh   # fake ipcs/ipcrm; no real segment is touched
+```
+
+### `hooks/ci-artifacts-prune.sh`
+
+Prunes `~/ci-artifacts`, where self-hosted jobs keep their screenshots, reports
+and test bundles instead of uploading them to GitHub
+(`~/ci-artifacts/<repo>/<run_id>-<run_attempt>/`, viewed at the dashboard's
+[`/artifacts/`](../remote-access.md#ci-artifacts)). Removes an entry directly
+under a repo's folder that is older than `FLEET_CI_ARTIFACTS_KEEP_MIN` minutes
+(1440, one day) unless anything inside it was written in the last
+`FLEET_CI_ARTIFACTS_FRESH_MIN` (60). It never follows a symlink. The
+job-completed hook runs it detached with `--apply --if-due` (at most every
+`FLEET_CI_ARTIFACTS_EVERY_S`, 600 s, host-wide); `cleanup.sh` reports the
+folder's size and prunes it on `--apply`. Dry run without `--apply`.
+`FLEET_CI_ARTIFACTS_PRUNE=0` turns the hook's run off.
+Source: [`hooks/ci-artifacts-prune.sh`](https://github.com/addisdev/actions-runners/blob/main/hooks/ci-artifacts-prune.sh).
+
+```bash
+bash hooks/ci-artifacts-prune.sh            # what it would remove
+bash hooks/ci-artifacts-prune.sh --apply    # remove it
+hooks/tests/ci-artifacts.sh                 # against a throwaway ~/ci-artifacts
+```
+
+### `hooks/ci-artifacts-push.sh`
+
+On a runner host that is not the coordinator, copies the finished job's run
+folder (`~/ci-artifacts/<repo>/<run_id>-<run_attempt>/`) to the coordinator,
+whose `/artifacts/` viewer and PR gallery links serve only its own disk. Off
+unless `FLEET_CI_ARTIFACTS_PUSH_TO` is set (`host:path` or an absolute path).
+The job-completed hook starts it detached; plain `rsync -a`, three tries, one
+log line per push in `logs/ci-artifacts-push.log`, and it never fails the job.
+It is not a hand-off between jobs: a push may land after the next job started,
+so those jobs share a host through the `handoff` label instead.
+Source: [`hooks/ci-artifacts-push.sh`](https://github.com/addisdev/actions-runners/blob/main/hooks/ci-artifacts-push.sh).
+
+```bash
+bash hooks/ci-artifacts-push.sh --dry-run    # with the job's GITHUB_* variables set
+hooks/tests/ci-artifacts-push.sh             # against a local destination folder
+```
+
+### `hooks/work-trim.sh`
+
+Gives a runner's disk back when its job ends. The job-completed hook runs it
+last, on the job's own workspace (`$RUNNER_WORKSPACE`, `_work/<repo>/`):
+
+- the checkout's ignored and untracked files (`build/`, `node_modules`, test
+  output), which actions/checkout's `git clean -ffdx` deletes at the next
+  job's start anyway. Tracked files and `.git` stay.
+- the warm caches beside the checkout (everything there that is not a git
+  checkout), when usable disk is under `FLEET_CLEANUP_PRESSURE_GB` (the
+  admission floor + 20) or one is unused for `FLEET_CLEANUP_RUNNER_CACHE_DAYS`.
+  `FLEET_WORK_TRIM_KEEP` spares named caches from the pressure rule.
+
+Everything is renamed into `.work-trash/` at the fleet root and deleted by a
+detached `work-trim.sh empty`, so the hook takes a second or two. It never
+touches `_work/_temp`, `_tool`, `_actions` or another runner's work, and logs
+each job's block to `logs/work-trim.log` (one line also goes to the job log).
+`cleanup.sh` runs the same trims over idle runners. `FLEET_WORK_TRIM=0` turns
+the hook's part off.
+Source: [`hooks/work-trim.sh`](https://github.com/addisdev/actions-runners/blob/main/hooks/work-trim.sh).
+
+```bash
+hooks/tests/work-trim.sh   # a throwaway fleet root with a real git checkout
 ```
 
 ### `hooks/job-completed.sh`
@@ -772,7 +1081,9 @@ booted before the selected jobs began.
 
 It also handles drain, and does so **before** the admission-mode check, because
 a drain has nothing to do with admission and must work on a fleet that never
-turned admission on. It identifies the runner's directory from
+turned admission on. It starts the `~/ci-artifacts` prune
+([`hooks/ci-artifacts-prune.sh`](#hooksci-artifacts-prunesh)) the same way,
+detached. It identifies the runner's directory from
 `RUNNER_WORKSPACE` (falling back to `GITHUB_WORKSPACE` for older runner
 versions), and if a `.drain-stop` flag is there it launches
 `scripts/drain-stop-when-idle.sh` detached and returns immediately.
@@ -862,11 +1173,10 @@ Four checks, and it exits non-zero if any fails:
 4. Example workflows target `self-hosted` and pin actions to a full SHA.
 
 A short list of files are named as deliberate exceptions to check 2 — the
-sourced hook libraries (`hooks/common.sh`, `hooks/free-disk.sh`), the hook test
-helpers under `hooks/tests/` and `autofix/escalate/run.mjs` — because each is
-sourced or spawned by something else rather than run by a person. They are
-listed individually rather than matched by a pattern, so that adding one is a
-decision somebody makes in a diff.
+sourced hook libraries (`hooks/common.sh`, `hooks/free-disk.sh`) and the hook
+test helpers under `hooks/tests/` — because each is sourced by something else
+rather than run by a person. They are listed individually rather than matched by
+a pattern, so that adding one is a decision somebody makes in a diff.
 
 There is deliberately no check that every script named on this page exists,
 because this page names `teardown.sh`, which was removed and is described here
@@ -912,6 +1222,26 @@ room to spare, that only idle, shut-down, over-size `ci-` devices are erased,
 that a building or slot-holding runner keeps its simulator and browsers, that
 host-wide steps wait for an idle fleet, that a dry run deletes nothing, and
 that two runs never overlap. Exits non-zero if any test fails.
+
+### `scripts/install-ps-shim.sh`
+
+Stops the GitHub runner's orphan scan from pinning a core when a job finishes. At
+"Complete job" the runner checks every process that started during the job for its
+`RUNNER_TRACKING_ID`; macOS has no `/proc`, so it spawns `ps e -p <pid> -o command` once per
+process — hundreds per job on a busy host (ultra 2026-10-22: 81,867 spawns over 400 jobs, a
+p90 of 143 s per job, zero orphans ever killed). The scan cannot be switched off from a
+workflow. `shims/ps` answers exactly that call with exit 1 (the runner's own "could not read"
+path) and passes every other `ps` call to `/bin/ps`; this links it into the runners' first
+PATH directory, which takes effect on the next spawn with no restart. `FLEET_PS_SHIM=off`
+restores the scan for one shell or job.
+
+Source: [`scripts/install-ps-shim.sh`](https://github.com/addisdev/actions-runners/blob/main/scripts/install-ps-shim.sh).
+
+```bash
+scripts/install-ps-shim.sh                  # show what would change
+scripts/install-ps-shim.sh --apply          # link it
+scripts/install-ps-shim.sh --remove --apply # unlink it
+```
 
 ### `scripts/runner-path.sh`
 
@@ -1029,9 +1359,11 @@ Source: [`dashboard/fleetctl.sh`](https://github.com/addisdev/actions-runners/bl
 | `pair` | Create a single-use five-minute pairing code for a remote browser without exposing the master token. |
 | `devices` | List paired browser devices and their last-seen times. |
 | `revoke <key-or-name>` | Revoke one paired browser token. |
-| `remote status` | Show bind mode, reachable URLs, Tailscale Serve state, and firewall state. |
+| `remote status` | Show bind mode, reachable URLs, the public MCP URL, Tailscale Serve state, and firewall state. |
 | `remote lan on\|off` | Enable or disable LAN binding and restart the daemon when running. |
 | `remote tailscale on\|off` | Configure or reset Tailscale Serve for the dashboard. |
+| `remote funnel on\|off` | Publish only the MCP listener on Tailscale Funnel port 8443, and set `FLEET_PUBLIC_PORT`/`FLEET_PUBLIC_URL`. See [Chat tools](../remote-access.md#chat-tools-claudeai-chatgpt). |
+| `remote cloudflare on <hostname>\|off` | The same through a Cloudflare Tunnel: create or reuse the `fleet-mcp` tunnel, route the hostname, and run it as a LaunchAgent. `off` stops it and keeps the tunnel. |
 | `backup` | Write a consistent SQLite backup with `sqlite3 .backup`. Safe while the daemon is running. |
 | `restore <path>` | Replace the live database from an explicit backup path. **Refuses while the daemon is running.** |
 
@@ -1113,6 +1445,22 @@ Source: [`dashboard/host-token.mjs`](https://github.com/addisdev/actions-runners
 node dashboard/host-token.mjs <stable-host-id>
 ```
 
+### `dashboard/bin/fleet.mjs`
+
+The `fleet` command line: `/api/v1` from a shell, in one file with no
+dependencies. Its commands are read from the daemon's
+`/api/v1/openapi.json` on each run, one per route. `FLEET_URL` and
+`FLEET_TOKEN` say where and as whom. See
+[API Reference](../api.md#command-line-fleet).
+Source: [`dashboard/bin/fleet.mjs`](https://github.com/addisdev/actions-runners/blob/main/dashboard/bin/fleet.mjs).
+
+```bash
+fleet status
+fleet why acme/comet-web
+fleet wait acme/comet-web --pr 96 --timeout 30m
+fleet run runner.drain --name build-host-comet-web-2 --yes
+```
+
 ### `dashboard/scripts/migrate-sqlite-to-pg.mjs`
 
 One-shot migration that streams every SQLite table into PostgreSQL as a
@@ -1158,9 +1506,9 @@ Source: [`dashboard/scripts/settle-stale-jobs.mjs`](https://github.com/addisdev/
 
 ```bash
 cd dashboard
-ssh runner-host "/usr/bin/sqlite3 -json ~/actions-runners/dashboard/fleet.db \"$(node scripts/settle-stale-jobs.mjs query)\"" > stale.json
+ssh ultra "/usr/bin/sqlite3 -json ~/actions-runners/dashboard/fleet.db \"$(node scripts/settle-stale-jobs.mjs query)\"" > stale.json
 node scripts/settle-stale-jobs.mjs fetch --in stale.json --out fetched.ndjson
-node scripts/settle-stale-jobs.mjs sql --in fetched.ndjson | ssh runner-host /usr/bin/sqlite3 ~/actions-runners/dashboard/fleet.db
+node scripts/settle-stale-jobs.mjs sql --in fetched.ndjson | ssh ultra /usr/bin/sqlite3 ~/actions-runners/dashboard/fleet.db
 ```
 
 ### `dashboard/scripts/mirror-plan.mjs`
@@ -1180,12 +1528,26 @@ node dashboard/scripts/mirror-plan.mjs --coordinator http://coordinator-mac:7878
 Writes one `/api/glance` payload per scenario in
 `dashboard/test/fixtures/scenarios.js` into
 `cockpit/Sources/CockpitCore/Fixtures/`, so the macOS cockpit is tested against
-exactly what the daemon produces for each recorded incident. `--check` exits
+exactly what the daemon produces for each recorded incident. It also writes
+`Fixtures/v1/`, a set of `/api/v1` answers made by the route handler. `--check` exits
 non-zero when any fixture is out of date; CI runs it.
 Source: [`dashboard/scripts/make-glance-fixtures.mjs`](https://github.com/addisdev/actions-runners/blob/main/dashboard/scripts/make-glance-fixtures.mjs).
 
 ```bash
 node dashboard/scripts/make-glance-fixtures.mjs
+```
+
+### `dashboard/scripts/make-skill.mjs`
+
+Fills the generated blocks of `cockpit/skills/fleet-cockpit/SKILL.md` (the
+table of ways in, the order to ask in, the verdict table and the rules) from
+`dashboard/lib/guide.js`. The MCP server's `instructions` come from the same
+functions. The prose between the blocks is edited by hand. `--check` exits
+non-zero when the skill is out of date; CI runs it.
+Source: [`dashboard/scripts/make-skill.mjs`](https://github.com/addisdev/actions-runners/blob/main/dashboard/scripts/make-skill.mjs).
+
+```bash
+node dashboard/scripts/make-skill.mjs
 ```
 
 ### `scripts/host-sentinel.sh`
@@ -1203,14 +1565,6 @@ Source: [`scripts/host-sentinel.sh`](https://github.com/addisdev/actions-runners
 Tests for `host-sentinel.sh` with a scripted probe and delivery: announce after
 the threshold, once; announce recovery, once; retry an undelivered message.
 Source: [`scripts/test-sentinel.sh`](https://github.com/addisdev/actions-runners/blob/main/scripts/test-sentinel.sh).
-
-### `dashboard/autofix/fix.sh`
-
-The allowlisted entry point used by the remediation bridge to launch a cloud
-agent for a failed run and open a fix pull request. An empty
-`AUTOFIX_FIX_REPOS` disables it. `--login` establishes the Cursor credential
-and `--verify` checks it without launching a fix.
-Source: [`dashboard/autofix/fix.sh`](https://github.com/addisdev/actions-runners/blob/main/dashboard/autofix/fix.sh).
 
 ### `install.sh`
 
@@ -1257,110 +1611,10 @@ Set `WATCH_NOTIFY=1` in `fleet.env` before `install` to show local macOS
 notifications for sustained `FLEET_PROBLEM`/`FLEET_UNREACHABLE` transitions and
 their recovery. Logging remains enabled regardless.
 
-### `dashboard/autofix/autofixctl.sh`
-
-Installs, runs and inspects the auto-remediation bridge.
-Source: [`dashboard/autofix/autofixctl.sh`](https://github.com/addisdev/actions-runners/blob/main/dashboard/autofix/autofixctl.sh).
-
-| Subcommand | What it does |
-|---|---|
-| `install` | Write the LaunchAgent plist, load it, and report status. |
-| `uninstall` | Unload the agent and delete the plist. |
-| `start` / `stop` | Load or unload the agent. |
-| `restart` | Unload, load, and report status. |
-| `status` | **The default.** launchd state, plus the bridge's `/status`: whether it is in dry-run mode, how many alerts it is tracking, and which have exhausted their attempts and need a human. |
-| `logs [n]` | Tail the bridge log. Default 60 lines. |
-| `run` | Run `bridge.js` in the foreground. |
-| `dryrun` | Run `bridge.js` in the foreground with `AUTOFIX_DRY_RUN=1` — it decides but never acts. |
-| `ping` | POST an empty alert to the bridge, as if one had fired. |
-| `wire` | Point `fleetd`'s alert webhook at this bridge, preserving anything else already in `alerts.config.json`, then tell you to restart the dashboard. |
-
-`AUTOFIX_PORT` defaults to `7879`; the bridge is given `FLEET_URL` pointing at
-`127.0.0.1:$FLEET_PORT`. It resolves a stable `node` path for the same reason
-`watchctl.sh` does.
-
-`install` also copies the auto-remediation settings out of `fleet.env` and into
-the plist's `EnvironmentVariables` — the rerun, fix, and escalation tuning
-variables listed in [configuration](../configuration.md), and only those with a
-value. This matters more than it looks: launchd gives a LaunchAgent no part of
-the installing shell's environment, so a variable set in `fleet.env` and not
-named in that list is simply absent at runtime. Changing any of them means
-re-running `install`, not `restart` — `restart` reloads the existing plist and
-so reuses the environment captured the last time it was written.
-
-### `dashboard/autofix/fleet-action.sh`
-
-The only way the auto-remediation bridge can act on the fleet.
-Source: [`dashboard/autofix/fleet-action.sh`](https://github.com/addisdev/actions-runners/blob/main/dashboard/autofix/fleet-action.sh).
-
-```bash
-./fleet-action.sh <action-id> ['{"json":"args"}']
-```
-
-The bridge decides *when* to act; this decides *what may ever be acted on*. Those
-are separate files on purpose — the complete set of things an unattended process
-can do to the fleet should be one short list you can read in a few seconds, not
-something reconstructed by following control flow through a daemon. It also keeps
-the control token out of the daemon holding an open socket.
-
-The allowlist is `fleet.health`, `fleet.healthRepair`, `fleet.status`,
-`fleet.preflight`, `fleet.cleanupPreview`, `runner.restart` and `run.rerun`. Each
-is read-only or idempotent and reversible.
-
-What it refuses to do:
-
-- **Anything not on the list**, matched exactly — no globbing and no prefix
-  matching, because a prefix rule accepting `fleet.cleanup` would accept
-  `fleet.cleanupApply`. It exits 77 and tells the caller to report the alert to
-  an operator rather than work around it.
-- `fleet.cleanupApply`, `runner.register` and `runner.deregister` are absent
-  deliberately; adding one is a decision, not a config tweak.
-- `run.cancel` is absent for a subtler reason: cancelling looks harmless, but the
-  fleet's analytics treat a cancelled run as unmeasurable, so anything cancelling
-  automatically would quietly corrupt the duration percentiles it is judged by.
-
-The request body is built here rather than accepted from the caller, so the
-arguments can never override the action field that just passed the allowlist
-check.
-
-### `dashboard/autofix/escalate.sh`
-
-The only way the bridge can ask an agent about an alert.
-Source: [`dashboard/autofix/escalate.sh`](https://github.com/addisdev/actions-runners/blob/main/dashboard/autofix/escalate.sh).
-
-```bash
-./escalate.sh '<alert-json>'
-./escalate.sh --login    # sign in with an existing Cursor account
-./escalate.sh --verify   # check the credential actually works
-```
-
-Escalatable rules are `newly-failing`, `stuck-queue`, `label-mismatch`, `orphan`
-and `no-listener`. What qualifies a rule is that answering it requires *reading*
-something — a workflow file, an annotation, a percentile — rather than running
-something; if the answer is a known shell command it belongs in
-`fleet-action.sh`'s allowlist instead.
-
-What it refuses to do:
-
-- **It refuses `launchd-dead`, `launchd-missing` and `offline`.** Those have a
-  deterministic repair that autofix owns, and escalating one would pay a model to
-  narrate a fix that is already running, racing the repair it describes.
-- **It refuses any other rule not on the escalatable list**, and it parses the
-  alert JSON to find the rule rather than pattern-matching, so a rule name
-  appearing inside a workflow title cannot smuggle an alert past the allowlist.
-- **It refuses a world-readable credential file** rather than quietly using it.
-- **It refuses to run with no credential at all**, printing both ways to create
-  one.
-
-`--verify` exists because of how this path failed before: the key was present,
-the daemon looked installed, and every run died on authentication for four days
-before anyone noticed there had been no diagnoses. It reports the credential
-source and warns when a stored login is within 14 days of expiry.
-
 ## See also
 
 - [Configuration](../configuration.md) — every variable these scripts read
 - [Operations](../operations.md) — when to run which of them
 - [Admission control and autoscaling](../admission-and-scaling.md) — what the
   hooks are for
-- [HTTP API](../api.md) — the actions `fleet-action.sh` calls
+- [HTTP API](../api.md) — the endpoints and actions behind the dashboard

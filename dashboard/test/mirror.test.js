@@ -12,7 +12,7 @@ const SIM = ['*-ios', '*-ios-*', '*-tvos', '*-tvos-*'];
 
 describe('planMirror', () => {
   test('copies one runner per distinct label set, not per repo', () => {
-    // On runner-host aliquant-web is ci, ui-web, ui-web, ci. Copying instance 1
+    // On runner-host quant-web is ci, ui-web, ui-web, ci. Copying instance 1
     // only would leave every ui-web job queued for the old host.
     const plan = planMirror({
       runners: [r('web', 'web', ['ci'], 1), r('web-2', 'web', ['ui-web'], 2),
@@ -25,13 +25,48 @@ describe('planMirror', () => {
   });
 
   test('a runner with no extra labels is copied with none', () => {
-    const plan = planMirror({ runners: [r('radiator', 'radiator', [])], hostLabels: [] });
+    const plan = planMirror({ runners: [r('widget-web', 'widget-web', [])], hostLabels: [] });
     assert.deepEqual(plan.register.map((x) => x.labels), [[]]);
+  });
+
+  test('a host-only label is dropped from the copy, not a reason to skip', () => {
+    // The hand-off host's runners carry `handoff`; a joining host gets the
+    // same runners without it, so hand-off jobs keep landing on one disk.
+    const plan = planMirror({
+      runners: [r('web', 'web', ['ci', 'handoff'], 1), r('web-2', 'web', ['ui-web', 'handoff'], 2)],
+      hostLabels: ['ci', 'ui-web'],
+    });
+    assert.deepEqual(plan.register.map((x) => [x.dir, x.labels]), [['web', ['ci']], ['web-2', ['ui-web']]]);
+    assert.equal(plan.skipped.length, 0);
+  });
+
+  test('a set that differs only by the host-only label is copied once', () => {
+    const plan = planMirror({
+      runners: [r('web', 'web', ['ci', 'handoff'], 1), r('web-2', 'web', ['ci'], 2)],
+      hostLabels: ['ci'],
+    });
+    assert.deepEqual(plan.register.map((x) => [x.dir, x.labels]), [['web', ['ci']]]);
+  });
+
+  test('a host that advertises the host-only label copies it (it is taking the route over)', () => {
+    const plan = planMirror({
+      runners: [r('web', 'web', ['ci', 'handoff'])],
+      hostLabels: ['ci', 'handoff'],
+    });
+    assert.deepEqual(plan.register.map((x) => x.labels), [['ci', 'handoff']]);
+  });
+
+  test('hostOnlyLabels is configurable, and empty restores the plain skip', () => {
+    const runners = [r('web', 'web', ['ci', 'route-a'])];
+    assert.deepEqual(planMirror({ runners, hostLabels: ['ci'], hostOnlyLabels: ['route-a'] })
+      .register.map((x) => x.labels), [['ci']]);
+    assert.deepEqual(planMirror({ runners, hostLabels: ['ci'], hostOnlyLabels: [] })
+      .skipped.map((x) => x.reason), ['host lacks label route-a']);
   });
 
   test('a label the host does not advertise is a skip with the reason', () => {
     const plan = planMirror({
-      runners: [r('backend', 'backend', ['postgres']), r('map', 'homelab-map', ['hmap'])],
+      runners: [r('backend', 'backend', ['postgres']), r('map', 'map-web', ['hmap'])],
       hostLabels: ['ci'],
     });
     assert.equal(plan.register.length, 0);
@@ -87,8 +122,8 @@ describe('helpers', () => {
     assert.deepEqual(extraLabels(['self-hosted', { name: 'macOS' }, 'ARM64', { name: 'ci' }, 'ui-web']), ['ci', 'ui-web']);
   });
   test('globMatch handles * and escapes the rest', () => {
-    assert.ok(globMatch('*-ios-*', 'jerv-ios-2'));
-    assert.ok(!globMatch('*-ios', 'jerv-ios-2'));
+    assert.ok(globMatch('*-ios-*', 'jot-ios-2'));
+    assert.ok(!globMatch('*-ios', 'jot-ios-2'));
     assert.ok(!globMatch('a.b', 'axb'));
   });
 });

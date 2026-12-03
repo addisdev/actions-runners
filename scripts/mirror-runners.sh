@@ -4,7 +4,7 @@
 #
 #   scripts/mirror-runners.sh                      # show the plan
 #   scripts/mirror-runners.sh --apply              # register what the plan lists
-#   scripts/mirror-runners.sh --apply --only peertest,radiator   # a pilot
+#   scripts/mirror-runners.sh --apply --only peer-api,widget-web   # a pilot
 #   ... | scripts/mirror-runners.sh --apply --tokens-from -     # tokens minted elsewhere
 #
 # The plan is dashboard/lib/mirror.js: one runner per distinct label set the
@@ -27,7 +27,7 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 [ -f "$HERE/fleet.env" ] && . "$HERE/fleet.env"
 ROOT="${FLEET_ROOT:-$HERE}"
 export FLEET_HOST_LABELS="${FLEET_HOST_LABELS:-}" FLEET_SIMULATOR_RUNNERS="${FLEET_SIMULATOR_RUNNERS:-}" \
-  FLEET_MIRROR_SKIP_REPOS="${FLEET_MIRROR_SKIP_REPOS:-}"
+  FLEET_MIRROR_SKIP_REPOS="${FLEET_MIRROR_SKIP_REPOS:-}" FLEET_HOST_ONLY_LABELS="${FLEET_HOST_ONLY_LABELS-handoff}"
 
 APPLY=0
 ONLY=""

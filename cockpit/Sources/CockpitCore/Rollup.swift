@@ -20,8 +20,10 @@ public struct CheckSet: Identifiable, Sendable, Equatable {
     public var state: State
     /// This commit's own result for these checks is stale: the PR's branch
     /// moved to another commit after they ran and has since come back, so a
-    /// new run is due (taylab-launch-kit PR #79, 2026-10-03).
+    /// new run is due (site-web PR #79, 2026-10-03).
     public var superseded: [RunRow] = []
+    /// GitHub's reason a finished-looking set is still pending ("settling: …").
+    public var why: String? = nil
 
     public var label: String {
         let repoShort = repo.split(separator: "/").last.map(String.init) ?? repo
@@ -122,7 +124,7 @@ public enum Rollup {
 
     /// A PR's checks are its HEAD commit's checks. Until the head has a run
     /// this is nil (still waiting), never an older commit's result: on
-    /// taylab-launch-kit PR #79 a wait read "red" from a commit the branch had
+    /// site-web PR #79 a wait read "red" from a commit the branch had
     /// been force-pushed off. Without a known head (an older daemon), the
     /// commit with the newest run stands in for it.
     public static func find(_ g: Glance, repo: String, pr: Int? = nil, sha: String? = nil, branch: String? = nil) -> CheckSet? {
@@ -203,12 +205,25 @@ public enum Waiter {
         if infra.contains(verdict.id) {
             return .pointless("\(verdict.title): \(verdict.sentence ?? "")")
         }
-        if let blocked = verdict.open.first(where: { $0.id == "account-blocked" && $0.blocking == true }) {
-            return .pointless("\(blocked.title): jobs are refused before they reach a runner")
-        }
         let repoMatch: (String) -> Bool = { $0 == t.repo || $0.hasSuffix("/" + t.repo) }
+        // An account block stops a wait only on a repo GitHub is refusing. The
+        // fleet's self-hosted runners and public repos go on through it
+        // (2026-10-24: hosted petcam-* jobs refused, while the kits' self-hosted
+        // PR runs were only queued on a busy host and the wait gave up on them).
+        let short = t.repo.split(separator: "/").last.map { String($0).lowercased() } ?? t.repo.lowercased()
+        let blocked = verdict.open.first(where: { $0.id == "account-blocked" && $0.blocking == true })
+        if let blocked, blocked.refusedRepos.contains(where: {
+            ($0.split(separator: "/").last.map { String($0).lowercased() } ?? $0.lowercased()) == short
+        }) {
+            return .pointless("\(blocked.title): \(short)'s jobs are refused before they reach a runner")
+        }
         if let stuck = (set?.queued ?? g.queue.filter { repoMatch($0.repo) })
             .first(where: { $0.neverStarts }) {
+            // This repo's own run queued for a GitHub-hosted runner while the
+            // account is refused: that is the block, about to reach it too.
+            if let blocked, stuck.cause == "github-hosted" {
+                return .pointless("\(blocked.title): \(stuck.workflow ?? "a check") is queued for a GitHub-hosted runner, which the account is refusing")
+            }
             return .pointless("\(stuck.workflow ?? "a check") is queued with cause \(stuck.cause ?? "?") — it will not start on its own. \(stuck.recommended ?? "")")
         }
         if let dead = g.runners.first(where: { repoMatch($0.repo ?? "") && ($0.state == .dead || $0.state == .offline) }),

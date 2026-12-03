@@ -22,6 +22,10 @@
 !README.md
 !*.sh
 
+# shims/ps (why: see the file). The one file, not the folder.
+!shims/
+!shims/ps
+
 # GitHub Actions CI and community files. All paths inside .github/ are listed
 # explicitly — a catch-all !.github/**/* would also un-ignore any secrets or
 # workflow outputs that landed there accidentally.
@@ -51,6 +55,7 @@
 # grouping. The example is tracked; the real file is not, because everything in
 # it is specific to one machine or one account.
 !fleet.env.example
+!nightly-dispatch.example.tsv
 
 # The documentation site's build config and its pinned dependencies.
 !mkdocs.yml
@@ -64,6 +69,8 @@
 # The CLI tools preflight.sh and join-host.sh check. Named, not `!scripts/*.txt`:
 # a token list piped to mirror-runners.sh --tokens-from must never be tracked.
 !scripts/cli-tools.txt
+# The case table the xcode-* label rule's shell and JavaScript tests share.
+!scripts/xcode-label-cases.tsv
 
 # Runner job hooks, referenced from each runner's .env. Same directory-first
 # rule as above. The admission state these write — .admission/, holding one slot
@@ -96,6 +103,9 @@
 !dashboard/lib/*.js
 !dashboard/scripts/
 !dashboard/scripts/*.mjs
+# The `fleet` command line (package.json bin).
+!dashboard/bin/
+!dashboard/bin/*.mjs
 !dashboard/public/*.js
 !dashboard/public/*.css
 !dashboard/public/*.html
@@ -125,43 +135,12 @@
 dashboard/alerts.config.json
 dashboard/.fleet-agent-tokens.json
 dashboard/.fleet-device-tokens.json
+dashboard/.fleet-oauth-clients.json
 dashboard/.fleet-agent-command-results.json
 dashboard/.fleet-agent-command-results.json.tmp-*
 # The web-push signing key (lib/push.js). A private key, mode 0600, and it was
 # un-ignored by the rule above until this line existed.
 dashboard/.fleet-vapid.json
-
-# The auto-remediation bridge. Source in, runtime state out: state.json holds
-# per-alert attempt counts, runs/ holds agent transcripts, and repos/ holds
-# scratch clones — none of which belong in this repo. They fall through to the
-# `*` above by not being un-ignored here, which is why there is no *.json rule.
-!dashboard/autofix/
-!dashboard/autofix/*.js
-!dashboard/autofix/*.sh
-!dashboard/autofix/*.md
-
-# Escalation, the one part of this tree with a dependency. Its source and its
-# lock file are tracked — the lock especially, because an unattended daemon
-# resolving a floating version at install time is how it breaks on a Tuesday.
-# node_modules is not un-ignored here, so it keeps falling through to the `*`
-# above, and so does the Cursor API key: with a deny-by-default list, a
-# credential is excluded because nothing ever allowed it, not because someone
-# remembered to name it.
-!dashboard/autofix/escalate/
-!dashboard/autofix/escalate/*.mjs
-!dashboard/autofix/escalate/package.json
-!dashboard/autofix/escalate/package-lock.json
-
-# Cloud-agent fixes, same shape as escalation above and tracked for the same
-# reasons. Worth stating why this block has to exist at all: fix.sh matches the
-# `!dashboard/autofix/*.sh` rule and so appeared in git status straight away,
-# while everything under fix/ did not, because `*` stops git descending into a
-# directory that was never un-ignored. The wrapper looked tracked, the agent it
-# wraps was not, and only `git check-ignore` said so.
-!dashboard/autofix/fix/
-!dashboard/autofix/fix/*.mjs
-!dashboard/autofix/fix/package.json
-!dashboard/autofix/fix/package-lock.json
 
 # The watchdog. Un-ignoring the directory is what makes the difference here:
 # without it `*` kept git from ever descending, so the `!*.sh` rule at the top
@@ -183,6 +162,9 @@ dashboard/.fleet-vapid.json
 !docs/reference/*.md
 !docs/cockpit/
 !docs/cockpit/*.md
+# Runbooks for the agent sessions that operate the fleet (one topic each).
+!docs/claude/
+!docs/claude/*.md
 
 # The site's stylesheet and its rendered images. docs/img/ is output — every
 # file in it is produced by `npm run assets`, `npm run shoot` or `npm run
@@ -233,6 +215,8 @@ site/
 !examples/fleet.env.federated-coordinator
 !examples/fleet.env.federated-agent
 !examples/fleet.env.second-host
+!examples/fleet.env.build-box
+!examples/Brewfile.ci
 
 # Fleet Cockpit, the macOS menu bar client (cockpit/). Source, tests, bundled
 # fixtures and the XcodeGen spec. The generated .xcodeproj, SwiftPM's .build,
@@ -248,6 +232,8 @@ site/
 !cockpit/App/project.yml
 !cockpit/App/Signing.xcconfig
 !cockpit/App/Local.xcconfig.example
+!cockpit/App/Icon/
+!cockpit/App/Icon/*.swift
 !cockpit/App/FleetCockpit/
 !cockpit/App/FleetCockpit/**
 !cockpit/App/FleetCockpitWidgets/

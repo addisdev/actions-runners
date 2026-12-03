@@ -57,13 +57,33 @@ once a day otherwise:
   `ci-<runner> …` simulator is erased while shut down once it passes
   `FLEET_CLEANUP_SIM_MAX_GB` (3 GB, or 1 GB under pressure); no other simulator
   is touched. Under pressure, idle runners' Playwright browsers go too.
+- **Anything under a runner's `_work`** (its work tree, warm caches, leftover
+  self-update, Playwright browsers) is asked about again just before it goes,
+  because the busy list is read once at the start of a pass that takes
+  minutes. A runner is left alone if admission was holding its job when the
+  pass began, if a `Runner.Worker` is running from its directory, or if a live
+  admission slot or waiter names it. The question and the renames into the
+  trash happen holding the admission mutex, so with `FLEET_ADMIT_MODE=enforce`
+  no job is admitted in between; sizes and deletes come after. Skipped runners
+  are logged as `skipped <runner>: <why>`.
 
 A weekly run is not enough. On runner-host free disk swung by 20–40 GB within a
 day while a weekly run reclaimed 1–2 GB, and it refused to run whenever any job
 was building. When the disk does reach the admission floor, every job is held,
 so the fleet is idle and the next 15-minute run can take everything it needs.
 
-See `examples/launchd-cleanup.plist` for a ready-to-install template. For
+Install the timer with `./cleanupctl.sh install` (`join-host.sh --apply` does
+it on a new host). It writes `<FLEET_LABEL_PREFIX>.runner-cleanup` with the
+runners' job PATH, bootstraps it into the `gui/<uid>` domain, and logs to
+`~/Library/Logs/runner-cleanup.log`; `./cleanupctl.sh status` shows the last
+run. Like the runners, it starts at login, so a host without automatic login
+gets it back when someone logs in.
+
+With one repository mirrored on several hosts, GitHub lists every host's
+runners for it. `cleanup.sh` counts only the busy runners that live on this
+host, so one host's jobs never hold another host's cleanup.
+
+`examples/launchd-cleanup.plist` is a hand-install template. For
 health repair without `healthctl.sh`, `examples/launchd-health.plist` is a
 manual fallback — prefer `./healthctl.sh install` on production hosts.
 
@@ -115,7 +135,18 @@ What it cleans:
 - DerivedData older than 7 days (keyed on mtime, so actively used projects are
   never candidates)
 - Unavailable simulators (`xcrun simctl delete unavailable`)
+- CI simulators (`ci-<runner> …`, `agent-shots-<runner>`) shut down and
+  untouched for `FLEET_CLEANUP_SIM_STALE_HOURS` (24), unless Load Warden or the
+  Fleet Runner registry lists them; a dry run prints each with its size and a
+  summary line of what it deletes, erases and keeps
 - Runner `_diag` logs older than 14 days
+- Each idle runner's warm build caches beside its checkout
+  (`_work/<repo>/DerivedData-*`, `spm-*`, `.build-cache-*`) with nothing
+  written in `FLEET_CLEANUP_RUNNER_CACHE_DAYS` (7); under disk pressure, all of
+  them. Never a building runner's, never under the runner's own `_work/_*`,
+  never a git checkout.
+- The Spotlight marker `_work/.metadata_never_index` for any runner missing it
+  (`register.sh` writes it for every new runner)
 - Playwright browser cache sizes (reported every run)
 - Stale Playwright `__dirlock` files older than 6 hours (skipped while an
   install is in flight)

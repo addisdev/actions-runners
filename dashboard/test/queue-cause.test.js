@@ -198,6 +198,19 @@ describe('label-mismatch', () => {
     assert.equal(r.actionEligible, true);
   });
 
+  test('a signing job on a repo with no signing runner is role-unserved', () => {
+    const run = makeActiveRun({ repo: 'testowner/app-ios' });
+    const runner = makeRunner({ labels: ['self-hosted', 'macos', 'arm64', 'homelake'], extraLabels: ['homelake'] });
+    const r = classifyQueueCause({
+      run,
+      runners: [runner],
+      capacity: goodCapacity,
+      runLabels: ['self-hosted', 'macOS', 'apple-release'],
+    });
+    assert.equal(r.cause, CAUSES.ROLE_UNSERVED);
+    assert.ok(r.evidence.some((e) => /No apple-release runner/.test(e)));
+  });
+
   test('job needs label that no runner carries', () => {
     const run = makeActiveRun({ repo: 'testowner/app-ios' });
     const runner = makeRunner({ labels: ['self-hosted', 'macos', 'arm64'] });
@@ -475,5 +488,69 @@ describe('lint findings are matched per run', () => {
       active: [ciRun({ jobs: [] })], runners: [tvRunner], capacity: goodCapacity, api: {}, collector: {},
     }, new Set([TV]));
     assert.equal(out.get(4242).cause, CAUSES.LABEL_MISMATCH);
+  });
+});
+
+// 2026-10-16: one repo's `ci` runner on the primary was parked by the tiers
+// controller while its `release` runner on the Mini sat idle and online. The
+// release runner cannot take a `ci` job, but the classifier counted it, so
+// every parked run read "an idle runner exists, GitHub is holding this run"
+// (concurrency-block), and the tiers controller, which ignores such runs,
+// never released a runner for them.
+describe('only runners that can take the job count', () => {
+  const longAgo = new Date(Date.now() - 20 * 60_000).toISOString();
+  const run = () => makeActiveRun({ repo: 'testowner/app-ios', createdAt: longAgo, startedAt: longAgo });
+  const ciRunner = (over = {}) => makeRunner({ name: 'host-app-ios-2', labels: ['self-hosted', 'macos', 'arm64', 'ci'], ...over });
+  const releaseRunner = makeRunner({ name: 'mini-app-ios-release', labels: ['self-hosted', 'macos', 'arm64', 'release'] });
+  const runLabels = ['self-hosted', 'macOS', 'ci'];
+
+  // 2026-10-20: a parked runner's queued runs read "runner-down: will not start
+  // on its own", so the checks API called waiting on them pointless and the
+  // verdict sent people to repair a runner the controller was about to resume.
+  test('a parked ci runner with an idle release runner online is a wait for a slot, not concurrency-block', () => {
+    const r = classifyQueueCause({
+      run: run(),
+      runners: [ciRunner({ drainState: 'drained', drainBy: 'tiers', ghStatus: 'offline' }), releaseRunner],
+      capacity: goodCapacity,
+      runLabels,
+    });
+    assert.equal(r.cause, CAUSES.HOST_SATURATION);
+    assert.match(r.evidence.join(' '), /parked until a host slot frees/);
+    assert.match(r.recommended, /Nothing to do/);
+  });
+
+  test('a runner drained by hand is still runner-down', () => {
+    const r = classifyQueueCause({
+      run: run(),
+      runners: [ciRunner({ drainState: 'drained', drainBy: null, ghStatus: 'offline' }), releaseRunner],
+      capacity: goodCapacity,
+      runLabels,
+    });
+    assert.equal(r.cause, CAUSES.RUNNER_DOWN);
+  });
+
+  test('a tiers drain on a switched-off host is still runner-down', () => {
+    const r = classifyQueueCause({
+      run: run(),
+      runners: [ciRunner({ drainState: 'drained', drainBy: 'tiers', hostOff: true, ghStatus: 'offline' }), releaseRunner],
+      capacity: goodCapacity,
+      runLabels,
+    });
+    assert.equal(r.cause, CAUSES.RUNNER_DOWN);
+  });
+
+  test('an offline runner that fits is not a label mismatch', () => {
+    const r = classifyQueueCause({ run: run(), runners: [ciRunner({ ghStatus: 'offline' }), releaseRunner], capacity: goodCapacity, runLabels });
+    assert.equal(r.cause, CAUSES.RUNNER_DOWN);
+  });
+
+  test('an idle runner that fits, waiting long, is still concurrency-block', () => {
+    const r = classifyQueueCause({ run: run(), runners: [ciRunner(), releaseRunner], capacity: goodCapacity, runLabels });
+    assert.equal(r.cause, CAUSES.CONCURRENCY_BLOCK);
+  });
+
+  test('no runner of the repo fits at all: still structural (ci is a role, so role-unserved)', () => {
+    const r = classifyQueueCause({ run: run(), runners: [releaseRunner], capacity: goodCapacity, runLabels });
+    assert.equal(r.cause, CAUSES.ROLE_UNSERVED);
   });
 });

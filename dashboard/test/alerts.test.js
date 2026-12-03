@@ -19,10 +19,13 @@ let logged;
 // channels, because `notify()` logs every message it is about to send whether or
 // not a channel is configured. That makes the log the honest record of what
 // would have interrupted someone.
+//
+// An offline runner is the handiest alert to raise, so the settle window is off
+// unless a test is about it.
 function makeAlerts(config = {}) {
   logged = [];
   const log = (...args) => logged.push(args.join(' '));
-  return new Alerts({ db, config: { macos: false, webhook: null, ...config }, log, warn: log });
+  return new Alerts({ db, config: { macos: false, webhook: null, offlineSettleMs: 0, ...config }, log, warn: log });
 }
 
 const announced = () => logged.filter((l) => l.startsWith('ALERT ')).map((l) => l.replace(/^ALERT \[\w+\] /, ''));
@@ -108,16 +111,6 @@ describe('dismissing', () => {
     assert.ok(hidden, 'the condition is still open — dismissing is not closing');
     assert.ok(hidden.dismissed_at, 'and it says so');
     assert.equal(open.find((a) => a.key === 'drift:orphan:runner-b').dismissed_at, undefined);
-  });
-
-  test('dismissed alerts stay in the open list so the bridge still repairs them', async () => {
-    const alerts = makeAlerts();
-    await alerts.run(driftSnapshot(drift('offline', 'runner-a')));
-    alerts.dismiss('drift:offline:runner-a');
-
-    const keys = alerts.snapshot().open.map((a) => a.key);
-    assert.ok(keys.includes('drift:offline:runner-a'),
-      'removing it would stop autofix repairing it and silently reset its attempt budget');
   });
 
   test('a dismissed alert does not announce its own resolution', async () => {
@@ -373,7 +366,7 @@ describe('offline: a flapping runner is one alert', () => {
     alerts.evaluate(offline('runner-a'), T0);
     alerts.evaluate(offline(), T0 + MIN);
     assert.equal(alerts.snapshot().open[0].clearing_since, T0 + MIN,
-      'autofix reads this and leaves a recovered listener alone');
+      'the open alert records when its condition began to clear');
 
     alerts.evaluate(offline('runner-a'), T0 + 3 * MIN);
     assert.equal(alerts.snapshot().open[0].clearing_since, undefined);
@@ -404,6 +397,49 @@ describe('offline: a flapping runner is one alert', () => {
     const alerts = makeAlerts();
     alerts.evaluate(driftSnapshot(drift('orphan', 'runner-b')), T0);
     assert.equal(alerts.evaluate(driftSnapshot(), T0 + 15 * 1000).closed.length, 1);
+  });
+});
+
+describe('offline: a runner that reconnects inside the settle window raises nothing', () => {
+  const MIN = 60 * 1000;
+  const T0 = Date.parse('2026-10-20T20:48:00Z');
+  const offline = (...names) => ({ drift: names.map((n) => drift('offline', n)) });
+  const settling = () => makeAlerts({ offlineSettleMs: 5 * MIN });
+
+  test('offline for a minute after a resume opens no alert and announces nothing', () => {
+    const alerts = settling();
+    assert.equal(alerts.evaluate(offline('runner-a'), T0).opened.length, 0);
+    assert.equal(alerts.evaluate(offline('runner-a'), T0 + MIN).opened.length, 0);
+    assert.equal(alerts.evaluate(offline(), T0 + 2 * MIN).opened.length, 0);
+    assert.equal(alerts.snapshot().open.length, 0);
+    assert.deepEqual(announced(), []);
+  });
+
+  test('still offline once the window passes opens one alert', () => {
+    const alerts = settling();
+    alerts.evaluate(offline('runner-a'), T0);
+    assert.equal(alerts.evaluate(offline('runner-a'), T0 + 4 * MIN).opened.length, 0);
+    assert.equal(alerts.evaluate(offline('runner-a'), T0 + 5 * MIN).opened.length, 1);
+  });
+
+  test('reconnecting restarts the window', () => {
+    const alerts = settling();
+    alerts.evaluate(offline('runner-a'), T0);
+    alerts.evaluate(offline(), T0 + 4 * MIN);
+    alerts.evaluate(offline('runner-a'), T0 + 5 * MIN);
+    assert.equal(alerts.evaluate(offline('runner-a'), T0 + 9 * MIN).opened.length, 0);
+    assert.equal(alerts.evaluate(offline('runner-a'), T0 + 10 * MIN).opened.length, 1);
+  });
+
+  test('an alert already open is not closed by the window starting over', () => {
+    const alerts = settling();
+    alerts.evaluate(offline('runner-a'), T0);
+    alerts.evaluate(offline('runner-a'), T0 + 5 * MIN);
+    const restarted = settling();
+    const tick = restarted.evaluate(offline('runner-a'), T0 + 6 * MIN);
+    assert.equal(tick.opened.length, 0);
+    assert.equal(tick.closed.length, 0);
+    assert.equal(restarted.snapshot().open.length, 1);
   });
 });
 
@@ -580,5 +616,43 @@ describe('shared memory table', () => {
     assert.match(alerts.open.get('host:shm-low:studio')?.title ?? '', /on studio$/);
     assert.equal(alerts.open.has('host:shm-low'), false);
     assert.equal(alerts.open.has('host:shm-low:attic'), false);
+  });
+});
+
+describe('unused runners', () => {
+  const DAY = 24 * 60 * 60 * 1000;
+  const T = Date.parse('2026-10-20T12:00:00Z');
+  const runner = (name, updatedAt) => db.prepare(`
+    INSERT INTO runner_state (name, repo, gh_status, gh_busy, updated_at)
+    VALUES (?, 'acme/app', 'online', 0, ?)`).run(name, updatedAt);
+  const unused = (alerts) => [...alerts.open.keys()].filter((k) => k.startsWith('runner:unused:')).sort();
+
+  test('a registered runner with no job in the window alerts once the condition has held', () => {
+    runner('host-app', T);
+    const alerts = makeAlerts();
+    alerts.evaluate({}, T);
+    assert.deepEqual(unused(alerts), [], 'not before it has held for a tenth of the window');
+    db.prepare('UPDATE runner_state SET updated_at = ?').run(T + DAY);
+    alerts.evaluate({}, T + DAY);
+    assert.deepEqual(unused(alerts), ['runner:unused:host-app']);
+  });
+
+  test('a deregistered runner, whose row the collector stopped refreshing, does not alert', () => {
+    runner('host-app', T + DAY);
+    runner('host-app-gone', T - 30 * DAY);
+    const alerts = makeAlerts();
+    alerts.evaluate({}, T);
+    alerts.evaluate({}, T + DAY);
+    assert.deepEqual(unused(alerts), ['runner:unused:host-app']);
+  });
+
+  test('an alert opened before the runner went away closes once its row goes stale', () => {
+    runner('host-app-gone', T + DAY);
+    const alerts = makeAlerts();
+    alerts.evaluate({}, T);
+    alerts.evaluate({}, T + DAY);
+    assert.deepEqual(unused(alerts), ['runner:unused:host-app-gone']);
+    const { closed } = alerts.evaluate({}, T + 2 * DAY);
+    assert.deepEqual(closed.map((a) => a.key), ['runner:unused:host-app-gone']);
   });
 });

@@ -24,6 +24,7 @@
 // /api/glance, push and the macOS cockpit all read it; nothing re-derives it.
 
 import { shmPressure } from './shm.js';
+import { gitHubDisagreement, runnersWithJobs } from './state.js';
 
 // The rungs this daemon can see. The cockpit adds two above these that no
 // process on the host can ever report — its own absence ("host down" for the
@@ -41,6 +42,52 @@ export const LADDER = [
   { id: 'waiting', tone: 'ok', title: 'Working' },
   { id: 'clear', tone: 'ok', title: 'All clear' },
 ];
+
+// What a coding agent should make of each rung. lib/guide.js renders this into
+// the agent skill and the MCP server's instructions; host-down also covers the
+// cockpit's own `blind`.
+export const AGENT_GUIDE = {
+  unknown: {
+    meaning: 'the dashboard has not read GitHub yet, or cannot',
+    do: 'wait a minute and ask again; if it persists, tell the user — nothing it shows is current',
+  },
+  'host-down': {
+    meaning: 'the host is asleep, rebooted with nobody logged in, or offline (`blind`: this machine is offline)',
+    do: 'stop and tell the user; only a person can wake the host',
+  },
+  'disk-floor': {
+    meaning: 'jobs held at "Set up runner" because free disk is under the floor; it looks like load',
+    do: 'tell the user; cleanup is theirs to approve',
+  },
+  'dead-service': {
+    meaning: 'a runner service died and launchd will not revive it',
+    do: 'tell the user; run the `fleet.healthRepair` action only if they ask',
+  },
+  'shm-low': {
+    meaning: 'the host\'s shared memory table is (nearly) full; Postgres suites fail with `could not create shared memory segment: No space left on device`',
+    do: 'not the code: do not "fix" the test; tell the user and re-run once there is room',
+  },
+  saturated: {
+    meaning: 'jobs lost contact mid-step: host starvation, not code',
+    do: 'do not re-run or "fix" the test; wait, or tell the user',
+  },
+  'account-blocked': {
+    meaning: 'GitHub refused jobs (billing) or a storage quota is full',
+    do: 'not the code; tell the user',
+  },
+  'config-drift': {
+    meaning: 'a workflow\'s labels match no runner, a repo has none, or a runner\'s xcode-* label names an Xcode its host does not give jobs',
+    do: 'fix `runs-on:` or ask the user for a runner',
+  },
+  waiting: {
+    meaning: 'queued behind a busy runner; a queue is not a stall',
+    do: 'wait on the checks',
+  },
+  clear: {
+    meaning: 'nothing wrong with the fleet',
+    do: 'the failure is probably real; read its log',
+  },
+};
 
 export const RUNNER_STATES = [
   'host-down', 'unknown', 'dead', 'misconfigured', 'draining', 'offline', 'settling',
@@ -72,7 +119,7 @@ export const DEFAULTS = {
 };
 
 // Failure classes whose first move is not reading the diff (lib/failures.js).
-export const NOT_YOUR_CODE = ['runner-lost', 'account-blocked', 'account-quota', 'no-runner'];
+export const NOT_YOUR_CODE = ['runner-lost', 'host-broken', 'account-blocked', 'account-quota', 'no-runner', 'admission-hold'];
 
 const DISK_HOLD = /(\d+(?:\.\d+)?) GB disk free, below the (\d+(?:\.\d+)?) GB floor/;
 
@@ -103,7 +150,10 @@ export function loadFailureFacts(db, now = Date.now(), opts = {}) {
       SELECT j.run_id AS runId, j.repo, r.workflow_name AS workflow, r.head_branch AS branch,
              r.html_url AS url, j.failure_class AS cls, MAX(j.completed_at) AS at, j.runner_name AS runner
       FROM jobs j LEFT JOIN runs r ON r.id = j.run_id
-      WHERE j.conclusion IN ('failure', 'timed_out') AND j.completed_at >= ?
+      -- A timeout after an admission hold concludes 'cancelled', but it is a
+      -- red check all the same (lib/failures.js classifyCancelled).
+      WHERE (j.conclusion IN ('failure', 'timed_out') OR j.failure_class = 'admission-hold')
+        AND j.completed_at >= ?
       GROUP BY j.run_id
       ORDER BY at DESC LIMIT 8`)
       .all(new Date(now - o.recentFailureWindowMs).toISOString())
@@ -124,14 +174,16 @@ export function loadFailureFacts(db, now = Date.now(), opts = {}) {
       GROUP BY failure_class, repo`)
       .all(new Date(now - o.accountWindowMs).toISOString());
     const repos = new Set();
+    const blockedRepos = new Set();
     for (const r of rows) {
-      if (r.cls === 'account-blocked') facts.account.blocked += r.n;
+      if (r.cls === 'account-blocked') { facts.account.blocked += r.n; blockedRepos.add(r.repo); }
       else facts.account.quota += r.n;
       repos.add(r.repo);
       const at = Date.parse(r.last) || null;
       if (at && (!facts.account.lastAt || at > facts.account.lastAt)) facts.account.lastAt = at;
     }
     facts.account.repos = [...repos].sort();
+    facts.account.blockedRepos = [...blockedRepos].sort();
   } catch { /* pre-migration db: no facts is the honest answer */ }
   return facts;
 }
@@ -146,8 +198,9 @@ export function createVerdictTracker(opts = {}) {
   return {
     observe(snapshot, facts = {}, now = Date.now()) {
       const offline = new Set();
+      const withJob = runnersWithJobs(snapshot.active);
       for (const r of allRunners(snapshot)) {
-        if (isOffline(r)) {
+        if (isOffline(r, withJob.has(r.name))) {
           offline.add(r.name);
           if (!offlineSince.has(r.name)) offlineSince.set(r.name, now);
         }
@@ -169,8 +222,11 @@ function allRunners(snapshot) {
   return out;
 }
 
-const isOffline = (r) =>
-  !r.drainState && r.registered !== false && !r.ghUnknown && r.ghStatus === 'offline';
+// Offline only when the host agrees: GitHub's list called busy runners offline
+// while they renewed their jobs every minute (2026-11-24, lib/state.js).
+const isOffline = (r, hasJob = false) =>
+  !r.drainState && r.registered !== false && !r.ghUnknown && r.ghStatus === 'offline'
+  && !gitHubDisagreement(r, hasJob);
 
 /**
  * @returns {{ verdict, runners: Map<string, object>, counts }}
@@ -187,6 +243,8 @@ export function computeVerdict(snapshot, facts = {}, opts = {}) {
   const queue = snapshot.queue ?? [];
   const host = snapshot.host ?? {};
   const openAlerts = snapshot.alertState?.open ?? [];
+  // The night cap (lib/night-cap.js) while it is holding jobs.
+  const nightCap = snapshot.nightCap?.mode === 'enforce' && snapshot.nightCap.active ? snapshot.nightCap : null;
   const floorGb = o.floorGb ?? null;
 
   // ---- admission waiters --------------------------------------------------
@@ -194,11 +252,22 @@ export function computeVerdict(snapshot, facts = {}, opts = {}) {
   // keeps waiting. After disk is freed, a job held at 38 GB goes on waiting
   // for a slot under the same "below the floor" reason (seen live 2026-09-30).
   // So a disk reason counts only while free disk is actually under the floor.
-  const diskNow = host.diskFreeGb;
+  // Each waiter is compared with ITS host's disk. Comparing a standby host's
+  // hold with the coordinator's disk read ultra's 97 GB under a 100 GB floor
+  // as "disk freed" (runner-host had 107), and the verdict said all clear
+  // while every job on ultra sat at Set up runner (2026-10-15).
+  const hostRows = snapshot.hosts ?? [];
+  const localHostIds = new Set(hostRows.filter((h) => h.local).map((h) => h.id));
+  const hostOf = (id) => (id == null || localHostIds.has(id) ? null : hostRows.find((h) => h.id === id) ?? null);
+  const diskFor = (id) => {
+    const h = hostOf(id);
+    return h ? h.host?.diskFreeGb ?? null : host.diskFreeGb;
+  };
   const waiting = (snapshot.admission?.waiting ?? [])
     .filter((w) => w.since == null || now - w.since * (w.since < 1e12 ? 1000 : 1) <= o.holdTtlMs)
     .map((w) => {
       const disk = parseDiskHold(w.reason);
+      const diskNow = diskFor(w.host);
       const stillBelow = disk && (diskNow == null || diskNow < disk.floorGb);
       return stillBelow ? { ...w, disk } : { ...w, disk: null, reason: disk ? 'waiting for a slot (disk freed)' : w.reason };
     });
@@ -256,11 +325,13 @@ export function computeVerdict(snapshot, facts = {}, opts = {}) {
       detail = d?.detail ?? 'sibling runners carry different labels';
     } else if (r.drainState) {
       state = 'draining';
-      detail = r.hostOff ? `host switched off (${r.drainState})` : `drain ${r.drainState}`;
+      detail = r.hostOff ? `host switched off (${r.drainState})`
+        : r.drainBy === 'night-cap' ? `parked by the night cap${nightCap?.until ? ` until ${nightCap.until}` : ''}`
+          : `drain ${r.drainState}`;
     } else if (r.ghUnknown) {
       state = 'unknown';
       detail = 'GitHub state not read this tick';
-    } else if (isOffline(r)) {
+    } else if (isOffline(r, Boolean(job))) {
       since = offlineSince.get(r.name) ?? now;
       state = now - since < o.settleMs ? 'settling' : 'offline';
       detail = state === 'settling'
@@ -268,7 +339,11 @@ export function computeVerdict(snapshot, facts = {}, opts = {}) {
         : `offline for ${minutes(now - since)}`;
     } else if (held) {
       state = held.disk ? 'held-disk' : 'held-slot';
-      detail = `held: ${held.reason}`;
+      // A priority PR's own job says so: "held (priority PR #12): 4 heavy job(s)…".
+      // One that yields to it reads "held: a priority PR is next: app#12".
+      const tag = held.priority === 'label' ? ` (priority PR${held.pr ? ` #${held.pr}` : ''})`
+        : held.priority === 'starved' ? ' (next by arrival: waited past the priority guard)' : '';
+      detail = `held${tag}: ${held.reason}`;
       since = held.since ? held.since * (held.since < 1e12 ? 1000 : 1) : null;
     } else if (job || r.ghBusy || r.workingLocally) {
       state = job?.overdue ? 'overdue' : 'busy';
@@ -282,6 +357,10 @@ export function computeVerdict(snapshot, facts = {}, opts = {}) {
       state = 'idle';
       detail = 'idle';
     }
+    // GitHub calls it offline and the host shows it alive: say so, without
+    // calling it down.
+    const disagrees = !r.drainState && !r.ghUnknown && r.ghStatus === 'offline' ? gitHubDisagreement(r, Boolean(job)) : null;
+    if (disagrees && ['busy', 'overdue', 'idle', 'lost'].includes(state)) detail = `${detail} · ${disagrees.reason}`;
     runners.set(r.name, {
       name: r.name,
       repo: r.repo ?? null,
@@ -336,8 +415,15 @@ export function computeVerdict(snapshot, facts = {}, opts = {}) {
   const enforcing = (snapshot.admission?.mode ?? null) === 'enforce';
   if (diskHeld.length || (diskBelow && enforcing)) {
     const evidence = [];
-    if (host.diskFreeGb != null && effectiveFloor != null) {
-      evidence.push(`${host.diskFreeGb.toFixed(1)} GB free, floor ${effectiveFloor} GB`);
+    // One line per host whose disk is holding jobs, named when it is not the
+    // coordinator; the coordinator's own line when nothing is held yet.
+    const heldHosts = [...new Set(diskHeld.map((w) => (hostOf(w.host) ? w.host : null)))];
+    const diskHosts = heldHosts.length ? heldHosts : [null];
+    for (const id of diskHosts) {
+      const free = diskFor(id);
+      const floor = diskHeld.find((w) => (hostOf(w.host) ? w.host : null) === id)?.disk.floorGb ?? effectiveFloor;
+      const label = id == null ? '' : `${hostOf(id)?.name ?? id}: `;
+      if (free != null && floor != null) evidence.push(`${label}${free.toFixed(1)} GB free, floor ${floor} GB`);
     }
     if (diskHeld.length) {
       evidence.push(`${plural(diskHeld.length, 'job')} held at Set up runner: ${diskHeld.map((w) => short(w.repo ?? w.runner)).join(', ')}`);
@@ -346,6 +432,9 @@ export function computeVerdict(snapshot, facts = {}, opts = {}) {
     }
     evidence.push('Waiting does not fix this; freeing disk does');
     push('disk-floor', {
+      // Which hosts' disks are holding jobs (null = the coordinator), so a
+      // consumer can tell the coordinator's floor from a standby host's.
+      hosts: diskHosts,
       sentence: `${diskHeld.length ? plural(diskHeld.length, 'job') + ' held' : 'Jobs will be held'} because free disk is under the admission floor. It looks like load; it is disk.`,
       evidence,
       next: { label: 'Preview cleanup', kind: 'action', action: 'fleet.cleanupPreview', then: 'fleet.cleanupApply' },
@@ -438,12 +527,20 @@ export function computeVerdict(snapshot, facts = {}, opts = {}) {
     const parts = [];
     if (account.blocked) parts.push(`${plural(account.blocked, 'job')} refused (billing or spending limit)`);
     if (account.quota) parts.push(`${plural(account.quota, 'job')} hit a storage quota`);
+    const refused = account.blocked > 0 ? (account.blockedRepos ?? account.repos ?? []) : [];
     push('account-blocked', {
       // True when GitHub refuses to START jobs; a full storage quota lets
       // them run. `cockpit wait` stops waiting only for the first.
       blocking: account.blocked > 0,
+      // The repos whose jobs GitHub refused. A block is per repo in practice:
+      // the account's included minutes run out for private repos on
+      // GitHub-hosted runners, while public repos and self-hosted runners go
+      // on (2026-10-24: petcam-* refused, the kit's self-hosted PRs merely
+      // queued). `cockpit wait` stops only for these repos, or for a run of
+      // its own queued on GitHub-hosted runners.
+      repos: refused,
       title: account.blocked
-        ? `GitHub is refusing jobs on ${plural(account.repos.length || 1, 'repo')}`
+        ? `GitHub is refusing jobs on ${plural(refused.length || 1, 'repo')}`
         : 'Artifact storage quota is full',
       sentence: account.blocked
         ? 'Nothing on this machine is wrong. The account is refusing work: payment or spending limit.'
@@ -463,7 +560,10 @@ export function computeVerdict(snapshot, facts = {}, opts = {}) {
   const publicRepos = new Set((snapshot.repos ?? []).filter((r) => r.private === false).map((r) => r.fullName));
   const isStructural = (q) => o.driftCauses.includes(q.cause)
     && !(q.cause === 'github-hosted' && publicRepos.has(q.repo));
-  const drifted = [...driftBy('orphan'), ...driftBy('label-mismatch')];
+  // xcode-label: a runner (or host) label names an Xcode its jobs do not get
+  // (lib/xcode-label.js, re-checked daily). Jobs that ask for it run, on the
+  // wrong SDK, so it is drift waiting will not fix, not a queue.
+  const drifted = [...driftBy('orphan'), ...driftBy('label-mismatch'), ...driftBy('xcode-label')];
   const structural = queue.filter(isStructural);
   if (drifted.length || structural.length) {
     push('config-drift', {
@@ -497,6 +597,7 @@ export function computeVerdict(snapshot, facts = {}, opts = {}) {
         slotHeld.length ? `${slotHeld.length} waiting for an admission slot` : null,
       ].filter(Boolean).join(', ') + '. A queue is not a stall.',
       evidence: [
+        ...(nightCap ? [`Night cap until ${nightCap.until}: at most ${nightCap.maxBusy} busy CI runners${nightCap.host ? ` on ${nightCap.host}` : ''}, ${nightCap.busy} busy; held runs start as slots free. Not your code.`] : []),
         ...plainQueue.slice(0, 4).map((q) => `${short(q.repo)} · ${q.workflowName}: ${q.cause} (${q.confidence})`),
         ...slotHeld.slice(0, 3).map((w) => `${short(w.repo ?? w.runner)} held: ${w.reason}`),
       ],
@@ -659,6 +760,8 @@ export function buildGlance(snapshot, result, opts = {}) {
         etaStartMs: q.etaStartMs ?? null,
         etaDoneMs: q.etaDoneMs ?? null,
         etaBasis: q.etaBasis ?? null,
+        // Held by the night cap: waiting is the whole remedy.
+        notYourCode: q.cause === 'night-cap' ? true : null,
       });
     }),
     // Runs, compact: what is building now, and what finished in the last two
@@ -710,7 +813,30 @@ export function buildGlance(snapshot, result, opts = {}) {
     // unless the controller is configured, so the recorded fixtures and older
     // cockpits see the payload they always did.
     ...(snapshot.tiers && snapshot.tiers.mode !== 'off' ? { tiers: compactTiers(snapshot.tiers) } : {}),
+    // The night cap (lib/night-cap.js), likewise absent while it is off.
+    ...(snapshot.nightCap && snapshot.nightCap.mode !== 'off' ? { nightCap: compactNightCap(snapshot.nightCap) } : {}),
   };
+}
+
+function compactNightCap(n) {
+  return strip({
+    mode: n.mode,
+    // Holding jobs right now: enforce, inside the window.
+    active: n.mode === 'enforce' && Boolean(n.active),
+    inWindow: Boolean(n.inWindow),
+    window: n.window,
+    timeZone: n.timeZone ?? null,
+    host: n.host ?? null,
+    maxBusy: n.maxBusy,
+    busy: n.busy,
+    until: n.until ?? null,
+    endsAt: n.endsAt ?? null,
+    startsAt: n.startsAt ?? null,
+    parked: n.parked ?? 0,
+    // Runs with a job waiting for a slot: what a wait on one of them names.
+    held: n.mode === 'enforce' ? n.held ?? [] : [],
+    reason: n.reason ?? null,
+  });
 }
 
 function compactTiers(t) {
@@ -729,7 +855,7 @@ function compactTiers(t) {
   });
 }
 
-function compactRun(r, now) {
+export function compactRun(r, now) {
   return strip({
     id: r.id,
     repo: r.repo,

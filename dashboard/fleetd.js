@@ -7,7 +7,7 @@
 // KeepAlive — the whole reason health.sh exists is that theirs do not.
 import http from 'node:http';
 import { readFile } from 'node:fs/promises';
-import { existsSync, statSync, readFileSync } from 'node:fs';
+import { existsSync, statSync, readFileSync, writeFileSync, mkdirSync, renameSync } from 'node:fs';
 import { join, dirname, extname, normalize } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import os from 'node:os';
@@ -16,7 +16,7 @@ import { execFile } from 'node:child_process';
 
 import { openDb, setMeta, getMeta, UPSERT_JOB, UPSERT_REPO } from './lib/db.js';
 import { reposToPrune, repoIsGone } from './lib/workflow-cache.js';
-import { GitHub, isActiveRunStatus, newerRun } from './lib/github.js';
+import { GitHub, isActiveRunStatus, newerRun, budgetCadenceMs } from './lib/github.js';
 import {
   discoverRunnerDirs,
   launchdJobs,
@@ -30,13 +30,27 @@ import {
   sh,
 } from './lib/local.js';
 import { buildBundle, redact } from './lib/bundle.js';
-import { buildRunners, deriveDrift, shapeRun, shapeJob } from './lib/state.js';
+import { buildRunners, deriveDrift, shapeRun, shapeJob, markGitHubDisagreement } from './lib/state.js';
 import { deriveGroups } from './lib/groups.js';
 import { Backfill } from './lib/backfill.js';
 import { RunSettler } from './lib/settle.js';
+import { createPrSweep, SWEEP_ACTION, SWEEP_DRY_ACTION } from './lib/pr-sweep.js';
 import { RunStatus } from './lib/run-status.js';
+import { JobPriority } from './lib/priority.js';
+import { createJobClass, admitLaneSettings, admitLaneOf } from './lib/job-class.js';
+import { loadByBusy } from './lib/load-table.js';
+import { StepRecorder } from './lib/steps.js';
+import { speedMeasures } from './lib/speed.js';
+import { createLanePinCheck, lanePinAlert } from './lib/lane-pins.js';
+import { nightlyReport } from './lib/nightly.js';
 import { analytics, repoDetail } from './lib/analytics.js';
-import { buildActions, ActionError } from './lib/actions.js';
+import { buildActions, ActionError, ACTION_ARGS } from './lib/actions.js';
+import { handleApi, ApiError, API_PREFIX } from './lib/api.js';
+import { handleMcp } from './lib/mcp.js';
+import { createOAuth, parsePublicUrl } from './lib/oauth.js';
+import { createPublicHandler } from './lib/public.js';
+import { findOrphans, trimJob } from './lib/orphans.js';
+import { waitForChecks, parseGitHubChecks, latestRuns } from './lib/checks.js';
 import { loadOrCreateToken, authorize, bearerToken, tokenMatches } from './lib/auth.js';
 import {
   initAllowedHosts, refreshNetworkIdentity, reachableUrls, ensureHostAllowed, pairingUrl,
@@ -44,14 +58,17 @@ import {
 } from './lib/remote.js';
 import { hasHostToken, hostTokenMatches } from './lib/host-auth.js';
 import {
-  createPairingCode, exchangeCode, deviceTokenMatches, listDevices, revokeDevice, PAIRING_CODE_TTL_MS,
+  createPairingCode, exchangeCode, redeemCode, deviceTokenEntry, addToken, refreshGrant,
+  listDevices, revokeDevice, PAIRING_CODE_TTL_MS,
 } from './lib/devices.js';
+import { ALL_SCOPES, scopeForAction, parseScopes } from './lib/scopes.js';
+import { issueConfirmation, consumeConfirmation } from './lib/confirm.js';
 import { Alerts, loadConfig as loadAlertConfig } from './lib/alerts.js';
 import { lintAll, isLintableRepo } from './lib/lint.js';
 import { adviseAll } from './lib/concurrency-advisor.js';
 import { classifyQueuedRuns, classifyQueueCause, queuedJobLabels, lintFindingForRun } from './lib/queue-cause.js';
 import { createSettings, SCHEMA as SETTINGS_SCHEMA, ENV_ONLY } from './lib/settings.js';
-import { headroom } from './lib/capacity.js';
+import { headroom, busyCount } from './lib/capacity.js';
 import { sizeFleet, concurrencyByRepo, queueEffect, sizingKey } from './lib/sizing.js';
 import { planScaleUp, planScaleDown } from './lib/autoscale.js';
 import { compareScenarios } from './lib/simulator.js';
@@ -66,25 +83,32 @@ import {
 } from './lib/forecast.js';
 import { planPrewarm } from './lib/prewarm.js';
 import { createAdmission } from './lib/admission.js';
-import { ingestTestOutcomes } from './lib/test-results.js';
-import { remediationCandidates } from './lib/remediation.js';
+import { ingestTestOutcomes, ingestShippedOutcomes } from './lib/test-results.js';
 import { annotateActiveFromDb } from './lib/long-running.js';
 import { renderPrometheusMetrics } from './lib/metrics.js';
-import { classifyAnnotations } from './lib/failures.js';
+import { classifyAnnotations, classifyCancelled, heldSeconds, HOLD_BLAME_MIN_S } from './lib/failures.js';
 import { HaCoordinator } from './lib/ha.js';
 import { collectHostReport } from './lib/host-report.js';
 import { createShmSampler, lowFreeFromEnv } from './lib/shm.js';
-import { createVerdictTracker, computeVerdict, buildGlance, loadFailureFacts } from './lib/verdict.js';
+import { createXcodeFacts, xcodeLabelDrift, DEFAULT_CHECK_MS as XCODE_CHECK_MS } from './lib/xcode-label.js';
+import { createVerdictTracker, computeVerdict, buildGlance, loadFailureFacts, compactRun } from './lib/verdict.js';
 import { createEtaBaselines, estimateQueue } from './lib/eta.js';
 import { createDiskForecaster } from './lib/disk-forecast.js';
 import { checkPosture } from './lib/posture.js';
 import { timeline } from './lib/timeline.js';
 import { TickGuard, stage } from './lib/tick-guard.js';
-import { decideTiers, tiersConfigFromEnv, primaryRungs, DRAIN_OWNER } from './lib/tiers.js';
+import { decideTiers, tiersConfigFromEnv, tiersLaneCaps, primaryRungs, DRAIN_OWNER } from './lib/tiers.js';
+import { admissionSettings, admissionBlocker, parseEnvFile } from './lib/admit-gate.js';
 import { switchOffImpact, drainsToReassert, reassertArgs, markerStillHeld } from './lib/host-switch.js';
+import { handleArtifacts, ARTIFACTS_PREFIX } from './lib/artifacts.js';
+import { runBillingGuard, guardDue, guardAccount, statusEntry } from './lib/billing-guard.js';
+import { nightCapConfig, nightWindow, decideNightCap, queuedJobs, NIGHT_CAP_OWNER } from './lib/night-cap.js';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const PUBLIC = join(HERE, 'public');
+
+// Most runners one agent host may report in a heartbeat (and name in one drain).
+const MAX_HOST_RUNNERS = 256;
 
 const CONFIG = {
   port: Number(process.env.FLEET_PORT ?? 7878),
@@ -114,6 +138,7 @@ const CONFIG = {
   fastAbandonMs: Number(process.env.FLEET_FAST_ABANDON_MS ?? 240000),
   fastMaxAbandoned: Number(process.env.FLEET_FAST_MAX_ABANDONED ?? 3),
   jobFetchConcurrency: Math.max(1, Number(process.env.FLEET_JOB_FETCH_CONCURRENCY ?? 8)),
+  repoFetchConcurrency: Math.max(1, Number(process.env.FLEET_REPO_FETCH_CONCURRENCY ?? 6)),
   // How old the newest completed tick may be before this daemon calls itself
   // unhealthy. watch/fleet-watch.mjs already raises `collector-not-ok` the
   // moment /api/health stops saying ok, so reporting staleness here is the
@@ -122,6 +147,10 @@ const CONFIG = {
   // pass on a loaded host is not mistaken for a stopped one.
   collectorStaleMs: Number(process.env.FLEET_COLLECTOR_STALE_MS ?? 240000),
   idleMs: Number(process.env.FLEET_IDLE_MS ?? 45000),
+  // The share of the login's hourly GitHub allowance this daemon keeps to. The
+  // allowance is shared with every session, agent and hook on the login; past its
+  // share the fast loop slows (lib/github.js budgetCadenceMs). 0 or 1 turns it off.
+  githubShare: Number(process.env.FLEET_GITHUB_SHARE ?? 0.5),
   slowMs: Number(process.env.FLEET_SLOW_MS ?? 15 * 60 * 1000),
   backfillMs: Number(process.env.FLEET_BACKFILL_MS ?? 10 * 60 * 1000),
   // Per pass. ~1,100 runs need ~1,100 job calls, so this deliberately takes
@@ -154,13 +183,13 @@ const CONFIG = {
   // a second daemon run for testing must not ingest into the real database from
   // the real log.
   admissionLog: process.env.FLEET_ADMISSION_LOG ?? join(HERE, 'logs', 'admission.ndjson'),
+  // The nightly dispatcher (scripts/nightly-dispatch.sh): its manifest and log.
+  nightlyManifest: process.env.FLEET_NIGHTLY_MANIFEST
+    ?? join(process.env.FLEET_ROOT ?? join(os.homedir(), 'actions-runners'), 'nightly-dispatch.tsv'),
+  nightlyLog: process.env.FLEET_NIGHTLY_LOG ?? join(HERE, 'logs', 'nightly-dispatch.ndjson'),
   // hooks/shm-reap.sh's log of orphaned shared memory it removed (lib/shm.js).
   shmLog: process.env.FLEET_SHM_LOG ?? join(HERE, 'logs', 'shm.ndjson'),
   testOutcomesSpool: process.env.FLEET_TEST_OUTCOMES_SPOOL ?? join(HERE, '..', '.playwright-outcomes.ndjson'),
-  // The autofix bridge remains a separate process and privilege boundary. The
-  // dashboard proxies only its read-only status so operators can see when
-  // remediation is stale, storm-paused or disabled.
-  autofixStatusUrl: process.env.FLEET_AUTOFIX_STATUS_URL ?? 'http://127.0.0.1:7879/status',
   // Extra names accepted in the Host header, beyond the ones discovered from
   // this machine. Coordinator URLs are included because an HA replica is
   // addressed by whatever name its peers and agents were configured with.
@@ -170,12 +199,26 @@ const CONFIG = {
       .map((u) => { try { return new URL(String(u).trim()).hostname; } catch { return ''; } }),
   ].map((s) => s.trim()).filter(Boolean),
   deviceTokensFile: process.env.FLEET_DEVICE_TOKENS_FILE ?? join(HERE, '.fleet-device-tokens.json'),
+  // The internet-facing listener for chat tools (lib/public.js): off unless
+  // both are set. It always binds loopback; a tunnel publishes it at publicUrl.
+  publicPort: Number(process.env.FLEET_PUBLIC_PORT || 0),
+  publicUrl: process.env.FLEET_PUBLIC_URL ?? '',
+  oauthClientsFile: process.env.FLEET_OAUTH_CLIENTS_FILE ?? join(HERE, '.fleet-oauth-clients.json'),
   // The hooks' own admission settings, handed to this process by fleetctl.sh so
   // the verdict and the admission alerts judge a hold by the limits actually in
   // force. Unset means an older plist: the Capacity tab's disk floor stands in.
   admitMaxWaitS: Number(process.env.FLEET_ADMIT_MAX_WAIT_S ?? 600),
   admitMinFreeDiskGb: process.env.FLEET_ADMIT_MIN_FREE_DISK_GB
     ? Number(process.env.FLEET_ADMIT_MIN_FREE_DISK_GB) : null,
+  // What self-hosted jobs keep instead of uploading to GitHub, served
+  // read-only at /artifacts/ (lib/artifacts.js). The runner hooks prune it.
+  artifactsRoot: process.env.FLEET_CI_ARTIFACTS || join(os.homedir(), 'ci-artifacts'),
+  // Where the daemon's own checks are written for other tools to read: the
+  // billing guard's last result, and checks.json in the Homelab Map's
+  // product-check shape. Beside the database by default, so a test daemon
+  // with its own FLEET_DB never writes into the real one.
+  stateDir: process.env.FLEET_STATE_DIR
+    || join(dirname(process.env.FLEET_DB ?? join(HERE, 'fleet.db')), 'state'),
 };
 
 // Grouping, capacity and autoscaling settings do NOT live in CONFIG. They are
@@ -203,6 +246,86 @@ const ha = new HaCoordinator({
 const db = openDb(CONFIG.db);
 const settings = createSettings(db);
 const gh = new GitHub({ log });
+
+// The ETag cache outlives a restart (GitHub.exportCache says why). Saved from the
+// slow loop and on SIGTERM, read once here. A missing or broken file only means
+// the first tick pays full price, as it always did.
+const GH_CACHE_FILE = join(CONFIG.stateDir, 'github-etags.json');
+try {
+  const kept = gh.importCache(JSON.parse(readFileSync(GH_CACHE_FILE, 'utf8')));
+  if (kept) log(`github: ${kept} cached responses kept from before the restart`);
+} catch { /* first start, or an unreadable file: start cold */ }
+function saveGithubCache() {
+  try {
+    mkdirSync(CONFIG.stateDir, { recursive: true });
+    const tmp = `${GH_CACHE_FILE}.tmp-${process.pid}`;
+    writeFileSync(tmp, JSON.stringify(gh.exportCache()));
+    renameSync(tmp, GH_CACHE_FILE);
+  } catch (err) {
+    warn('github cache save:', err.message);
+  }
+}
+
+// ------------------------------------------------------------ billing guard
+// Once a day, from the slow loop: is anything running or kept at GitHub
+// (lib/billing-guard.js)? The result is kept in memory, published in the
+// snapshot, and written to the state directory so a restart does not ask
+// again and the Homelab Map can read it (checks.json).
+const BILLING_GUARD_FILE = join(CONFIG.stateDir, 'billing-guard.json');
+const CHECKS_FILE = join(CONFIG.stateDir, 'checks.json');
+let billingGuardResult = (() => {
+  try { return JSON.parse(readFileSync(BILLING_GUARD_FILE, 'utf8')); } catch { return null; }
+})();
+let billingGuardRunning = false;
+
+function writeStateFile(file, value) {
+  mkdirSync(dirname(file), { recursive: true });
+  const tmp = `${file}.tmp-${process.pid}`;
+  writeFileSync(tmp, `${JSON.stringify(value, null, 2)}\n`);
+  renameSync(tmp, file);
+}
+
+function billingGuardView() {
+  const r = billingGuardResult;
+  if (!r) return { state: settings.get('billingGuard') ? 'pending' : 'off', summary: null };
+  return {
+    state: r.state, account: r.account, checkedAt: r.checkedAt, window: r.window, summary: r.summary,
+    findings: (r.findings ?? []).slice(0, 25).map(({ kind, repo, sku, amount, unit, detail }) => ({ kind, repo, sku, amount, unit, detail })),
+    more: Math.max(0, (r.findings ?? []).length - 25),
+  };
+}
+
+async function maybeBillingGuard(now = Date.now()) {
+  if (!settings.get('billingGuard') || billingGuardRunning || !guardDue(billingGuardResult, now)) return;
+  const account = guardAccount(settings.get('billingGuardAccount'), repoRoster);
+  if (!account) return;
+  billingGuardRunning = true;
+  try {
+    const result = await runBillingGuard({
+      gh,
+      account,
+      repos: repoRoster,
+      now,
+      config: {
+        exempt: settings.get('billingGuardExempt'),
+        storageFloorGbh: settings.get('billingGuardStorageFloorGbh'),
+      },
+    });
+    billingGuardResult = result;
+    log(`billing guard: ${result.state} — ${result.summary}`);
+    try {
+      writeStateFile(BILLING_GUARD_FILE, result);
+      let checks = {};
+      try { checks = JSON.parse(readFileSync(CHECKS_FILE, 'utf8')) ?? {}; } catch { /* first write */ }
+      writeStateFile(CHECKS_FILE, { ...checks, 'billing-guard': statusEntry(result) });
+    } catch (err) {
+      warn('billing guard state:', err.message);
+    }
+  } finally {
+    billingGuardRunning = false;
+  }
+}
+
 const backfill = new Backfill({ db, gh, log, warn });
 const runSettler = new RunSettler({ db, gh, warn });
 const runStatus = new RunStatus({
@@ -211,6 +334,15 @@ const runStatus = new RunStatus({
     const want = repo.toLowerCase();
     return (snapshot.repos ?? []).some((r) => r.fullName?.toLowerCase() === want);
   },
+});
+const servedRepo = (repo) => {
+  const want = repo.toLowerCase();
+  return (snapshot.repos ?? []).some((r) => r.fullName?.toLowerCase() === want);
+};
+const jobPriority = new JobPriority({
+  fetchRun: (repo, runId) => gh.run(repo, runId),
+  fetchLabels: (repo, pr) => gh.issueLabels(repo, pr),
+  knownRepo: servedRepo,
 });
 const CONTROL_TOKEN = CONFIG.readOnly ? null : loadOrCreateToken(CONFIG.tokenFile, log);
 // Agent token authenticates remote host agents (heartbeat / results routes).
@@ -237,8 +369,28 @@ function checkDevice(token) {
   // Read-only mode has no control plane: a device paired before the switch must
   // not keep working where the master token no longer exists.
   if (CONFIG.readOnly) return false;
-  return deviceTokenMatches(CONFIG.deviceTokensFile, token);
+  // The UI's write routes predate scopes and can do anything, so only a
+  // token holding every scope gets through them. A scoped token's way in is
+  // /api/v1, which checks the scope each action needs; a chat tool's OAuth
+  // token is for /mcp.
+  const d = deviceTokenEntry(CONFIG.deviceTokensFile, token);
+  return Boolean(d) && d.kind !== 'oauth'
+    && (d.scopes === null || ALL_SCOPES.every((s) => d.scopes.includes(s)));
 }
+// Who a request's bearer token belongs to: { principal } (null without a
+// token), or { error } for a token that is not ours. A device paired before
+// scopes existed holds every scope, as it always has.
+function principalFor(req) {
+  const given = bearerToken(req);
+  if (!given) return { principal: null };
+  if (tokenMatches(given, CONTROL_TOKEN)) {
+    return { principal: { id: 'master', name: 'master token', kind: 'master', scopes: ALL_SCOPES } };
+  }
+  const d = CONFIG.readOnly ? null : deviceTokenEntry(CONFIG.deviceTokensFile, given);
+  if (d) return { principal: { id: `${d.kind}:${d.key}`, name: d.name, kind: d.kind, scopes: d.scopes ?? ALL_SCOPES } };
+  return { error: { status: 403, code: 'bad_token', message: 'bad token', hint: 'It may have been revoked. ./dashboard/fleetctl.sh devices lists the live ones.' } };
+}
+
 function authConfig() { return { port: CONFIG.port, host: CONFIG.host }; }
 function authorizeRequest(req) { return authorize(req, CONTROL_TOKEN, authConfig(), checkDevice); }
 
@@ -261,7 +413,36 @@ const ACTIONS = buildActions({
   // A function, not a value: an operator lowering the ceiling must affect the
   // very next action, not actions taken after the next restart.
   getLimits: () => settings.limits(),
+  getOrphans: () => findOrphans(activeRunJobs, currentGlance().runners),
+  onBackground: (result) => {
+    logCallerAction.run(Date.now(), 'run.recoverOrphan (re-run)', null, result.command ?? null, null,
+      result.ok ? 1 : 0, (result.output ?? '').slice(0, 4000), 'fleetd');
+    (result.ok ? log : warn)(`orphan recovery: ${result.command}: ${result.output}`);
+  },
 });
+// Lane pins that rotted (lib/lane-pins.js): checked once a week from the slot log.
+const lanePins = createLanePinCheck({ db, warn });
+
+const nightly = (now = Date.now()) => nightlyReport({
+  manifestPath: CONFIG.nightlyManifest, logPath: CONFIG.nightlyLog, db, now,
+});
+
+function periodicAlerts(now = Date.now()) {
+  const out = [];
+  try {
+    out.push(...nightly(now).alerts);
+  } catch (err) {
+    warn('nightly dispatch report:', err.message);
+  }
+  try {
+    const pins = lanePinAlert(lanePins.current(now));
+    if (pins) out.push(pins);
+  } catch (err) {
+    warn('lane pins:', err.message);
+  }
+  return out;
+}
+
 const alerts = CONFIG.alertsEnabled
   ? new Alerts({
     db,
@@ -277,7 +458,23 @@ let alertRun = Promise.resolve();
 // append to. This process never makes an admission decision itself — a job's
 // ability to start must not depend on the dashboard being alive.
 const admission = createAdmission({ db, logPath: CONFIG.admissionLog, warn, hostId: CONFIG.replicaId });
+// Admission lanes ask a job's class here (hooks/common.sh admit_classify). The
+// threshold is the hook's own FLEET_ADMIT_SHORT_JOB_S, sent with the request;
+// this host's fleet.env stands in for a hook that does not send it.
+const jobClass = createJobClass({
+  db,
+  shortJobS: () => admissionSettings({ root: CONFIG.root }).shortJobS,
+});
 const sampleShm = createShmSampler({ logPath: CONFIG.shmLog, lowFree: lowFreeFromEnv() });
+// This host's Xcode, read once a day; agents report theirs in the heartbeat.
+// Compared with every runner's xcode-* labels below (lib/xcode-label.js).
+const sampleXcode = createXcodeFacts({
+  root: CONFIG.root,
+  script: join(HERE, '..', 'scripts', 'xcode-label.sh'),
+  everyMs: Number(process.env.FLEET_XCODE_CHECK_HOURS ?? 24) * 3_600_000 || XCODE_CHECK_MS,
+  onError: (err) => warn('xcode facts:', err.message),
+});
+let localXcode = null;
 // host_samples rows from before host_id existed are this host's own vitals.
 try {
   db.prepare('UPDATE host_samples SET host_id = ? WHERE host_id IS NULL').run(CONFIG.replicaId);
@@ -287,6 +484,36 @@ try {
 const logAction = db.prepare(
   'INSERT INTO action_log (ts, action, args, command, exit_code, ok, output) VALUES (?,?,?,?,?,?,?)'
 );
+const logCallerAction = db.prepare(
+  'INSERT INTO action_log (ts, action, args, command, exit_code, ok, output, caller) VALUES (?,?,?,?,?,?,?,?)'
+);
+
+// Queued pull_request runs whose PR already merged or closed (lib/pr-sweep.js).
+// Runs on the fast loop's own run list, at most every five minutes; off and dry
+// run by default. Each cancel, and each run a dry run would cancel, is one
+// action_log row, which /api/timeline reads back as `sweeps`.
+const prSweep = createPrSweep({
+  gh,
+  config: () => ({
+    enabled: settings.get('sweepClosedPr'),
+    // A read-only daemon never mutates: it can still say what it would do.
+    dryRun: CONFIG.readOnly || settings.get('sweepClosedPrDryRun'),
+    repos: settings.get('sweepClosedPrRepos'),
+  }),
+  record: (item) => logCallerAction.run(
+    Date.now(),
+    item.dryRun ? SWEEP_DRY_ACTION : SWEEP_ACTION,
+    JSON.stringify({ repo: item.repo, runId: item.runId, pr: item.pr, merged: item.merged,
+      workflow: item.workflow, branch: item.branch, queuedSince: item.queuedSince }),
+    `POST repos/${item.repo}/actions/runs/${item.runId}/cancel`,
+    null,
+    item.ok ? 1 : 0,
+    `${item.outcome}: ${item.reason}`.slice(0, 4000),
+    'fleetd',
+  ),
+  log,
+  warn,
+});
 
 // Read fresh on every rebuild rather than captured once, so changing a grouping
 // setting regroups the fleet on the next tick instead of on the next restart.
@@ -402,6 +629,15 @@ let tiersLocalChain = Promise.resolve();
 const tiersHistory = [];
 let lastFacts = null;
 
+// ---- the night cap (lib/night-cap.js) -----------------------------------------
+// Its settings are reread from fleet.env on every tick, so FLEET_NIGHT_CAP_MODE=off
+// there takes effect within a tick, with no restart.
+let nightCapState = null;
+// How many runners GitHub listed offline that the host showed alive, last tick.
+let lastDisagreeing = 0;
+let nightCapSignature = '';
+const nightCapHistory = [];
+
 function diskFloorGb() {
   return CONFIG.admitMinFreeDiskGb ?? settings.limits().minFreeDiskGb ?? null;
 }
@@ -418,7 +654,133 @@ function currentGlance(now = Date.now()) {
   });
 }
 
+// Every active run's jobs with their steps, as the last fast tick fetched
+// them. The snapshot keeps shaped jobs without steps; orphan detection needs
+// the steps, and keeping them here costs no extra GitHub call.
+let activeRunJobs = [];
+
+// GitHub's own answer for a wait's target (lib/checks.js `gc`): the head
+// commit, every workflow run for it with the jobs of each completed run, and
+// the other checks and statuses. Every wait asks before it ends green, and a
+// stale or empty fleet view asks more often. Shared for 10 s, so ten agents
+// waiting on one PR cost GitHub what one does; the answer keeps its own
+// fetchedAt, so a shared copy never looks quieter than it was.
+const githubChecksCache = new Map();
+const refPath = (ref) => ref.split('/').map(encodeURIComponent).join('/');
+
+// The head as of now. A PR's head.sha catches up with a push a moment after
+// the branch moves, so an open PR's branch ref is asked as well, and wins.
+async function githubHeadFor(target) {
+  const { repo } = target;
+  if (target.sha) {
+    if (/^[0-9a-f]{40}$/i.test(target.sha)) return target.sha;
+    return (await gh.get(`repos/${repo}/commits/${encodeURIComponent(target.sha)}`)).data?.sha ?? null;
+  }
+  if (target.branch) {
+    return (await gh.get(`repos/${repo}/git/ref/heads/${refPath(target.branch)}`)).data?.object?.sha ?? null;
+  }
+  if (target.pr == null) return null;
+  const pr = (await gh.get(`repos/${repo}/pulls/${target.pr}`)).data;
+  let head = pr?.head?.sha ?? null;
+  const from = pr?.head?.repo?.full_name;
+  if (pr?.state === 'open' && from && pr.head.ref) {
+    const moved = await gh.get(`repos/${from}/git/ref/heads/${refPath(pr.head.ref)}`).catch(() => null);
+    head = moved?.data?.object?.sha ?? head;
+  }
+  return head;
+}
+
+async function githubChecksFor(target) {
+  const key = `${target.repo}|${target.pr ?? ''}|${target.sha ?? ''}|${target.branch ?? ''}`;
+  const hit = githubChecksCache.get(key);
+  if (hit && Date.now() - hit.at < 10_000) return hit.value;
+  const fetchedAt = Date.now();
+  const head = await githubHeadFor(target);
+  if (!head) return null;
+  const { repo } = target;
+  const [checkRuns, status, runs] = await Promise.all([
+    gh.get(`repos/${repo}/commits/${head}/check-runs?per_page=100`),
+    gh.get(`repos/${repo}/commits/${head}/status`),
+    gh.get(`repos/${repo}/actions/runs?head_sha=${head}&per_page=100`),
+  ]);
+  const workflowRuns = runs.data?.workflow_runs ?? [];
+  // Jobs only for runs that completed (a running run is pending whatever its
+  // jobs say), and only for the newest run of each workflow.
+  const jobs = new Map();
+  const done = latestRuns(workflowRuns.map((r) => ({ id: r.id, workflowId: r.workflow_id, workflow: r.name, status: r.status })))
+    .filter((r) => r.status === 'completed');
+  await Promise.all(done.map(async (r) => {
+    const all = [];
+    for (let page = 1; page <= 5; page++) {
+      const { data } = await gh.get(`repos/${repo}/actions/runs/${r.id}/jobs?filter=latest&per_page=100&page=${page}`);
+      all.push(...(data?.jobs ?? []));
+      if (all.length >= (data?.total_count ?? 0) || !(data?.jobs ?? []).length) break;
+    }
+    jobs.set(r.id, all);
+  }));
+  const value = parseGitHubChecks(head, checkRuns.data, status.data, { runs: workflowRuns, jobs, fetchedAt });
+  if (githubChecksCache.size > 200) githubChecksCache.clear();
+  githubChecksCache.set(key, { at: fetchedAt, value });
+  return value;
+}
+
+const CHECKS_SOURCE = {
+  glance: () => currentGlance(),
+  orphans: (glance) => findOrphans(activeRunJobs, glance.runners),
+  prChecks: githubChecksFor,
+  run: async (repo, id) => compactRun(shapeRun(repo, await gh.run(repo, id)), Date.now()),
+};
+
+function actionInfo(id) {
+  if (!Object.prototype.hasOwnProperty.call(ACTIONS, id)) return null;
+  const a = ACTIONS[id];
+  return {
+    id, label: a.label, danger: a.danger, confirm: a.confirm ?? null,
+    scope: scopeForAction(id), args: ACTION_ARGS[id] ?? [],
+  };
+}
+
+// An action's refusal (unknown runner, busy runner, no headroom) is the
+// caller's to read, in the API's error shape.
+function asApiError(err) {
+  if (err instanceof ActionError) {
+    return new ApiError(err.status, err.status === 404 ? 'not_found' : err.status === 409 ? 'refused' : 'invalid_args', err.message);
+  }
+  return err;
+}
+
+const API_CONTEXT = {
+  glance: () => currentGlance(),
+  billingGuard: () => billingGuardResult ?? billingGuardView(),
+  orphans: (glance) => findOrphans(activeRunJobs, glance.runners),
+  waitForChecks: (target, opts) => waitForChecks(target, CHECKS_SOURCE, opts),
+  readOnly: () => CONFIG.readOnly,
+  actions: () => ({
+    readOnly: CONFIG.readOnly,
+    items: Object.keys(ACTIONS).map(actionInfo),
+  }),
+  actionInfo,
+  previewAction: async (id, args) => {
+    try {
+      return ACTIONS[id].summary?.(args) ?? id;
+    } catch (err) {
+      throw asApiError(err);
+    }
+  },
+  runAction: async (id, args, principal) => {
+    try {
+      return await runAction(id, args, principal.name);
+    } catch (err) {
+      throw asApiError(err);
+    }
+  },
+  confirmations: { issue: issueConfirmation, consume: consumeConfirmation },
+  issueToken: ({ name, scopes }) => addToken(CONFIG.deviceTokensFile, { name, scopes, kind: 'token' }),
+};
+
 // ---------------------------------------------------------------- persistence
+
+const stepRecorder = new StepRecorder(db);
 
 const stmt = {
   upsertRun: db.prepare(`
@@ -578,7 +940,13 @@ function persistRun(run) {
     run.prNumber ?? null, run.actor ?? null, run.headCommitMsg ?? null);
 }
 
-function persistJob(job) {
+// `steps` is the job's step list as GitHub sent it, where the caller has it:
+// its setup steps are kept so a job's admission wait can be told from its work
+// (lib/steps.js). Costs no call: every job list already carries them.
+function persistJob(job, steps = null) {
+  if (steps) {
+    try { stepRecorder.record(job.id, steps); } catch (err) { warn('steps:', err.message); }
+  }
   stmt.upsertJob.run(job.id, job.runId, job.repo, job.name ?? null, job.status ?? null,
     job.conclusion ?? null, job.createdAt ?? null, job.startedAt ?? null, job.completedAt ?? null,
     job.runnerName, job.runnerId, JSON.stringify(job.labels ?? []), job.queuedMs, job.durationMs,
@@ -600,6 +968,34 @@ const lastVersionState = new Map();
 // restart does not blank the fleet.
 const hostState = new Map();
 const LOCAL_HOST_ID = CONFIG.replicaId;
+// A record under this machine's own id is the coordinator reporting itself
+// through the agent path; the live local entry always supersedes it, and once
+// it ages out it reads as a second host that has gone down.
+const remoteHosts = () => [...hostState.values()].filter((h) => h.id !== LOCAL_HOST_ID);
+
+// The hosts the daily Xcode label check reads (lib/xcode-label.js): this one
+// and every agent host, each with the runners it reported itself and the
+// labels GitHub lists for those exact names.
+function xcodeHosts(localRunners, elsewhere) {
+  const ghLabels = new Map((elsewhere ?? []).map((r) => [r.name, r.labels ?? []]));
+  const hosts = [{
+    name: CONFIG.hostName ?? 'this host',
+    labels: CONFIG.hostLabels,
+    xcode: localXcode,
+    runners: (localRunners ?? []).filter((r) => r.registered)
+      .map((r) => ({ name: r.name, dirName: r.dirName, labels: r.labels ?? [] })),
+  }];
+  for (const h of remoteHosts()) {
+    hosts.push({
+      name: h.name ?? h.id,
+      labels: h.labels ?? [],
+      xcode: h.xcode ?? null,
+      runners: (h.runners ?? []).filter((r) => ghLabels.has(r.name))
+        .map((r) => ({ name: r.name, dirName: r.dirName, labels: ghLabels.get(r.name) })),
+    });
+  }
+  return hosts;
+}
 
 const REMOTE_ACTIONS = new Set([
   'runner.duplicate',
@@ -632,6 +1028,37 @@ function remoteTargetFor(action, args) {
   const hostId = String(args.hostId ?? '');
   if (!hostId || hostId === LOCAL_HOST_ID) return null;
   return { hostId, repo: null };
+}
+
+// Every way of running an action ends here (the UI's /api/action and
+// /api/v1/actions/{id}), so each is sent to the right host, logged with who
+// ran it, and followed by a refresh.
+async function runAction(id, args, caller) {
+  const def = ACTIONS[id];
+  const started = Date.now();
+  log(`action ${id} ${JSON.stringify(args)}${caller ? ` by ${caller}` : ''}`);
+  try {
+    const remote = await queueRemoteAction(id, args);
+    const result = remote ?? await def.exec(args);
+    // The action decides what counts as success — see okCodes in actions.js.
+    const ok = result.ok ?? result.code === 0;
+    logCallerAction.run(started, id, JSON.stringify(args), result.command ?? null,
+      result.code ?? null, ok ? 1 : 0, (result.output ?? '').slice(0, 20000), caller);
+    // Local actions change launchd state; refresh so the UI does not show a
+    // runner as dead for another 15 seconds after you restarted it.
+    if (ha.isLeader) {
+      fastTick().catch(() => {});
+    } else {
+      reportSelfToHa()
+        .then(() => refreshStandbySnapshot())
+        .catch(() => {});
+    }
+    return { ok, ...result, durationMs: Date.now() - started };
+  } catch (err) {
+    logCallerAction.run(started, id, JSON.stringify(args), null, null, 0, String(err.message).slice(0, 4000), caller);
+    warn(`action ${id} failed: ${err.message}`);
+    throw err;
+  }
 }
 
 async function queueRemoteAction(action, args) {
@@ -691,6 +1118,8 @@ function hostRecordFromPayload(hostId, lastSeen, payload) {
     repos: payload.repos ?? [],
     host: payload.host ?? {},
     capacity: payload.capacity ?? null,
+    admission: payload.admission ?? null,
+    xcode: payload.xcode ?? null,
     runnerCount: runners.length,
     version: payload.version ?? 1,
     drained: Boolean(payload.drained),
@@ -1552,9 +1981,12 @@ function reposToPoll() {
 }
 
 // The ten-minute backfill is durable history, but it is too slow for a failure
-// that should be diagnosed before remediation decides whether to rerun it. Pull
+// that should be classified while it is still news. Pull
 // job detail and annotations for only the newest failed runs, under a tiny call
 // budget; the regular backfill still fills steps and older history.
+// Cancelled jobs already looked at for an admission-hold timeout: most are
+// superseded runs, which keep failure_class NULL and would be fetched again.
+const heldChecked = new Set();
 async function classifyRecentFailures(runs, maxCalls = 4) {
   let calls = 0;
   const hasJobs = db.prepare('SELECT 1 FROM jobs WHERE run_id = ? LIMIT 1');
@@ -1578,7 +2010,7 @@ async function classifyRecentFailures(runs, maxCalls = 4) {
       try {
         const jobs = await gh.jobsForRun(run.repo, run.id);
         calls++;
-        for (const raw of jobs) persistJob(shapeJob(run.repo, raw));
+        for (const raw of jobs) persistJob(shapeJob(run.repo, raw), raw.steps);
       } catch (err) {
         warn(`fast failure jobs ${run.repo}#${run.id}:`, err.message);
         continue;
@@ -1595,6 +2027,54 @@ async function classifyRecentFailures(runs, maxCalls = 4) {
       }
     }
   }
+
+  // A job that ran out of timeout-minutes while the admission hook held it
+  // concludes `cancelled`, like a superseded one, so the pass above never sees
+  // it, and the PR shows a red check nobody can explain from the log. Only
+  // cancelled runs the hook held are looked at, each job once.
+  const holds = db.prepare(`SELECT ts, event, runner, waited_s FROM admission_events WHERE run_id = ?`);
+  const cancelledJobs = db.prepare(`
+    SELECT id, repo, runner_name, started_at, completed_at FROM jobs
+    WHERE run_id = ? AND conclusion = 'cancelled' AND failure_class IS NULL AND id > 0`);
+  const cancelled = runs
+    .filter((run) => run.status === 'completed' && run.conclusion === 'cancelled'
+      && Date.now() - (Date.parse(run.updatedAt) || 0) <= 2 * 60 * 60 * 1000)
+    .sort((a, b) => new Date(b.updatedAt) - new Date(a.updatedAt));
+  for (const run of cancelled) {
+    if (calls >= maxCalls || (gh.rate.remaining != null && gh.rate.remaining <= CONFIG.backfillFloor)) break;
+    let events;
+    try { events = holds.all(String(run.id)); } catch { return; /* pre-migration db */ }
+    if (!events.some((e) => e.event === 'held')) continue;
+    if (!hasJobs.get(run.id)) {
+      try {
+        const jobs = await gh.jobsForRun(run.repo, run.id);
+        calls++;
+        for (const raw of jobs) persistJob(shapeJob(run.repo, raw), raw.steps);
+      } catch (err) {
+        warn(`fast held jobs ${run.repo}#${run.id}:`, err.message);
+        continue;
+      }
+    }
+    for (const job of cancelledJobs.all(run.id)) {
+      if (heldChecked.has(job.id)) continue;
+      if (calls >= maxCalls || (gh.rate.remaining != null && gh.rate.remaining <= CONFIG.backfillFloor)) break;
+      const held = heldSeconds(events, job);
+      if (held < HOLD_BLAME_MIN_S) {
+        heldChecked.add(job.id);
+        continue;
+      }
+      try {
+        const messages = await gh.failureAnnotations(job.repo, job.id);
+        calls++;
+        heldChecked.add(job.id);
+        const cls = classifyCancelled(messages, held);
+        if (cls) setClass.run(cls, `held ${Math.round(held / 60)} min by the admission hook; ${messages[0] ?? ''}`.slice(0, 2000), job.id);
+      } catch (err) {
+        warn(`fast held cause ${job.repo}#${job.id}:`, err.message);
+      }
+    }
+  }
+  if (heldChecked.size > 5000) heldChecked.clear();
 }
 
 // A run's final jobs were last fetched while the run was still active, so
@@ -1636,12 +2116,14 @@ async function fastTick(progress = null) {
   refreshGroups();
 
   stage(progress, 'local probes');
-  const [launchd, processes, vitals, shm] = await Promise.all([
+  const [launchd, processes, vitals, shm, xcode] = await Promise.all([
     launchdJobs(),
     runnerProcesses(),
     hostVitals(),
     sampleShm().catch((err) => { warn('shm sample:', err.message); return null; }),
+    sampleXcode().catch(() => null),
   ]);
+  localXcode = xcode;
 
   const repos = reposToPoll();
   const ghRunnersByRepo = new Map();
@@ -1650,7 +2132,7 @@ async function fastTick(progress = null) {
   // pushed out of view by newer completions. Both sources can contain the same
   // run, so merge by repo+id before shaping the active set. The copy of the
   // latest attempt wins: first-wins once kept a failed attempt from the recent
-  // page over its re-run from the in-progress page (jerv-ios #181, 10-11).
+  // page over its re-run from the in-progress page (jot-ios #181, 10-11).
   const rawRunsByKey = new Map();
   const rememberRun = (repo, run) => {
     const key = `${repo}:${run.id}`;
@@ -1668,8 +2150,12 @@ async function fastTick(progress = null) {
   const runnersKnownFor = new Set();
 
   stage(progress, `GitHub runners+runs for ${repos.length} repos`);
-  await Promise.all(
-    repos.map(async (repo) => {
+  // Bounded: each repo is five requests (runners, runs, three active-run
+  // statuses). All 39 repos at once was ~195 in flight, past GitHub's 100
+  // concurrent-request secondary limit; its 429 stopped every read until the
+  // backoff lifted (2026-10-14).
+  await mapWithConcurrency(repos, CONFIG.repoFetchConcurrency,
+    async (repo) => {
       // allSettled, not all: these are independent questions, and a failure to
       // list runs used to take the runner list down with it — which then made
       // every runner for that repo look deregistered.
@@ -1694,10 +2180,14 @@ async function fastTick(progress = null) {
       } else {
         failures.push({ repo, message: activeRunsRes.reason?.message ?? String(activeRunsRes.reason) });
       }
-    })
-  );
+    });
 
   const allRuns = [...rawRunsByKey.values()].map(({ repo, run }) => shapeRun(repo, run, groups));
+
+  // Not awaited: its PR lookups and cancels must not stretch the tick. It
+  // never overlaps itself and runs at most every five minutes.
+  prSweep.maybeRun([...rawRunsByKey.values()], started)
+    ?.catch((err) => warn('closed-PR sweep:', err.message));
 
   // Only worth showing when it survived the retries inside gh.get().
   //
@@ -1738,6 +2228,24 @@ async function fastTick(progress = null) {
   holdLocalDrains(runners, started);
   const localDrain = hostDrainState(CONFIG.root);
 
+  // The night cap's window, worked out once per tick. While it is enforcing,
+  // the headroom gate refuses new runners (each would only be parked) and the
+  // queue classifier names the cap as the cause of what it holds.
+  const nightCfg = nightCapConfig({ root: CONFIG.root });
+  const nightWin = nightWindow(started, nightCfg);
+  const nightCtx = nightCfg.mode === 'enforce' && nightWin.active
+    ? {
+      active: true,
+      until: nightWin.until,
+      maxBusy: nightCfg.maxBusy,
+      window: `${nightWin.start}-${nightWin.end}`,
+      busy: busyCount(runners),
+      host: CONFIG.hostName ?? 'this host',
+      hostId: LOCAL_HOST_ID,
+      endsAt: nightWin.endsAt,
+    }
+    : null;
+
   // Fleet-wide runner list: local runners plus runners on agent hosts, enriched
   // with agent heartbeat data (workingLocally, drainState, launchdState).
   // Used for sizing, queue classification, and placement decisions.
@@ -1765,14 +2273,17 @@ async function fastTick(progress = null) {
   // Which runner claimed each active run is a per-job fact, so it costs an extra
   // call. Spend it only on active runs — that is where the question is live.
   stage(progress, `jobs for ${active.length} active runs`);
+  const stepsByRun = new Map();
   await mapWithConcurrency(
     active,
     CONFIG.jobFetchConcurrency,
     async (run) => {
       try {
-        const jobs = (await gh.jobsForRun(run.repo, run.id)).map((j) => shapeJob(run.repo, j));
+        const raw = await gh.jobsForRun(run.repo, run.id);
+        stepsByRun.set(run.id, { repo: run.repo, runId: run.id, jobs: raw.map(trimJob) });
+        const jobs = raw.map((j) => shapeJob(run.repo, j));
         run.jobs = jobs;
-        for (const j of jobs) persistJob(j);
+        jobs.forEach((j, i) => persistJob(j, raw[i].steps));
         const claimed = jobs.find((j) => j.runnerName);
         run.runnerName = claimed?.runnerName ?? null;
         run.onThisHost = jobs.some((j) => runners.some((r) => r.name === j.runnerName));
@@ -1782,6 +2293,7 @@ async function fastTick(progress = null) {
       }
     }
   );
+  activeRunJobs = [...stepsByRun.values()];
 
   // A busy runner with no timeout can block its repo indefinitely. Compare each
   // live run with the p95 of its own workflow (falling back to repo/fleet
@@ -1831,7 +2343,7 @@ async function fastTick(progress = null) {
   host.diskForecast = forecast;
   host.diskFloorEtaMs = forecast?.etaMs ?? null;
 
-  const capacity = headroom({ host, runners, limits: settings.limits() });
+  const capacity = headroom({ host, runners, limits: settings.limits(), nightCap: nightCtx });
 
   // Fleet-wide capacity: if any connected, non-stale, non-drained agent has
   // headroom, the queue classifier should not report HOST_SATURATION for a
@@ -1893,6 +2405,17 @@ async function fastTick(progress = null) {
     }
   })();
 
+  // GitHub's runner list sometimes calls a working runner offline. Mark the
+  // runners the host shows alive before anything reasons about "offline":
+  // the classifier, drift and the verdict all read the mark (lib/state.js).
+  markGitHubDisagreement(runners, active);
+  const disagreeing = markGitHubDisagreement(fleetRunners, active);
+  if (disagreeing !== lastDisagreeing) {
+    if (disagreeing) log(`github: ${disagreeing} runner(s) listed offline that the host shows alive: ${fleetRunners.filter((r) => r.ghDisagrees).map((r) => r.name).slice(0, 8).join(', ')}`);
+    else if (lastDisagreeing) log('github: runner list agrees with the host again');
+    lastDisagreeing = disagreeing;
+  }
+
   const classifyRun = (run) => {
     const runLabels = queuedJobLabels(run);
     return classifyQueueCause({
@@ -1906,12 +2429,22 @@ async function fastTick(progress = null) {
       collector: { lastError: ghError, repoErrors },
       runLabels,
       lintFinding: lintFindingForRun(run, criticalLintFindings, runLabels),
+      nightCap: nightCtx,
     });
   };
 
   const drift = deriveDrift({
     runners, elsewhere, active, repos: repoRoster, now: started, classify: classifyRun,
   });
+  // A runner label that names an Xcode its host no longer gives its jobs
+  // (Xcode updated or reselected under it). Each host's own runner list,
+  // joined to GitHub's labels by exact name: the labels come from the polling
+  // above, so this costs no API call.
+  try {
+    drift.push(...xcodeLabelDrift(xcodeHosts(runners, elsewhere)));
+  } catch (err) {
+    warn('xcode labels:', err.message);
+  }
 
   // Persist cause TRANSITIONS only, never one row per tick. A run stuck for an
   // hour is one row that changes when the diagnosis changes, which is what makes
@@ -1982,6 +2515,8 @@ async function fastTick(progress = null) {
     active,
     recent,
     repos: repoRoster,
+    // Is anything running or kept at GitHub? (lib/billing-guard.js, daily)
+    billingGuard: billingGuardView(),
     drift,
     projects: groups.order,
     // Published on every tick, not computed when a button is pressed, so the UI
@@ -2027,6 +2562,8 @@ async function fastTick(progress = null) {
       // list is already computed above for the message.
       failedRepos: failedRepos.length,
       transientRetries: gh.transientRetries,
+      apiUsage: gh.usage,
+      apiWindow: { ...gh.window, share: CONFIG.githubShare, limit: gh.rate.limit },
       fastMs: currentCadence(active, runners),
       tokenSource: gh.tokenSource ?? null,
       backfill: { ...backfill.progress },
@@ -2079,8 +2616,16 @@ async function fastTick(progress = null) {
     },
   };
   try {
+    stage(progress, 'night cap');
+    snapshot.nightCap = runNightCap(snapshot, runners, started, nightCfg, nightWin, localDrain === 'off');
+  } catch (err) {
+    warn('night cap:', err.message);
+  }
+  try {
     const publicRepos = new Set((repoRoster ?? []).filter((r) => r.private === false).map((r) => r.fullName));
-    const etas = estimateQueue({ queue: snapshot.queue, active, baselines: etaBaselines(started), now: started, publicRepos });
+    const etas = estimateQueue({
+      queue: snapshot.queue, active, baselines: etaBaselines(started), now: started, publicRepos, nightCap: nightCtx,
+    });
     for (const q of snapshot.queue) {
       const e = etas.get(q.id);
       if (e) Object.assign(q, { etaStartMs: e.etaStartMs, etaDoneMs: e.etaDoneMs, etaBasis: e.basis });
@@ -2106,6 +2651,9 @@ async function fastTick(progress = null) {
     await ha.publishSnapshot(snapshot).catch((err) => warn('publish shared snapshot:', err.message));
   }
   publish();
+
+  // Checks on their own clock, raised as alert rows (lib/alerts.js).
+  snapshot.periodicAlerts = periodicAlerts(started);
 
   if (alerts) {
     if (CONFIG.databaseUrl) {
@@ -2158,12 +2706,68 @@ async function runTiers(snap, localRunners, now) {
   const standby = TIERS.standbyHosts.map((id) => {
     const h = findHost(id);
     return h
-      ? { id: h.id, name: h.name, lastHeartbeat: h.lastHeartbeat, memPressure: h.host?.memPressure ?? null, off: Boolean(h.off) }
-      : { id, name: id, lastHeartbeat: null, memPressure: null, off: false };
+      ? {
+        id: h.id, name: h.name, lastHeartbeat: h.lastHeartbeat, memPressure: h.host?.memPressure ?? null, off: Boolean(h.off),
+        // Null from an agent too old to report it: unknown, never "blocked".
+        cannotAdmit: h.admission?.blocked ?? null,
+      }
+      : { id, name: id, lastHeartbeat: null, memPressure: null, off: false, cannotAdmit: null };
   });
+  // The hook's lanes (FLEET_ADMIT_LANES and their caps and patterns) are read
+  // from fleet.env on every step, as the hook reads them for every job: they
+  // are not in the plist. A remote primary's are taken to be the same.
+  let fleetEnv = {};
+  try { fleetEnv = parseEnvFile(readFileSync(join(CONFIG.root, 'fleet.env'), 'utf8')); } catch { /* none */ }
+  const laneEnv = { ...process.env, ...fleetEnv };
+  const laneCaps = tiersLaneCaps(laneEnv);
+  const config = laneCaps ? { ...TIERS, caps: { ...TIERS.caps, ...laneCaps } } : TIERS;
+  const lanePatterns = admitLaneSettings(laneEnv);
+  const laneCache = new Map();
+  const laneOf = (repo, job) => {
+    const key = `${repo}\u0000${job}`;
+    if (!laneCache.has(key)) {
+      laneCache.set(key, admitLaneOf({
+        repo, job, ...lanePatterns,
+        history: (r, j) => jobClass.lookup({ repo: r, job: j }).class,
+      }).lane);
+    }
+    return laneCache.get(key);
+  };
+  // Each primary runner's current job: the hook's own lane for it while its
+  // newest line is about that run, else GitHub's job on that runner put
+  // through the hook's order, else none (heavy in tiers, as in the hook).
+  const hookLanes = laneCaps ? admission.currentLanes(primaryIsLocal ? undefined : primaryId) : new Map();
+  const jobOn = new Map();
+  const runsById = new Map();
+  for (const run of snap.active ?? []) {
+    runsById.set(run.id, run);
+    for (const j of run.jobs ?? []) {
+      if (j.runnerName && j.status !== 'completed') jobOn.set(j.runnerName, { repo: run.repo, name: j.name, runId: run.id });
+    }
+  }
+  const runnerLane = (r) => {
+    if (!laneCaps || r.hostId !== primaryId || !(r.workingLocally || r.ghBusy)) return null;
+    const hook = hookLanes.get(r.name);
+    const gh = jobOn.get(r.name);
+    if (hook && (!gh || !hook.run || String(hook.run) === String(gh.runId))) return hook.lane === 'light' ? 'light' : 'heavy';
+    return gh?.name ? laneOf(gh.repo, gh.name) : null;
+  };
+  // A queued run's lanes: those of its queued self-hosted jobs.
+  const queueLanes = (q) => {
+    if (!laneCaps) return null;
+    const jobs = (runsById.get(q.id)?.jobs ?? []).filter((j) => j.status === 'queued' && j.name);
+    const selfHosted = jobs.filter((j) => (j.labels ?? []).some((l) => String(l).toLowerCase() === 'self-hosted'));
+    const lanes = [...new Set((selfHosted.length ? selfHosted : jobs).map((j) => laneOf(q.repo, j.name)))];
+    return lanes.length ? lanes : null;
+  };
+
+  // The coordinator's own hook reads its own fleet.env; so does this.
+  const primaryAdmission = primaryIsLocal
+    ? admissionBlocker(snap.host ?? {}, admissionSettings({ root: CONFIG.root }))
+    : primaryHost?.admission?.blocked ?? null;
 
   const { state, decision } = decideTiers({
-    config: TIERS,
+    config,
     now,
     state: tiersState,
     primary: {
@@ -2171,6 +2775,7 @@ async function runTiers(snap, localRunners, now) {
       lastHeartbeat: primaryIsLocal ? now : primaryHost?.lastHeartbeat ?? null,
       memPressure: primaryIsLocal ? snap.host?.memPressure ?? null : primaryHost?.host?.memPressure ?? null,
       off: primaryIsLocal ? hostDrainState(CONFIG.root) === 'off' : Boolean(primaryHost?.off),
+      cannotAdmit: primaryAdmission,
       rungs: primaryRungs(lastVerdict?.verdict, lastVerdict?.runners?.values?.() ?? [], {
         primaryId, primaryIsLocal, staleHostIds,
       }),
@@ -2190,9 +2795,11 @@ async function runTiers(snap, localRunners, now) {
       drainState: r.drainState ?? null,
       drainBy: r.drainBy ?? null,
       ephemeral: Boolean(r.ephemeral),
+      lane: runnerLane(r),
     })),
     queue: (snap.queue ?? []).map((q) => ({
       id: q.id, repo: q.repo, labels: q.labels ?? [], queuedSinceMs: q.queuedSinceMs ?? 0, cause: q.cause ?? null,
+      lanes: queueLanes(q),
     })),
   });
 
@@ -2208,7 +2815,9 @@ async function runTiers(snap, localRunners, now) {
     const what = decision.actions.length
       ? decision.actions.map((a) => `${a.action} ${a.name}`).join(', ')
       : 'no runner changes';
-    log(`tiers[${decision.mode}${act || !decision.actions.length ? '' : ', not applied'}]: overflow ${decision.overflow} — ${decision.reason}; ${what}`);
+    const laneLine = Object.entries(decision.lanes).map(([k, l]) => `${k} ${l.busy}/${l.cap}`).join(', ');
+    const released = decision.release ? Object.keys(decision.release.runners).length : 0;
+    log(`tiers[${decision.mode}${act || !decision.actions.length ? '' : ', not applied'}]: overflow ${decision.overflow} — ${decision.reason}; lanes ${laneLine || 'none'}; ${released} slotted; ${what}`);
     tiersSignature = signature;
   }
   if (transition && TIERS.mode !== 'off') {
@@ -2267,18 +2876,83 @@ async function runTiers(snap, localRunners, now) {
   };
 }
 
+// One step of the night cap (lib/night-cap.js, docs/admission-and-scaling.md):
+// this host's runners only, carried out with drain-runner.sh --by=night-cap on
+// the same chain as the tiers controller's drains, so the two never race over
+// one runner. Only markers it wrote are ever resumed.
+function runNightCap(snap, localRunners, now, config, window, hostOff) {
+  const causes = new Map((snap.queue ?? []).map((q) => [q.id, q.cause]));
+  const { state, decision } = decideNightCap({
+    config,
+    window,
+    now,
+    state: nightCapState,
+    hostOff,
+    runners: localRunners.map((r) => ({
+      name: r.name,
+      dirName: r.dirName ?? null,
+      repo: r.repo,
+      labels: r.labels ?? [],
+      ghStatus: r.ghStatus,
+      ghUnknown: Boolean(r.ghUnknown),
+      workingLocally: Boolean(r.workingLocally),
+      ghBusy: Boolean(r.ghBusy),
+      drainState: r.drainState ?? null,
+      drainBy: r.drainBy ?? null,
+      ephemeral: Boolean(r.ephemeral),
+    })),
+    jobs: queuedJobs(snap.active ?? [], now, causes),
+  });
+
+  // A standby replica, or a read-only daemon, decides but never acts.
+  const mayAct = !CONFIG.readOnly && (!CONFIG.databaseUrl || ha.isLeader);
+  const act = decision.applied && mayAct;
+  nightCapState = act ? state : { ...state, pending: nightCapState?.pending ?? {} };
+
+  const signature = `${decision.active}|${decision.actions.map((a) => `${a.action}:${a.name}`).sort().join(',')}`;
+  if (signature !== nightCapSignature) {
+    const what = decision.actions.length
+      ? decision.actions.map((a) => `${a.action} ${a.name}`).join(', ')
+      : 'no runner changes';
+    log(`night cap[${decision.mode}${act || !decision.actions.length ? '' : ', not applied'}]: ${decision.reason}; ${what}`);
+    for (const p of decision.problems) warn(`night cap: ${p}`);
+    nightCapSignature = signature;
+  }
+  if (act && decision.actions.length) {
+    for (const a of decision.actions) {
+      try {
+        stmt.insertEvent.run(now, a.name, a.repo ?? null, 'night-cap', `${a.action}: ${a.reason}`);
+      } catch { /* event log is best-effort */ }
+      nightCapHistory.unshift({ ts: now, ...a });
+      tiersLocalChain = tiersLocalChain.then(() => drainLocal(a, NIGHT_CAP_OWNER, 'night cap')).catch((err) => warn('night cap local:', err.message));
+    }
+    nightCapHistory.length = Math.min(nightCapHistory.length, 40);
+  }
+  return {
+    ...decision,
+    applied: act,
+    host: CONFIG.hostName ?? null,
+    deferred: decision.deferred.slice(0, 20),
+    history: nightCapHistory.slice(0, 20),
+  };
+}
+
 // drain-runner.sh does the work, as it does for the Drain button: it knows to
 // let a busy runner finish its job and refuses a marker somebody else wrote.
-function tiersLocal(a) {
+function drainLocal(a, by, who) {
   const flag = a.action === 'drain' ? '--drain' : '--resume';
   return new Promise((resolve) => {
-    execFile('./scripts/drain-runner.sh', [a.dirName, flag, `--by=${DRAIN_OWNER}`],
+    execFile('./scripts/drain-runner.sh', [a.dirName, flag, `--by=${by}`],
       { cwd: CONFIG.root, timeout: 60_000, maxBuffer: 256 * 1024 },
       (err, stdout, stderr) => {
-        if (err) warn(`tiers: ${a.action} ${a.name} failed:`, String(stderr || err.message).trim().slice(0, 300));
+        if (err) warn(`${who}: ${a.action} ${a.name} failed:`, String(stderr || err.message).trim().slice(0, 300));
         resolve();
       });
   });
+}
+
+function tiersLocal(a) {
+  return drainLocal(a, DRAIN_OWNER, 'tiers');
 }
 
 // A drained runner on this host whose service is running anyway is drained
@@ -2321,7 +2995,8 @@ function holdLocalDrains(runners, now) {
 // building" with no API call at all.
 function currentCadence(active, runners) {
   const busy = active.length > 0 || runners.some((r) => r.workingLocally || r.ghBusy);
-  return busy ? CONFIG.fastMs : CONFIG.idleMs;
+  const own = { ownSpent: gh.window.resetAt === gh.rate.resetAt ? gh.window.spent : 0, share: CONFIG.githubShare };
+  return Math.max(busy ? CONFIG.fastMs : CONFIG.idleMs, budgetCadenceMs({ ...gh.rate, ...own }));
 }
 
 // Records what an autoscaler WOULD do for each queued repo — purely for
@@ -2632,6 +3307,10 @@ async function slowTick() {
       warn(`billing probe for ${billingOrg}:`, err.message);
     }
   }
+
+  // The billing guard, once a day. Not awaited: it is ~2 calls per private
+  // repo, and the next slow tick should not wait on them.
+  maybeBillingGuard().catch((err) => warn('billing guard:', err.message));
 }
 
 // --------------------------------------------------------------------- server
@@ -2655,9 +3334,9 @@ const SECURITY_HEADERS = {
   // proxy that sets a stricter CSP.
 };
 
-function json(res, body, status = 200) {
+function json(res, body, status = 200, headers = {}) {
   const text = JSON.stringify(body);
-  res.writeHead(status, { ...SECURITY_HEADERS, 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
+  res.writeHead(status, { ...SECURITY_HEADERS, 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store', ...headers });
   res.end(text);
 }
 
@@ -2678,6 +3357,15 @@ async function serveStatic(res, urlPath) {
   res.end(body);
 }
 
+// owner/repo for an artifact folder's name, from the repositories the fleet
+// tracks, so a run folder can link to its run log. Null when two owners hold
+// the name or the fleet does not know it.
+function artifactRepo(name) {
+  const want = String(name).toLowerCase();
+  const hits = (snapshot.repos ?? []).filter((r) => r.fullName?.split('/')[1]?.toLowerCase() === want);
+  return hits.length === 1 ? hits[0].fullName : null;
+}
+
 // Rejected Host values are logged so an operator who reaches the dashboard by a
 // name we did not discover sees why, rather than only a 421 in the browser.
 // Throttled per host so a scanner cannot fill the log.
@@ -2688,6 +3376,28 @@ function logRejectedHost(host) {
   if (rejectedHostLog.size > 200) rejectedHostLog.clear();
   rejectedHostLog.set(host, now);
   warn(`refused request for unrecognised Host "${host}" — if that is a real name for this machine, add it to FLEET_ALLOWED_HOSTS`);
+}
+
+// What /api/v1 and /mcp need from a request: who sent it, its body, and a
+// signal that fires when the caller hangs up, so a long-poll stops at its
+// next tick. Returns { error } instead when the request is refused.
+async function programRequest(req, res) {
+  const who = principalFor(req);
+  if (who.error) return { error: who.error };
+  let body = '';
+  if (req.method !== 'GET' && req.method !== 'HEAD') {
+    // Same rule as the UI's write routes: a page in another tab cannot set
+    // Authorization, and this closes what is left.
+    const origin = sameOrigin(req, authConfig());
+    if (!origin.ok) return { error: { status: origin.status, code: 'cross_origin', message: origin.error, hint: null } };
+    for await (const chunk of req) {
+      body += chunk;
+      if (body.length > 16384) return { error: { status: 413, code: 'too_large', message: 'body too large', hint: null } };
+    }
+  }
+  const gone = new AbortController();
+  res.on('close', () => gone.abort());
+  return { principal: who.principal, body, signal: gone.signal };
 }
 
 const server = http.createServer(async (req, res) => {
@@ -2705,6 +3415,41 @@ const server = http.createServer(async (req, res) => {
   }
   const url = new URL(req.url, 'http://localhost');
 
+  if (url.pathname === ARTIFACTS_PREFIX || url.pathname.startsWith(`${ARTIFACTS_PREFIX}/`)) {
+    try {
+      return await handleArtifacts(req, res, url, {
+        root: CONFIG.artifactsRoot,
+        rootLabel: CONFIG.artifactsRoot.replace(os.homedir(), '~'),
+        githubRepo: artifactRepo,
+      });
+    } catch (err) {
+      warn('artifacts:', err.message);
+      if (!res.headersSent) return json(res, { error: 'could not read the artifact' }, 500);
+      return res.destroy();
+    }
+  }
+
+  if (url.pathname === API_PREFIX || url.pathname.startsWith(`${API_PREFIX}/`)) {
+    const v1 = { 'fleet-api-version': '1' };
+    const r = await programRequest(req, res);
+    if (r.error) return json(res, { error: r.error }, r.error.status, v1);
+    const out = await handleApi({ method: req.method, url, ...r }, API_CONTEXT);
+    if (res.destroyed) return;
+    return json(res, out.body, out.status, out.headers);
+  }
+
+  if (url.pathname === '/mcp') {
+    const r = await programRequest(req, res);
+    if (r.error) return json(res, { error: r.error }, r.error.status);
+    const out = await handleMcp({ method: req.method, headers: req.headers, ...r }, API_CONTEXT);
+    if (res.destroyed) return;
+    if (!out.body) {
+      res.writeHead(out.status, SECURITY_HEADERS);
+      return res.end();
+    }
+    return json(res, out.body, out.status, out.headers);
+  }
+
   if (url.pathname === '/api/access') {
     const ctx = viewerContext(req);
     return json(res, {
@@ -2714,6 +3459,7 @@ const server = http.createServer(async (req, res) => {
       host: CONFIG.host,
       port: CONFIG.port,
       readOnly: CONFIG.readOnly,
+      publicUrl: publicServer ? `${PUBLIC_URL}/mcp` : null,
     });
   }
 
@@ -2721,13 +3467,14 @@ const server = http.createServer(async (req, res) => {
 
   if (url.pathname === '/metrics') {
     const now = Date.now();
-    const staleHosts = [...hostState.values()].filter((h) =>
+    const remotes = remoteHosts();
+    const staleHosts = remotes.filter((h) =>
       !h.lastHeartbeat || now - h.lastHeartbeat > STALE_HEARTBEAT_MS
     ).length;
     const body = renderPrometheusMetrics(snapshot, {
       now,
       collectorStaleMs: CONFIG.collectorStaleMs,
-      hostCount: 1 + hostState.size,
+      hostCount: 1 + remotes.length,
       hostStaleCount: staleHosts,
     });
     res.writeHead(200, {
@@ -2744,6 +3491,10 @@ const server = http.createServer(async (req, res) => {
     if (!postureCache || url.searchParams.get('refresh') === '1') await refreshPosture();
     return json(res, postureCache ?? { items: [], open: 0 });
   }
+
+  // The closed-PR sweep's switches and what its last pass found (or, in dry
+  // run, would cancel). Readable without a token, like /api/settings.
+  if (url.pathname === '/api/sweeps/closed-prs') return json(res, prSweep.status());
 
   if (url.pathname === '/api/timeline') {
     const days = Math.min(Math.max(Number(url.searchParams.get('days') ?? 7) || 7, 1), 30);
@@ -2882,31 +3633,6 @@ const server = http.createServer(async (req, res) => {
     return json(res, rows);
   }
 
-  // Readable without a token: the autofix bridge reads this to decide whether
-  // to rerun or escalate a failed run, and it holds no control token.
-  if (url.pathname === '/api/remediation-candidates') {
-    try {
-      return json(res, remediationCandidates(db));
-    } catch (err) {
-      warn('remediation-candidates:', err.message);
-      return json(res, { error: err.message }, 500);
-    }
-  }
-
-  if (url.pathname === '/api/autofix/status') {
-    try {
-      const response = await fetch(CONFIG.autofixStatusUrl, {
-        headers: { accept: 'application/json' },
-        signal: AbortSignal.timeout(2500),
-      });
-      if (!response.ok) throw new Error(`autofix bridge returned ${response.status}`);
-      const body = await response.json();
-      return json(res, { available: true, ...body });
-    } catch (err) {
-      return json(res, { available: false, error: err.message }, 503);
-    }
-  }
-
   if (url.pathname === '/api/queue-history') {
     const hours = Math.min(Math.max(Number(url.searchParams.get('hours') ?? 24), 1), 24 * 90);
     const repo = url.searchParams.get('repo');
@@ -2984,6 +3710,8 @@ const server = http.createServer(async (req, res) => {
     }
   }
 
+  if (url.pathname === '/api/billing-guard') return json(res, billingGuardResult ?? billingGuardView());
+
   if (url.pathname === '/api/autoscale') {
     try {
       const decisions = db.prepare(
@@ -3009,11 +3737,82 @@ const server = http.createServer(async (req, res) => {
     }
   }
 
+  // The lane hooks/job-started.sh should put a job in: { class, p50Ms, n }.
+  // Read-only, from this database's own history; cheap and cached.
+  if (url.pathname === '/api/job-class') {
+    try {
+      return json(res, jobClass.lookup({
+        repo: url.searchParams.get('repo'),
+        job: url.searchParams.get('job'),
+        shortS: url.searchParams.get('short_s'),
+      }));
+    } catch (err) {
+      if (!err.status) warn('job-class api:', err.message);
+      return json(res, { error: err.message }, err.status ?? 500);
+    }
+  }
+
+  // Host load1 p50/p90 by busy runners, for tuning the heavy-lane limit
+  // (`cockpit load`).
+  if (url.pathname === '/api/load-by-busy') {
+    try {
+      return json(res, {
+        ...loadByBusy(db, { days: url.searchParams.get('days') ?? 7, hostId: CONFIG.replicaId }),
+        cores: os.cpus().length,
+        lanes: admission.summary().lanes,
+      });
+    } catch (err) {
+      warn('load-by-busy api:', err.message);
+      return json(res, { error: err.message }, 500);
+    }
+  }
+
+  // Tonight's nightly dispatches and their runs (lib/nightly.js).
+  if (url.pathname === '/api/nightly') {
+    try {
+      return json(res, nightly());
+    } catch (err) {
+      warn('nightly api:', err.message);
+      return json(res, { error: err.message }, 500);
+    }
+  }
+
+  // The CI speed plan's measures over a window (lib/speed.js): `cockpit speed`.
+  if (url.pathname === '/api/speed') {
+    try {
+      const until = url.searchParams.get('until');
+      const pins = url.searchParams.get('refresh') === '1' ? lanePins.refresh() : lanePins.current();
+      return json(res, {
+        ...speedMeasures(db, {
+          days: url.searchParams.get('days') ?? 14,
+          until: until ? (Date.parse(until) || Number(until) || Date.now()) : Date.now(),
+        }),
+        lanePins: pins,
+      });
+    } catch (err) {
+      warn('speed api:', err.message);
+      return json(res, { error: err.message }, 500);
+    }
+  }
+
   if (url.pathname === '/api/run-status') {
     try {
       return json(res, await runStatus.lookup(url.searchParams.get('repo'), url.searchParams.get('run')));
     } catch (err) {
       if (!err.status) warn('run-status api:', err.message);
+      return json(res, { error: err.message }, err.status ?? 502);
+    }
+  }
+
+  // Whether a held job's run belongs to a PR carrying the priority label
+  // (hooks/common.sh, PRIORITY LANE): { priority, pr, label }.
+  if (url.pathname === '/api/job-priority') {
+    try {
+      return json(res, await jobPriority.lookup(
+        url.searchParams.get('repo'), url.searchParams.get('run'), url.searchParams.get('label'),
+      ));
+    } catch (err) {
+      if (!err.status) warn('job-priority api:', err.message);
       return json(res, { error: err.message }, err.status ?? 502);
     }
   }
@@ -3131,29 +3930,10 @@ const server = http.createServer(async (req, res) => {
     if (!def) return json(res, { error: `unknown action: ${parsed.action}` }, 404);
 
     const args = parsed.args ?? {};
-    const started = Date.now();
-    log(`action ${parsed.action} ${JSON.stringify(args)}`);
     try {
-      const remote = await queueRemoteAction(parsed.action, args);
-      const result = remote ?? await def.exec(args);
-      // The action decides what counts as success — see okCodes in actions.js.
-      const ok = result.ok ?? result.code === 0;
-      logAction.run(started, parsed.action, JSON.stringify(args), result.command ?? null,
-        result.code ?? null, ok ? 1 : 0, (result.output ?? '').slice(0, 20000));
-      // Local actions change launchd state; refresh so the UI does not show a
-      // runner as dead for another 15 seconds after you restarted it.
-      if (ha.isLeader) {
-        fastTick().catch(() => {});
-      } else {
-        reportSelfToHa()
-          .then(() => refreshStandbySnapshot())
-          .catch(() => {});
-      }
-      return json(res, { ok, ...result, durationMs: Date.now() - started });
+      return json(res, await runAction(parsed.action, args, principalFor(req).principal?.name ?? null));
     } catch (err) {
       const status = err instanceof ActionError ? err.status : 500;
-      logAction.run(started, parsed.action, JSON.stringify(args), null, null, 0, String(err.message).slice(0, 4000));
-      warn(`action ${parsed.action} failed: ${err.message}`);
       return json(res, { ok: false, error: err.message }, status);
     }
   }
@@ -3222,6 +4002,7 @@ const server = http.createServer(async (req, res) => {
     const fleetRunners = buildFleetRunners(
       snapshot.runners ?? [], snapshot.elsewhere ?? [], hostState
     );
+    markGitHubDisagreement(fleetRunners, snapshot.active ?? []);
     const lintFindings = (() => {
       try {
         const runnersByRepo = new Map();
@@ -3268,8 +4049,11 @@ const server = http.createServer(async (req, res) => {
     }
     const auth = authorizeHost(req, hostId);
     if (!auth.ok) return json(res, { error: auth.error }, auth.status);
-    if (!Array.isArray(body.runners) || body.runners.length > 64) {
-      return json(res, { error: 'runners must be an array of at most 64' }, 400);
+    // 256, not 64: an agent host reports every runner it has, and a former
+    // coordinator (ultra, 80 runners when forge took over on 2026-11-24) is far
+    // past 64. The body cap above still bounds the request.
+    if (!Array.isArray(body.runners) || body.runners.length > MAX_HOST_RUNNERS) {
+      return json(res, { error: `runners must be an array of at most ${MAX_HOST_RUNNERS}` }, 400);
     }
 
     const now = Date.now();
@@ -3289,6 +4073,8 @@ const server = http.createServer(async (req, res) => {
           runners: body.runners,
           host: hostVitalsIn,
           capacity: body.capacity ?? null,
+          admission: body.admission ?? null,
+          xcode: body.xcode ?? null,
           repos: body.repos ?? [],
           // Persisted with the rest so a coordinator restart does not put a
           // deliberately drained host back into rotation the moment it comes up,
@@ -3312,6 +4098,8 @@ const server = http.createServer(async (req, res) => {
         repos: body.repos ?? [],
         host: body.host ?? {},
         capacity: body.capacity ?? null,
+        admission: body.admission ?? null,
+        xcode: body.xcode ?? null,
         runnerCount: body.runners.length,
         version: body.version ?? 1,
         drained: Boolean(body.drained),
@@ -3373,7 +4161,24 @@ const server = http.createServer(async (req, res) => {
       }
     }
 
-    return json(res, { ok: true, commands, ...(admissionAccepted != null ? { admissionAccepted } : {}) });
+    // Playwright outcomes that host's job hooks spooled (hooks/job-completed.sh),
+    // acknowledged by count the same way. Without this, a test run on any host
+    // but the coordinator never reached test_outcomes.
+    let testOutcomesAccepted;
+    if (Array.isArray(body.testOutcomeLines)) {
+      try {
+        testOutcomesAccepted = ingestShippedOutcomes(db, body.testOutcomeLines).accepted;
+      } catch (err) {
+        warn(`test outcomes from ${hostId}:`, err.message);
+      }
+    }
+
+    return json(res, {
+      ok: true,
+      commands,
+      ...(admissionAccepted != null ? { admissionAccepted } : {}),
+      ...(testOutcomesAccepted != null ? { testOutcomesAccepted } : {}),
+    });
   }
 
   if (url.pathname === '/api/host/results' && req.method === 'POST') {
@@ -3470,7 +4275,7 @@ const server = http.createServer(async (req, res) => {
       drained: Boolean(hostDrainState(CONFIG.root)),
       off: hostDrainState(CONFIG.root) === 'off',
     };
-    const merged = mergeHostSnapshots({ hosts: [local, ...hostState.values()] });
+    const merged = mergeHostSnapshots({ hosts: [local, ...remoteHosts()] });
     for (const h of merged.hosts) h.impact = snapshot.hostImpact?.[h.id] ?? null;
 
     // Recent placement decisions for the Hosts tab. Operators need to see why
@@ -3613,7 +4418,28 @@ const server = http.createServer(async (req, res) => {
     if (CONFIG.readOnly) return json(res, { error: 'read-only mode' }, 403);
     const pairAuth = authorizeRequest(req);
     if (!pairAuth.ok) return json(res, { error: pairAuth.error }, pairAuth.status);
-    const code = createPairingCode();
+    // Optional { scopes }: a code for a chat tool's OAuth sign-in can grant
+    // less than a browser pairing does. Only a session holding every scope
+    // may hand out every scope.
+    let scopes = null;
+    let startBody = '';
+    for await (const chunk of req) {
+      startBody += chunk;
+      if (startBody.length > 1024) return json(res, { error: 'body too large' }, 413);
+    }
+    if (startBody.trim()) {
+      let parsed;
+      try { parsed = JSON.parse(startBody); } catch { return json(res, { error: 'malformed JSON' }, 400); }
+      if (parsed.scopes != null) {
+        scopes = parseScopes(parsed.scopes);
+        if (!scopes) return json(res, { error: 'scopes must be a comma-separated list of read, act, act:danger' }, 400);
+      }
+    }
+    const pairer = principalFor(req).principal;
+    if (pairer && !ALL_SCOPES.every((s) => pairer.scopes.includes(s))) {
+      return json(res, { error: 'only the master token or a fully scoped device can start a pairing' }, 403);
+    }
+    const code = createPairingCode({ scopes });
     const target = pairingUrl(req, { port: CONFIG.port, bindHost: CONFIG.host });
     return json(res, {
       code,
@@ -3682,8 +4508,8 @@ const server = http.createServer(async (req, res) => {
   }
 
   // No token from the machine the daemon runs on. Dismissing changes what this
-  // page and the notifier tell you; it starts nothing, stops nothing, and does
-  // not touch autofix — so a prompt to go and run `./fleetctl.sh token` buys
+  // page and the notifier tell you; it starts nothing and stops nothing — so a
+  // prompt to go and run `./fleetctl.sh token` buys
   // nothing that reading the same alert on the same page had not already given
   // away, and it costs the one thing this control needs, which is being one
   // click. From anywhere else the token still applies, because hiding alerts on
@@ -3790,6 +4616,26 @@ const server = http.createServer(async (req, res) => {
   return serveStatic(res, url.pathname);
 });
 
+const PUBLIC_URL = CONFIG.publicPort ? parsePublicUrl(CONFIG.publicUrl) : null;
+const publicServer = PUBLIC_URL && !CONFIG.readOnly
+  ? http.createServer(createPublicHandler({
+    oauth: createOAuth({
+      publicUrl: PUBLIC_URL,
+      clientsFile: CONFIG.oauthClientsFile,
+      redeemCode,
+      issueGrant: (grant) => addToken(CONFIG.deviceTokensFile, { ...grant, kind: 'oauth' }),
+      refreshGrant: (token, opts) => refreshGrant(CONFIG.deviceTokensFile, token, opts),
+      revokeGrant: (key) => revokeDevice(CONFIG.deviceTokensFile, key),
+    }),
+    authenticate: (token) => {
+      const d = deviceTokenEntry(CONFIG.deviceTokensFile, token);
+      if (d?.kind !== 'oauth') return null;
+      return { id: `oauth:${d.key}`, name: d.name, kind: 'oauth', scopes: d.scopes ?? [] };
+    },
+    mcp: (request) => handleMcp(request, API_CONTEXT),
+  }))
+  : null;
+
 // ---------------------------------------------------------------------- start
 
 async function main() {
@@ -3837,6 +4683,16 @@ async function main() {
       resolve();
     });
   });
+  if (publicServer) {
+    publicServer.on('error', (err) => warn(`public listener on 127.0.0.1:${CONFIG.publicPort}:`, err.message));
+    publicServer.listen(CONFIG.publicPort, '127.0.0.1', () => {
+      log(`public MCP listener on http://127.0.0.1:${CONFIG.publicPort}, published as ${PUBLIC_URL}/mcp`);
+    });
+  } else if (CONFIG.publicPort) {
+    warn(CONFIG.readOnly
+      ? 'FLEET_PUBLIC_PORT is ignored in read-only mode'
+      : `FLEET_PUBLIC_PORT is set but FLEET_PUBLIC_URL "${CONFIG.publicUrl}" is not an https origin — public listener off`);
+  }
   identity.then(() => {
     for (const { label, url } of reachableUrls(CONFIG.port, { bindHost: CONFIG.host })) {
       log(`reachable via ${label}: ${url}`);
@@ -3864,6 +4720,7 @@ async function main() {
       'SELECT host_id, labels, agent_version, last_seen, last_payload FROM hosts'
     ).all();
     for (const row of rows) {
+      if (row.host_id === LOCAL_HOST_ID) continue;
       try {
         const payload = JSON.parse(row.last_payload ?? '{}');
         hostState.set(row.host_id, {
@@ -3878,6 +4735,8 @@ async function main() {
           repos: payload.repos ?? [],
           host: payload.host ?? {},
           capacity: payload.capacity ?? null,
+          admission: payload.admission ?? null,
+          xcode: payload.xcode ?? null,
           runnerCount: (payload.runners ?? []).length,
           version: row.agent_version ?? 1,
           drained: Boolean(payload.drained),
@@ -3943,6 +4802,7 @@ async function main() {
       try {
         if (ha.isLeader) await slowTick();
       } catch (e) { warn('slow tick:', e.message); }
+      saveGithubCache();
       scheduleSlow();
     }, CONFIG.slowMs).unref?.();
   };
@@ -4009,6 +4869,7 @@ async function main() {
 for (const sig of ['SIGINT', 'SIGTERM']) {
   process.on(sig, async () => {
     log(`${sig} — closing`);
+    saveGithubCache();
     try { await ha.close(); } catch {}
     try { db.close(); } catch {}
     process.exit(0);

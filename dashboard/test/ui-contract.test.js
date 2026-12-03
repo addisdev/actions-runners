@@ -1,8 +1,8 @@
 // UI contract tests for operator-facing dashboard rendering.
 //
 // Static source checks — same approach as kpi-nav.test.js. Verifies that the
-// client wires queue diagnosis, staleness, federation panels, and remediation
-// without needing a browser or build step.
+// client wires queue diagnosis, staleness, and federation panels without
+// needing a browser or build step.
 
 import { test, describe } from 'node:test';
 import assert from 'node:assert/strict';
@@ -98,15 +98,6 @@ describe('partially running workflow contract', () => {
 describe('queued KPI navigation contract', () => {
   test('Queued tile navigates to fleet queue section', () => {
     assert.match(app, /label: 'Queued'[\s\S]*?onclick: kpiNav\('fleet', '#fleet-queue'\)/);
-  });
-});
-
-describe('remediation panel contract', () => {
-  test('fetches remediation candidates and degrades gracefully', () => {
-    assert.match(app, /function loadRemediation\(\)/);
-    assert.match(app, /\/api\/remediation-candidates/);
-    assert.match(app, /function remediationSection\(\)/);
-    assert.match(app, /nothing pending/);
   });
 });
 
@@ -400,15 +391,42 @@ describe('fleetctl remote-access contracts', () => {
     assert.doesNotMatch(fleetctl, /print\(f"/);
   });
 
+  test('the LaunchAgent carries the fast-loop cadence and GitHub share, defaulting to what fleetd defaults to', () => {
+    // Without these keys a cadence set in fleet.env never reached fleetd, and one
+    // set by hand in the plist vanished on the next install (2026-11-12: the 15 s
+    // busy poll spent most of the login's 5,000 calls an hour). An EMPTY default
+    // would be worse than none: Number("") is 0, a fast loop that never pauses.
+    const fleetd = readFileSync(join(HERE, '..', 'fleetd.js'), 'utf8');
+    for (const key of ['FLEET_FAST_MS', 'FLEET_IDLE_MS', 'FLEET_GITHUB_SHARE']) {
+      const plist = fleetctl.match(new RegExp(`<key>${key}</key><string>\\$\\{${key}:-([\\d.]+)\\}</string>`));
+      assert.ok(plist, `${key} is not in the LaunchAgent template with a numeric default`);
+      const code = fleetd.match(new RegExp(`process\\.env\\.${key} \\?\\? ([\\d_.]+)`));
+      assert.ok(code, `fleetd.js no longer reads ${key} with a default`);
+      assert.equal(plist[1], code[1].replace(/_/g, ''), `${key}: the template's default differs from fleetd's`);
+    }
+  });
+
   test('remote lan regenerates the LaunchAgent, since FLEET_HOST is baked into it', () => {
     const lan = fleetctl.slice(fleetctl.indexOf('    lan)'), fleetctl.indexOf('    tailscale)'));
     assert.match(lan, /apply_env_change/);
     assert.match(fleetctl, /apply_env_change\(\) \{[\s\S]*?cmd_install/);
   });
 
-  test('remote tailscale off removes only our listener, and Funnel is never used', () => {
+  test('remote tailscale off removes only our listener, and Serve never uses Funnel', () => {
     assert.doesNotMatch(fleetctl, /"\$ts" serve reset|tailscale serve reset/);
-    assert.doesNotMatch(fleetctl, /"\$ts" funnel|tailscale funnel/);
+    const serve = fleetctl.slice(fleetctl.indexOf('    tailscale)'), fleetctl.indexOf('    funnel)'));
+    assert.doesNotMatch(serve, /"\$ts" funnel/);
+  });
+
+  test('Funnel publishes only the public MCP listener, never the dashboard or Serve\'s port', () => {
+    const funnels = [...fleetctl.matchAll(/"\$ts" funnel [^\n]*/g)].map((m) => m[0]);
+    assert.ok(funnels.length >= 2);
+    for (const line of funnels) {
+      assert.match(line, /--https="\$FUNNEL_PORT"/);
+      assert.doesNotMatch(line, /\$PORT\b|443\b/);
+    }
+    assert.match(fleetctl, /"\$ts" funnel --bg --https="\$FUNNEL_PORT" "http:\/\/127\.0\.0\.1:\$PUBLIC_PORT"/);
+    assert.match(fleetctl, /FUNNEL_PORT="\$\{FLEET_FUNNEL_PORT:-8443\}"/);
   });
 });
 
