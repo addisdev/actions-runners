@@ -19,7 +19,13 @@ public enum TransportConfig: Codable, Sendable, Equatable {
     /// default route is written down; the app's settings, the CLI's `--via` and
     /// the sentinel all start from it. A fleet on another host is a setting
     /// (Settings → Connection, or `--via`), not a new build.
-    public static let defaultAliases = ["ultra", "ultra-ts"]
+    ///
+    /// The coordinator moved to forge on 2026-11-24; ultra's 7878 has been an
+    /// ssh tunnel to it since. Going through ultra put a second hop, and
+    /// ultra's sshd (42-connection cap, load ~30 on 30 cores), in front of
+    /// every call: on 12-05 `cockpit why` timed out there. ultra stays as the
+    /// fallback while its tunnel is up.
+    public static let defaultAliases = ["forge", "forge-ts", "ultra", "ultra-ts"]
     public static let defaultRemotePort = 7878
 
     public static let `default` = TransportConfig.tunnel(aliases: defaultAliases, remotePort: defaultRemotePort)

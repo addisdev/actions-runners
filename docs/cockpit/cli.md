@@ -19,7 +19,7 @@ trustworthy, in this order:
    90 seconds old and you did not pass `--fresh`, `--url` or `--via`. This
    answers in milliseconds and opens nothing.
 3. **Its own connection**: `--url` directly, otherwise an SSH tunnel through
-   `--via` aliases (default `ultra`, then `ultra-ts`), exactly as the app
+   `--via` aliases (default `forge`, `forge-ts`, then `ultra`, `ultra-ts`), exactly as the app
    would open one.
 
 The human output always ends with the route it used, for example
@@ -37,7 +37,7 @@ than `/api/v1` gets the message to update actions-runners on the host.
 |---|---|
 | `--json` | Machine-readable output (pretty-printed, sorted keys) |
 | `--fixture <name>` | Use a bundled fixture instead of the live fleet (`cockpit fixtures` lists them) |
-| `--via <alias>` | SSH alias to tunnel through; repeat for a fallback list. Default `ultra`, `ultra-ts` |
+| `--via <alias>` | SSH alias to tunnel through; repeat for a fallback list. Default `forge`, `forge-ts`, `ultra`, `ultra-ts`; a token paired through any of them is used |
 | `--url <url>` | Reach the dashboard directly, for example over Tailscale Serve |
 | `--fresh` | Ignore the app's snapshot and connect now |
 | `--port <n>` | The dashboard's port on the host, for `sentinel`. Other commands tunnel to 7878; use `--url` for a dashboard on another port |
@@ -350,7 +350,7 @@ Spotlight is using 150% CPU — it is indexing, most likely the runner work tree
    11.2%  mdworker_shared
 ```
 
-`--via <alias>` picks the host (default `ultra`). `--json` prints
+`--via <alias>` picks the host (default `forge`). `--json` prints
 `{ verdict, spotlightCPU, top }`. Exit `1` when Spotlight is using 50% CPU or
 more, `3` when `ps` could not be run, else `0`.
 
