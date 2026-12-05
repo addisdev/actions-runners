@@ -440,6 +440,7 @@ function periodicAlerts(now = Date.now()) {
   } catch (err) {
     warn('lane pins:', err.message);
   }
+  if (tiersCheckAlert && now - tiersCheckAlert.at < TIERS_CHECK_ALERT_MS) out.push(tiersCheckAlert.finding);
   return out;
 }
 
@@ -627,6 +628,14 @@ let tiersState = null;
 let tiersSignature = '';
 let tiersLocalChain = Promise.resolve();
 const tiersHistory = [];
+// The hook's admissions per repo and lane over two weeks (lightRepoShare), read
+// every ten minutes: a GROUP BY over the admission table, not every tick.
+let tiersRepoLanes = { at: 0, value: null };
+// The controller's self-checks (decision.violations, decision.healed): the last
+// one logged, and the alert row they keep open for TIERS_CHECK_ALERT_MS.
+let tiersCheckSignature = '';
+let tiersCheckAlert = null;
+const TIERS_CHECK_ALERT_MS = 30 * 60_000;
 let lastFacts = null;
 
 // ---- the night cap (lib/night-cap.js) -----------------------------------------
@@ -2737,6 +2746,14 @@ async function runTiers(snap, localRunners, now) {
   // newest line is about that run, else GitHub's job on that runner put
   // through the hook's order, else none (heavy in tiers, as in the hook).
   const hookLanes = laneCaps ? admission.currentLanes(primaryIsLocal ? undefined : primaryId) : new Map();
+  if (laneCaps && now - tiersRepoLanes.at > 10 * 60_000) {
+    try {
+      tiersRepoLanes = { at: now, value: admission.repoLanes(primaryIsLocal ? undefined : primaryId, now - 14 * 86_400_000) };
+    } catch (err) {
+      warn('tiers: repo lanes:', err.message);
+      tiersRepoLanes = { at: now, value: tiersRepoLanes.value };
+    }
+  }
   const jobOn = new Map();
   const runsById = new Map();
   for (const run of snap.active ?? []) {
@@ -2801,7 +2818,43 @@ async function runTiers(snap, localRunners, now) {
       id: q.id, repo: q.repo, labels: q.labels ?? [], queuedSinceMs: q.queuedSinceMs ?? 0, cause: q.cause ?? null,
       lanes: queueLanes(q),
     })),
+    // The hook's live holders and its per-repo history: what the lane counts
+    // are checked against (lib/tiers.js "evidence and self-checks").
+    hook: laneCaps ? { runners: Object.fromEntries(hookLanes) } : null,
+    repoLanes: laneCaps ? tiersRepoLanes.value : null,
   });
+
+  // Self-checks: a count the hook or GitHub does not back, a phantom Worker, a
+  // timer in the future, a lane that shed with no evidence. The decision has
+  // already corrected for each; say so loudly, once per change, and keep an
+  // alert open so it is seen.
+  const checks = [
+    ...(decision.violations ?? []).map((v) => ({ key: `${v.id}${v.lane ? `:${v.lane}` : ''}`, line: `${v.id}${v.lane ? ` (${v.lane})` : ''}: ${v.detail}` })),
+    ...(decision.healed ?? []).map((h) => ({ key: `healed:${h.lane}`, line: `self-healed (${h.lane}): ${h.detail}` })),
+  ];
+  const checkSignature = checks.map((c) => c.key).sort().join(',');
+  if (checks.length) {
+    if (checkSignature !== tiersCheckSignature) {
+      warn(`tiers: SELF-CHECK FAILED, corrected: ${checks.map((c) => c.line).join(' | ')}`);
+      try {
+        stmt.insertEvent.run(now, '(tiers)', null, 'tiers', `self-check: ${checks.map((c) => c.line).join(' | ')}`.slice(0, 2000));
+      } catch { /* best-effort */ }
+    }
+    tiersCheckAlert = {
+      at: now,
+      finding: {
+        key: 'tiers:self-check',
+        rule: 'tiers-self-check',
+        severity: 'warning',
+        title: `Standby tiers corrected its own lane counts (${checks.length})`,
+        body: `${checks.map((c) => `- ${c.line}`).join('\n')}\n\nThe controller counted the lanes as the hook and GitHub `
+          + 'see them and resumed any runner it had drained on the wrong count. A repeat means a Worker, a hook line or '
+          + 'a clock is wrong on the primary: see `tiers: SELF-CHECK` in dashboard/logs/fleetd.log and '
+          + 'docs/design/tiers.md "Evidence and self-checks".',
+      },
+    };
+  }
+  tiersCheckSignature = checkSignature;
 
   // A standby replica, or a read-only daemon, decides but never acts.
   const mayAct = !CONFIG.readOnly && (!CONFIG.databaseUrl || ha.isLeader);
@@ -2815,7 +2868,8 @@ async function runTiers(snap, localRunners, now) {
     const what = decision.actions.length
       ? decision.actions.map((a) => `${a.action} ${a.name}`).join(', ')
       : 'no runner changes';
-    const laneLine = Object.entries(decision.lanes).map(([k, l]) => `${k} ${l.busy}/${l.cap}`).join(', ');
+    const laneLine = Object.entries(decision.lanes)
+      .map(([k, l]) => `${k} ${l.running ?? l.busy}/${l.cap}${l.held ? ` +${l.held} held` : ''}`).join(', ');
     const released = decision.release ? Object.keys(decision.release.runners).length : 0;
     log(`tiers[${decision.mode}${act || !decision.actions.length ? '' : ', not applied'}]: overflow ${decision.overflow} — ${decision.reason}; lanes ${laneLine || 'none'}; ${released} slotted; ${what}`);
     tiersSignature = signature;

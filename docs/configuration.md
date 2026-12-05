@@ -405,6 +405,11 @@ tiers work and why the timers are what they are:
 | `FLEET_TIERS_SELF_RESUME_AFTER_S` | `300` | Self-drained primary runners come back once their lane has had room this long... |
 | `FLEET_TIERS_SELF_MIN_HOLD_S` | `600` | ...and not before the lane has been self-draining this long. Resumes that keep a repo served (no twin, primary-only, self-drain off) never wait. |
 | `FLEET_TIERS_SELF_MIN_OPEN_S` | `300` | A lane does not start self-draining again sooner than this after its runners came back. |
+| `FLEET_TIERS_LIGHT_REPO_PCT` | `90` | With the hook's lanes enforced, a repo whose jobs the primary's hook admitted were at least this percent light (14 days) is no member of the heavy lane: a full heavy lane leaves its idle runners online. See [tiers](design/tiers.md#two-lanes-when-the-hook-enforces-them). |
+| `FLEET_TIERS_LIGHT_REPO_MIN_JOBS` | `20` | Fewest admitted jobs over 14 days before a repo can count as light. |
+| `FLEET_TIERS_PHANTOM_GRACE_S` | `180` | A Worker on a runner GitHub reports online and idle this long is a phantom: left out of the lane counts and raised as the `tiers:self-check` alert. See [tiers](design/tiers.md#evidence-and-self-checks). |
+| `FLEET_TIERS_HOOK_GRACE_S` | `180` | A lane the Worker count puts at its cap while the hook's live holders leave it room is trusted this long, then counted as the hook counts it. |
+| `FLEET_TIERS_SHED_NO_EVIDENCE_S` | `1800` | A lane stops shedding this long after its last evidence of being full (the hook agreeing, or GitHub's busy runners), past the self-drain hold, and its runners resume. |
 | `FLEET_TIERS_ADMIT_RESUME_AFTER_S` | `300` | A host whose admission hook would hold every job (disk under its own `FLEET_ADMIT_MIN_FREE_DISK_GB` or `FLEET_ADMIT_MIN_PLAIN_FREE_GB`) has all its runners drained. It gets them back once it has been able to admit this long. |
 | `FLEET_TIERS_BUILD_CAP` | `FLEET_ADMIT_MAX_CONCURRENT` | The primary's build-lane cap, if it differs from the admission setting `fleetctl.sh` passes through. |
 | `FLEET_TIERS_SIMULATOR_CAP` | `FLEET_ADMIT_SIMULATOR_MAX_CONCURRENT` | The primary's Simulator-lane cap; runners in the lane are the ones `FLEET_SIMULATOR_RUNNERS` matches. `0`: no Simulator lane. |

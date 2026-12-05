@@ -88,6 +88,29 @@ export const TIERS_DEFAULTS = {
   // An action not yet reflected in the reported state is not re-sent for
   // this long.
   retryMs: 180_000,
+  // ---- evidence and self-checks (12-05) -----------------------------------------
+  // A repo whose admitted jobs on the primary (input.repoLanes, the hook's own
+  // log) were at least this share light, over at least lightRepoMinJobs jobs, is
+  // no member of the heavy lane: a full heavy lane does not drain its idle
+  // runners. On forge 12-05 agents ran 2,217 light jobs and 63 heavy in 14 days,
+  // and all four forge-agents runners sat drained for 14 hours while the light
+  // lane was 0/12; its PRs queued behind ultra's heavy line instead. A heavy job
+  // such a runner does take waits in the hook for a heavy slot, as it would on
+  // the standby twin.
+  lightRepoShare: 0.9,
+  lightRepoMinJobs: 20,
+  // A Worker on a runner GitHub has reported online and idle for this long is a
+  // phantom (a leftover process, a job GitHub already finished): it is left out
+  // of the lane counts and reported.
+  phantomGraceMs: 180_000,
+  // A lane the Worker count puts at its cap while the hook's own live holders
+  // (input.hook) say it has room is trusted for this long, then counted as the
+  // hook counts it and reported: the hook's slots are reaped by PID, so they are
+  // what is really running.
+  hookGraceMs: 180_000,
+  // A lane sheds at most this long past its last evidence (the hook, or GitHub's
+  // busy runners, agreeing that it is at its cap), whatever the hysteresis says.
+  shedNoEvidenceMs: 1_800_000,
   // The primary's admission caps (hooks: FLEET_ADMIT_MAX_CONCURRENT and
   // FLEET_ADMIT_SIMULATOR_MAX_CONCURRENT). A cap of 0 means no such lane.
   // With the hook's lanes enforced (tiersLaneCaps) `heavy`, `light` and
@@ -163,6 +186,11 @@ export function tiersConfigFromEnv(env = {}, { localHostId = null } = {}) {
     selfMinHoldMs: s('FLEET_TIERS_SELF_MIN_HOLD_S', TIERS_DEFAULTS.selfMinHoldMs),
     selfMinOpenMs: s('FLEET_TIERS_SELF_MIN_OPEN_S', TIERS_DEFAULTS.selfMinOpenMs),
     admitResumeAfterMs: s('FLEET_TIERS_ADMIT_RESUME_AFTER_S', TIERS_DEFAULTS.admitResumeAfterMs),
+    lightRepoShare: Math.min(100, int(env.FLEET_TIERS_LIGHT_REPO_PCT, TIERS_DEFAULTS.lightRepoShare * 100)) / 100,
+    lightRepoMinJobs: int(env.FLEET_TIERS_LIGHT_REPO_MIN_JOBS, TIERS_DEFAULTS.lightRepoMinJobs),
+    phantomGraceMs: s('FLEET_TIERS_PHANTOM_GRACE_S', TIERS_DEFAULTS.phantomGraceMs),
+    hookGraceMs: s('FLEET_TIERS_HOOK_GRACE_S', TIERS_DEFAULTS.hookGraceMs),
+    shedNoEvidenceMs: s('FLEET_TIERS_SHED_NO_EVIDENCE_S', TIERS_DEFAULTS.shedNoEvidenceMs),
     caps: {
       build: int(env.FLEET_TIERS_BUILD_CAP, int(env.FLEET_ADMIT_MAX_CONCURRENT, TIERS_DEFAULTS.caps.build)),
       simulator: int(env.FLEET_TIERS_SIMULATOR_CAP, int(env.FLEET_ADMIT_SIMULATOR_MAX_CONCURRENT, 0)),
@@ -250,9 +278,15 @@ export function primaryRungs(verdict, runnerStates, { primaryId, primaryIsLocal,
  *   (null: none, or not known, which counts as heavy as in the hook).
  * @param {object[]} input.queue    - queued runs: { id, repo, labels, queuedSinceMs, cause, lanes }
  *   `lanes`: the lanes of the run's queued jobs ('heavy', 'light'); missing is heavy.
+ * @param {object|null} [input.hook] - the primary's admission hook as its log
+ *   says now: { runners: { [name]: { lane, waiting } } }, each runner whose
+ *   newest line admitted or is holding a job. Null: not known (the lane counts
+ *   are then trusted as they are).
+ * @param {object|null} [input.repoLanes] - { [repo]: { light, heavy, simulator } },
+ *   jobs the primary's hook admitted per lane lately.
  * @returns {{ state: object, decision: object }}
  */
-export function decideTiers({ config, now, state = null, primary, standby = [], runners = [], queue = [] }) {
+export function decideTiers({ config, now, state = null, primary, standby = [], runners = [], queue = [], hook = null, repoLanes = null }) {
   const cfg = { ...TIERS_DEFAULTS, ...config, caps: { ...TIERS_DEFAULTS.caps, ...(config?.caps ?? {}) } };
   const prev = state ?? {};
   const standbyIds = new Set(standby.map((h) => h.id));
@@ -333,11 +367,56 @@ export function decideTiers({ config, now, state = null, primary, standby = [], 
   // every Worker: forge read 10/8 with six heavy jobs held, so 65 of its 75
   // runners stayed parked while the light lane (12 slots) sat empty and light
   // jobs from every repo queued for hours.
+  //
+  // `busy` counts held jobs too, so heavy can read 5/4 while the total (slots
+  // only) reads 4: `running` and `held` split it. On forge 12-05 that read as a
+  // leaked count; the hook's log agreed with it on 143 of 156 steps (4 running,
+  // 1 held), the rest off by one for a few seconds.
+  const violations = [];
+  const healed = [];
+  const clock = (v) => (v != null && v > now ? (violations.push({ id: 'clock', detail: `a timer stood ${secs(v - now)} in the future; reset` }), now) : v);
+
+  // ---- phantom Workers ---------------------------------------------------------
+  // A Runner.Worker on a runner GitHub reports online and idle is not running a
+  // job GitHub knows about. Trusted for phantomGraceMs (GitHub's busy flag lags
+  // a job's start), then left out of every count and reported.
+  const phantomSince = {};
+  for (const r of primaryRunners) {
+    if (r.workingLocally && online(r) && !r.ghBusy) {
+      phantomSince[r.name] = clock(prev.phantomSince?.[r.name]) ?? now;
+    }
+  }
+  const phantoms = Object.keys(phantomSince).filter((n) => now - phantomSince[n] >= cfg.phantomGraceMs).sort();
+  if (phantoms.length) {
+    violations.push({ id: 'phantom-worker', detail: `${phantoms.length} Worker(s) on runners GitHub reports idle for over ${secs(cfg.phantomGraceMs)}, left out of the lane counts: ${phantoms.slice(0, 6).join(', ')}` });
+  }
+  const phantomSet = new Set(phantoms);
+
   const split = cfg.caps.heavy > 0 && cfg.caps.light > 0;
-  const working = primaryRunners.filter((r) => r.workingLocally);
+  const working = primaryRunners.filter((r) => r.workingLocally && !phantomSet.has(r.name));
   const jobLane = (r) => (!isSim(r) && r.lane === 'light' ? 'light' : 'heavy');
   const heavyBusy = working.filter((r) => jobLane(r) === 'heavy').length;
   const lightBusy = working.length - heavyBusy;
+
+  // ---- the hook's own view -------------------------------------------------------
+  // Its live holders: a runner whose newest hook line admitted or is holding a
+  // job AND that has a Worker now (a line with no Worker behind it is a job
+  // whose end the log never got). A Simulator job takes a heavy slot as well.
+  let hookView = null;
+  if (hook?.runners) {
+    hookView = { heavy: 0, light: 0, simulator: 0, total: 0, build: 0 };
+    for (const r of working) {
+      const h = hook.runners[r.name];
+      if (!h) continue;
+      const lane = h.lane === 'simulator' || isSim(r) ? 'simulator' : h.lane === 'light' ? 'light' : 'heavy';
+      if (lane === 'light') hookView.light += 1;
+      else hookView.heavy += 1;
+      if (lane === 'simulator') hookView.simulator += 1;
+      hookView.build += 1;
+      if (!h.waiting) hookView.total += 1;
+    }
+  }
+
   const lanes = {};
   const laneDefs = split
     ? [
@@ -352,18 +431,52 @@ export function decideTiers({ config, now, state = null, primary, standby = [], 
     ];
   const atCapSince = { ...(prev.atCapSince ?? {}) };
   const freeSince = { ...(prev.freeSince ?? {}) };
+  const disagreeSince = {};
+  const evidenceAt = { ...(prev.evidenceAt ?? {}) };
+  const ghBusyWorking = working.filter((r) => r.ghBusy).length;
   for (const [lane, cap, n] of laneDefs) {
     if (!cap) continue;
-    const atCap = n >= cap;
-    atCapSince[lane] = atCap ? (atCapSince[lane] ?? now) : null;
-    freeSince[lane] = atCap ? null : (freeSince[lane] ?? now);
+    const countAtCap = n >= cap;
+    // The hook disagrees when its live holders leave the lane room. Within
+    // hookGraceMs that is a job the hook has not logged yet; past it, the
+    // count is wrong and the hook's is used.
+    const hookN = hookView ? hookView[lane] : null;
+    const disagrees = countAtCap && hookN != null && hookN < cap;
+    if (disagrees) disagreeSince[lane] = clock(prev.disagreeSince?.[lane]) ?? now;
+    const distrusted = disagrees && now - disagreeSince[lane] > cfg.hookGraceMs;
+    if (distrusted) {
+      violations.push({ id: 'hook-disagrees', lane, detail: `${lane} lane counted ${n}/${cap}, but the hook holds ${hookN} for over ${secs(now - disagreeSince[lane])}: counted as the hook counts it` });
+    }
+    const atCap = countAtCap && !distrusted;
+    // Evidence the lane is really full: the hook agrees, or (no hook view)
+    // GitHub reports at least that many of the primary's Workers busy.
+    if (atCap && (hookN != null ? hookN >= cap : Math.min(n, ghBusyWorking) >= cap)) evidenceAt[lane] = now;
+    atCapSince[lane] = atCap ? (clock(atCapSince[lane]) ?? now) : null;
+    freeSince[lane] = atCap ? null : (clock(freeSince[lane]) ?? now);
     lanes[lane] = {
-      busy: n,
+      busy: distrusted ? hookN : n,
+      running: Math.min(distrusted ? hookN : n, cap),
+      held: Math.max(0, (distrusted ? hookN : n) - cap),
       cap,
       atCap,
+      hook: hookN,
       atCapForMs: atCap ? now - atCapSince[lane] : 0,
       freeForMs: atCap ? 0 : now - freeSince[lane],
+      evidenceAt: evidenceAt[lane] ?? null,
+      // Full by the count, and something other than the count agreed lately.
+      evidenced: atCap && evidenceAt[lane] != null && now - evidenceAt[lane] <= cfg.hookGraceMs,
     };
+  }
+  // What the lanes report must add up: the total is the heavy and light slots
+  // in use, never more than their caps allow and never more Workers than exist.
+  if (split && lanes.total && lanes.heavy && lanes.light) {
+    const sum = lanes.heavy.running + lanes.light.running;
+    if (!lanes.total.atCap && lanes.total.busy !== sum && !violations.some((v) => v.id === 'hook-disagrees')) {
+      violations.push({ id: 'lane-sum', detail: `total ${lanes.total.busy} is not heavy ${lanes.heavy.running} + light ${lanes.light.running} running` });
+    }
+  }
+  for (const [lane, l] of Object.entries(lanes)) {
+    if (l.busy > working.length) violations.push({ id: 'lane-over-workers', lane, detail: `${lane} lane counts ${l.busy} jobs with ${working.length} Workers on the primary` });
   }
 
   // ---- self-drain hysteresis ---------------------------------------------------
@@ -374,20 +487,46 @@ export function decideTiers({ config, now, state = null, primary, standby = [], 
   // runners the controller already drained is shedding, held from now.
   // Which lanes a runner's next job can land in: the Simulator lane only for a
   // Simulator runner, the light lane only for any other, the rest for all.
-  const memberOf = (r, lane) => (lane === 'simulator' ? isSim(r) : lane === 'light' ? !isSim(r) : true);
+  // With two lanes, a runner of a repo whose jobs are nearly all light
+  // (lightRepoShare of the hook's admissions lately) is no member of the heavy
+  // lane: a full heavy lane leaves it online for the light lane.
+  const lightRepos = new Set();
+  if (split) {
+    for (const [repo, c] of Object.entries(repoLanes ?? {})) {
+      const n = (c.light ?? 0) + (c.heavy ?? 0) + (c.simulator ?? 0);
+      if (n >= Math.max(1, cfg.lightRepoMinJobs) && (c.light ?? 0) / n >= cfg.lightRepoShare) lightRepos.add(repo);
+    }
+  }
+  const lightRepo = (r) => !isSim(r) && lightRepos.has(r.repo);
+  const memberOf = (r, lane) => (lane === 'simulator' ? isSim(r)
+    : lane === 'light' ? !isSim(r)
+      : lane === 'heavy' ? !lightRepo(r)
+        : true);
   const shed = {};
+  // At start, with two lanes, the controller's drains are put down to the
+  // lanes at their cap now, if any: a drained runner is a member of every lane
+  // it can take a job for, and holding the light lane shut for a drain the
+  // heavy lane made kept light repos parked ten minutes after every restart.
+  const atCapAtStart = Object.keys(lanes).filter((k) => lanes[k].atCap);
   for (const [lane, l] of Object.entries(lanes)) {
     let s = prev.shed?.[lane];
+    if (s) s = { ...s, since: clock(s.since) };
     if (!s) {
       const members = primaryRunners.filter((r) => (lane === 'build' ? !isSim(r) : memberOf(r, lane)));
-      s = members.some(own) ? { on: true, since: now } : { on: false, since: null };
+      const theirs = !split || !atCapAtStart.length || atCapAtStart.includes(lane);
+      s = theirs && members.some(own) ? { on: true, since: now } : { on: false, since: null };
     }
-    if (!s.on && l.atCap && l.atCapForMs >= cfg.selfDrainAfterMs
+    if (!s.on && l.atCap && l.evidenced && l.atCapForMs >= cfg.selfDrainAfterMs
       && (s.since == null || now - s.since >= cfg.selfMinOpenMs)) {
       s = { on: true, since: now };
     } else if (s.on && !l.atCap && l.freeForMs >= cfg.selfResumeAfterMs
       && now - s.since >= cfg.selfMinHoldMs) {
       s = { on: false, since: now };
+    } else if (s.on && now - Math.max(s.since ?? now, l.evidenceAt ?? 0) > cfg.shedNoEvidenceMs) {
+      // Shedding this long with nothing to show the lane is full: stop, and
+      // let the resume below bring its runners back, past the hold.
+      healed.push({ lane, detail: `${lane} lane shed for ${secs(now - s.since)} with no evidence it was full for ${secs(now - Math.max(s.since ?? now, l.evidenceAt ?? 0))}: stopped shedding` });
+      s = { on: false, since: now, healed: true };
     }
     shed[lane] = s;
     l.shedding = s.on;
@@ -473,8 +612,8 @@ export function decideTiers({ config, now, state = null, primary, standby = [], 
   if (primary.memPressure === 'critical') triggers.push({ id: 'primary-memory-critical', detail: 'memory pressure critical on the primary' });
   if (primaryBlocked) triggers.push({ id: 'primary-cannot-admit', detail: `the primary cannot start jobs: ${blockedWhy(primary.id)}` });
   for (const [lane, l] of Object.entries(lanes)) {
-    if (l.atCap && l.atCapForMs >= cfg.resumeAfterBusyMs) {
-      triggers.push({ id: 'primary-at-cap', detail: `${lane} lane ${l.busy}/${l.cap} for ${secs(l.atCapForMs)}` });
+    if (l.atCap && l.evidenced && l.atCapForMs >= cfg.resumeAfterBusyMs) {
+      triggers.push({ id: 'primary-at-cap', detail: `${lane} lane ${l.running}/${l.cap}${l.held ? ` +${l.held} held` : ''} for ${secs(l.atCapForMs)}` });
     }
   }
   if (stuck.length) {
@@ -492,19 +631,36 @@ export function decideTiers({ config, now, state = null, primary, standby = [], 
   // runners online starts active and is drained only after a full quiet period.
   let overflow = prev.overflow
     ?? (overflowRunners.some((r) => !r.drainState) ? 'active' : 'standby');
-  let since = prev.since ?? now;
-  let reason = prev.reason ?? (overflow === 'active' ? 'overflow runners were online at start' : 'overflow runners were drained at start');
+  let since = clock(prev.since) ?? now;
+  // `reason` says why the tier is where it is NOW; `entryReason` why it went
+  // there. Until 12-05 the reason was written only on the switch, so forge's
+  // log repeated "heavy lane 5/4 for 101s" from 00:17 to 14:00 while the lane
+  // came and went: a stale sentence that read as a frozen timer.
+  let entryReason = prev.entryReason ?? prev.reason
+    ?? (overflow === 'active' ? 'overflow runners were online at start' : 'overflow runners were drained at start');
   const anyUsable = standby.some((h) => usableHost(h.id));
   if (triggers.length) {
     if (overflow !== 'active' && anyUsable) {
       overflow = 'active';
       since = now;
-      reason = triggers.map((t) => t.detail).join('; ');
+      entryReason = triggers.map((t) => t.detail).join('; ');
     }
   } else if (overflow === 'active' && quiet && quietForMs >= cfg.drainAfterQuietMs) {
     overflow = 'standby';
     since = now;
-    reason = `primary had headroom and nothing queued for ${secs(quietForMs)}`;
+    entryReason = `primary had headroom and nothing queued for ${secs(quietForMs)}`;
+  }
+  let reason = entryReason;
+  if (overflow === 'active' && triggers.length) {
+    reason = triggers.map((t) => t.detail).join('; ');
+  } else if (overflow === 'active') {
+    const notQuiet = [
+      ...Object.entries(lanes).filter(([, l]) => l.atCap).map(([k, l]) => `${k} lane ${l.running}/${l.cap}`),
+      ...(tierQueue.length ? [`${tierQueue.length} run(s) queued`] : []),
+    ];
+    reason = notQuiet.length
+      ? `no trigger now; not quiet: ${notQuiet.join(', ')}`
+      : `no trigger now; quiet for ${secs(quietForMs)}, drains after ${secs(cfg.drainAfterQuietMs)}`;
   }
 
   // ---- per-runner actions --------------------------------------------------------
@@ -618,7 +774,13 @@ export function decideTiers({ config, now, state = null, primary, standby = [], 
     ).filter((k) => k in slots);
     const spend = (ks) => { for (const k of ks) slots[k] -= 1; };
     for (const r of primaryRunners) if (r.ghBusy && !r.workingLocally) spend(meter(r, r.lane));
-    const parkable = (r) => !operatorDrained(r) && !busy(r) && !twinOf(r)
+    // A runner with a standby twin is released too, but only into the light
+    // lane: light work on the primary while the light lane has room is the
+    // point of "primary first"; a heavy run goes to the twin as before. Until
+    // 12-05 twinned runners were never released, so with overflow active every
+    // repo with a standby twin sent its light jobs to the standby host, where
+    // they queued behind its heavy line, while forge's light lane sat at 0/12.
+    const parkable = (r) => !operatorDrained(r) && !busy(r)
       && (own(r) || (!r.drainState && online(r)));
     // `servable` leaves out runs GitHub itself is holding (concurrency-block,
     // which lib/queue-cause.js now reports only while a runner that fits is
@@ -626,12 +788,15 @@ export function decideTiers({ config, now, state = null, primary, standby = [], 
     const waiting = [...servable].sort((a, b) => (b.queuedSinceMs ?? 0) - (a.queuedSinceMs ?? 0));
     for (const q of waiting) {
       const fit = primaryRunners.filter((r) => jobFits(q, r) && parkable(r) && !slotted.has(r.name));
-      const r = fit.find((x) => !x.drainState)
-        ?? fit.find((x) => pending[x.name]?.action === 'resume')
-        ?? fit[0];
+      const order = (xs) => xs.find((x) => !x.drainState)
+        ?? xs.find((x) => pending[x.name]?.action === 'resume')
+        ?? xs[0];
+      // Twinless runners first: a twinned one has somewhere else to go.
+      const r = order(fit.filter((x) => !twinOf(x))) ?? order(fit);
       if (!r) continue;
       const ks = (q.lanes?.length ? q.lanes : ['heavy'])
         .map((lane) => meter(r, lane))
+        .filter((x) => !twinOf(r) || x.includes('light'))
         .find((x) => x.every((k) => slots[k] > 0));
       if (!ks) continue;
       spend(ks);
@@ -650,7 +815,7 @@ export function decideTiers({ config, now, state = null, primary, standby = [], 
       else if (!held(p)) {
         const freeFor = Math.min(...lanesOf(p).map((k) => lanes[k].freeForMs));
         want(p, 'resume', 'primary', Number.isFinite(freeFor) ? `lane below cap for ${secs(freeFor)}` : 'no lane to shed');
-      } else if (!twin && slotted.has(p.name)) {
+      } else if (slotted.has(p.name)) {
         want(p, 'resume', 'primary', `a host slot is free for queued run ${slotted.get(p.name)}`);
       }
       // Otherwise it stays drained: onto its twin, or parked with its jobs
@@ -707,7 +872,10 @@ export function decideTiers({ config, now, state = null, primary, standby = [], 
     drainedByOperator: rs.filter(operatorDrained).length,
   });
 
-  const nextState = { overflow, since, reason, atCapSince, freeSince, quietSince, shed, admit, pending, sole: [...soleNames].sort() };
+  const nextState = {
+    overflow, since, reason, entryReason, atCapSince, freeSince, quietSince, shed, admit, pending, sole: [...soleNames].sort(),
+    phantomSince, disagreeSince, evidenceAt,
+  };
   return {
     state: nextState,
     decision: {
@@ -716,7 +884,14 @@ export function decideTiers({ config, now, state = null, primary, standby = [], 
       overflow,
       since,
       reason,
+      entryReason,
       triggers,
+      // Self-checks that failed this step (each already corrected for in the
+      // decision) and lanes this step stopped shedding for want of evidence.
+      violations,
+      healed,
+      lightRepos: [...lightRepos].sort(),
+      phantoms,
       quietForMs,
       drainInMs: overflow === 'active' && quiet ? Math.max(0, cfg.drainAfterQuietMs - quietForMs) : null,
       lanes,
