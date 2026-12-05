@@ -28,6 +28,13 @@ version numbers (`v0.1.0`, `v0.1.1`, etc.).
     lane needs evidence to trigger overflow or start shedding, and stops
     shedding after `FLEET_TIERS_SHED_NO_EVIDENCE_S` (1800) without any.
   - A restart puts the controller's drains down to the lanes at cap then.
+### Changed
+
+- **Fleet Cockpit goes to forge first.** The default route is now `forge`,
+  `forge-ts`, then `ultra`, `ultra-ts`: the coordinator moved to forge on
+  2026-11-24 and ultra's 7878 is only a tunnel to it, so every call took a
+  second hop through ultra's sshd (42-connection cap). On 12-05 `cockpit why`
+  timed out there. A CLI token paired through any alias in the route is used.
 
 ### Added
 

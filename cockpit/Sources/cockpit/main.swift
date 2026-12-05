@@ -180,7 +180,11 @@ func connect(_ o: Options) async -> (FleetClient, Transport) {
 /// The token `cockpit pair` saved for this dashboard.
 func pairedToken(_ c: FleetClient, _ o: Options) async -> String? {
     let local = (try? await c.hosts())?.first { $0.local == true }?.id
-    return [local, o.via.first ?? defaultAliases[0]].compactMap { $0 }.lazy.compactMap { CLITokenFile.load(account: "cli:" + $0) }.first
+    // Every alias in the route reaches the same coordinator, so a token paired
+    // through any of them is good: one paired via ultra before the coordinator
+    // moved still works when the route now starts at forge.
+    let aliases = o.via.isEmpty ? defaultAliases : o.via
+    return ([local] + aliases).compactMap { $0 }.lazy.compactMap { CLITokenFile.load(account: "cli:" + $0) }.first
 }
 
 func fail(_ e: Error, code: Int32 = 3) -> Never {

@@ -96,8 +96,9 @@ not the icon is visible.
 
 The dashboard binds to loopback on the runner host. The default route needs
 nothing changed there: the app opens an SSH tunnel through aliases from your
-`~/.ssh/config`, trying each in turn — by default `ultra`, then
-`ultra-ts` for a tailnet route. A minimal entry:
+`~/.ssh/config`, trying each in turn — by default `forge` (the coordinator since
+2026-11-24), `forge-ts` for a tailnet route, then `ultra` and `ultra-ts`, whose
+port 7878 is a supervised tunnel to forge. A minimal entry:
 
 ```
 Host ultra
