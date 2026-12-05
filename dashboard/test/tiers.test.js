@@ -44,7 +44,9 @@ function runner(host, repo, n = 1, extra = {}) {
     ghStatus: 'online',
     ghUnknown: false,
     workingLocally: false,
-    ghBusy: false,
+    // A runner with a Worker is one GitHub reports busy, unless a test says
+    // otherwise (a phantom Worker).
+    ghBusy: Boolean(extra.workingLocally),
     drainState: null,
     drainBy: null,
     ...extra,
@@ -67,7 +69,12 @@ function fleet(overrides = {}) {
     runner('studio', 'o/app-api'),
     runner('studio', 'o/app-ios'),
   ];
-  return list.map((r) => ({ ...r, ...(overrides[r.name] ?? {}) }));
+  // A Worker given by an override is a job GitHub reports busy too, unless the
+  // override says otherwise.
+  return list.map((r) => {
+    const o = overrides[r.name] ?? {};
+    return { ...r, ...('workingLocally' in o && !('ghBusy' in o) ? { ghBusy: Boolean(o.workingLocally) } : {}), ...o };
+  });
 }
 
 // Heartbeats are fresh relative to the step's own clock unless a test says
@@ -603,8 +610,8 @@ describe('self-drain hysteresis', () => {
     for (let t = 0; t <= minutes * MIN; t += 15 * SEC) {
       // 90 s at cap, then 45 s at 1/2, repeating.
       const busy = (t % (135 * SEC)) < 90 * SEC ? 2 : 1;
-      runners = runners.map((r) => (r.name === 'laptop-app-web' ? { ...r, workingLocally: true }
-        : r.name === 'laptop-app-api' ? { ...r, workingLocally: busy === 2 } : r));
+      runners = runners.map((r) => (r.name === 'laptop-app-web' ? { ...r, workingLocally: true, ghBusy: true }
+        : r.name === 'laptop-app-api' ? { ...r, workingLocally: busy === 2, ghBusy: busy === 2 } : r));
       const r = decideTiers(input({ config, runners, state, now: NOW + t }));
       state = r.state;
       const p = primaryActions(r);
@@ -629,7 +636,7 @@ describe('self-drain hysteresis', () => {
     let resumedAt = null;
     for (let t = 0; t <= 30 * MIN && resumedAt == null; t += 15 * SEC) {
       // At cap for the first 2 minutes, then one job: room from then on.
-      runners = runners.map((r) => (r.name === 'laptop-app-api' ? { ...r, workingLocally: t < 2 * MIN } : r));
+      runners = runners.map((r) => (r.name === 'laptop-app-api' ? { ...r, workingLocally: t < 2 * MIN, ghBusy: t < 2 * MIN } : r));
       const r = decideTiers(input({ runners, state, now: NOW + t }));
       state = r.state;
       const p = primaryActions(r);
@@ -1120,5 +1127,178 @@ describe('two lanes (FLEET_ADMIT_LANES=enforce): metered as the hook meters them
     ];
     const r = step({ runners, queue: [{ id: 9, repo: 'o/app-ios', labels: BASE, queuedSinceMs: 30 * MIN, cause: 'runner-down', lanes: ['light'] }] });
     assert.deepEqual(resumed(r), [], 'the heavy lane is full, whatever the job\'s own pattern says');
+  });
+});
+
+describe('12-05: lanes checked against the hook and GitHub, and light repos kept online', () => {
+  // forge on 12-05: heavy 4/4 running with one more held, light 0/12, the
+  // standby host's twins online (overflow active), agents' jobs light.
+  const LANES = { ...CONFIG, park: true, floorRepos: [], primaryOnlyRepos: [], caps: { build: 8, simulator: 2, heavy: 4, light: 12, total: 14 } };
+  const heavyJob = (n, extra = {}) => runner('laptop', 'o/app-heavy', n, { labels: ['ci'], workingLocally: true, lane: 'heavy', ...extra });
+  const agents = (host, n, extra = {}) => runner(host, 'o/agents', n, { labels: ['ci'], ...extra });
+  const web = (host, n, extra = {}) => runner(host, 'o/app-web', n, { labels: ['ci'], ...extra });
+  const REPO_LANES = {
+    'o/agents': { light: 2217, heavy: 63 },
+    'o/app-web': { light: 551, heavy: 208 },
+    'o/app-heavy': { heavy: 100 },
+  };
+  const fleet5 = (over = {}) => [
+    heavyJob(1), heavyJob(2), heavyJob(3), heavyJob(4), heavyJob(5),
+    agents('laptop', 1), agents('laptop', 2),
+    web('laptop', 1), web('laptop', 2),
+    agents('studio', 1), web('studio', 1), runner('studio', 'o/app-heavy', 1, { labels: ['ci'] }),
+  ].map((r) => ({ ...r, ...(over[r.name] ?? {}) }));
+  // The hook: four heavy jobs admitted, the fifth held.
+  const HOOK = { runners: {
+    'laptop-app-heavy': { lane: 'heavy', waiting: false },
+    'laptop-app-heavy-2': { lane: 'heavy', waiting: false },
+    'laptop-app-heavy-3': { lane: 'heavy', waiting: false },
+    'laptop-app-heavy-4': { lane: 'heavy', waiting: false },
+    'laptop-app-heavy-5': { lane: 'heavy', waiting: true },
+  } };
+  const SHEDDING = {
+    overflow: 'active', since: NOW - 14 * 60 * MIN, reason: 'heavy lane 5/4 for 101s', pending: {},
+    atCapSince: { heavy: NOW - 34 * MIN }, freeSince: { light: NOW - 60 * MIN, total: NOW - 60 * MIN, simulator: NOW - 60 * MIN },
+    evidenceAt: { heavy: NOW - 15 * SEC },
+    shed: {
+      heavy: { on: true, since: NOW - 14 * 60 * MIN }, light: { on: false, since: null },
+      total: { on: false, since: null }, simulator: { on: false, since: null },
+    },
+  };
+  const step = (over = {}) => decideTiers(input({ config: LANES, runners: fleet5(), hook: HOOK, repoLanes: REPO_LANES, state: SHEDDING, ...over }));
+  const primaryActs = (r, action) => names(r.decision.actions.filter((a) => a.tier === 'primary'), action);
+  const queuedFor = (id, repo, lanes) => ({ id, repo, labels: [...BASE, 'ci'], queuedSinceMs: 20 * MIN, cause: 'repo-capacity', lanes });
+
+  test('heavy 5/4 is four running and one held; the total counts slots; nothing is violated', () => {
+    const r = step();
+    const { heavy, light, total } = r.decision.lanes;
+    assert.deepEqual([heavy.busy, heavy.running, heavy.held, heavy.hook], [5, 4, 1, 5]);
+    assert.deepEqual([light.busy, total.busy], [0, 4]);
+    assert.equal(heavy.evidenced, true, 'the hook agrees the lane is full');
+    assert.deepEqual(r.decision.violations, []);
+    assert.deepEqual(r.decision.healed, []);
+  });
+
+  test('the overflow reason is the current one, not the sentence from when it switched', () => {
+    const r = step();
+    assert.equal(r.decision.entryReason, 'heavy lane 5/4 for 101s');
+    assert.match(r.decision.reason, /^heavy lane 4\/4 \+1 held for 34m/);
+    const later = step({ state: r.state, now: NOW + 10 * MIN, runners: fleet5({ 'laptop-app-heavy-5': { workingLocally: false, ghBusy: false, lane: null } }) });
+    assert.match(later.decision.reason, /^heavy lane 4\/4 for 44m/);
+    assert.equal(later.decision.since, SHEDDING.since, 'since is still when it switched');
+  });
+
+  test('a light repo keeps its idle primary runners while only the heavy lane sheds; a mixed one does not', () => {
+    const r = step();
+    assert.deepEqual(r.decision.lightRepos, ['o/agents']);
+    assert.deepEqual(primaryActs(r, 'drain'), ['laptop-app-web', 'laptop-app-web-2']);
+    for (const a of r.decision.actions.filter((x) => x.action === 'drain')) assert.match(a.reason, /heavy lane at cap/);
+    // forge 12-05: the controller had already drained them. They come back.
+    const back = step({ runners: fleet5({ 'laptop-agents': owned(), 'laptop-agents-2': owned() }) });
+    assert.deepEqual(primaryActs(back, 'resume'), ['laptop-agents', 'laptop-agents-2']);
+    // Too few jobs to judge, or a share under 90 %: a member of the heavy lane.
+    for (const counts of [{ light: 10 }, { light: 85, heavy: 15 }]) {
+      const mixed = step({ repoLanes: { ...REPO_LANES, 'o/agents': counts } });
+      assert.ok(primaryActs(mixed, 'drain').includes('laptop-agents'), JSON.stringify(counts));
+    }
+  });
+
+  test('the light lane takes a queued run on the primary even when the repo has a standby twin', () => {
+    const r = step({ queue: [queuedFor(7, 'o/app-web', ['heavy', 'light'])] });
+    assert.deepEqual(Object.entries(r.decision.release.runners), [['laptop-app-web', 7]]);
+    assert.deepEqual(primaryActs(r, 'drain'), ['laptop-app-web-2'], 'the slotted runner stays online');
+    // Drained onto its twin earlier: brought back for the light run.
+    const parked = step({ runners: fleet5({ 'laptop-app-web': owned(), 'laptop-app-web-2': owned() }), queue: [queuedFor(7, 'o/app-web', ['light'])] });
+    assert.deepEqual(primaryActs(parked, 'resume'), ['laptop-app-web']);
+    assert.match(parked.decision.actions.find((a) => a.action === 'resume').reason, /slot is free for queued run 7/);
+    // A heavy run still goes to the twin: nothing is released for it.
+    const heavy = step({ queue: [queuedFor(8, 'o/app-web', ['heavy'])] });
+    assert.deepEqual(heavy.decision.release.runners, {});
+    assert.deepEqual(primaryActs(heavy, 'drain'), ['laptop-app-web', 'laptop-app-web-2']);
+  });
+
+  test('a Worker GitHub reports idle past the grace is a phantom: left out, reported, and the lane opens', () => {
+    // Five Workers, none held by the hook's log, one of them on a runner GitHub says is idle.
+    const runners = fleet5({ 'laptop-app-heavy-5': { ghBusy: false } });
+    const hook = { runners: { ...HOOK.runners, 'laptop-app-heavy-5': undefined } };
+    delete hook.runners['laptop-app-heavy-4'];
+    let r = step({ runners, hook });
+    assert.equal(r.decision.lanes.heavy.busy, 5, 'trusted within the grace');
+    assert.deepEqual(r.decision.phantoms, []);
+    r = step({ runners, hook, state: r.state, now: NOW + 3 * MIN });
+    assert.deepEqual(r.decision.phantoms, ['laptop-app-heavy-5']);
+    assert.ok(r.decision.violations.some((v) => v.id === 'phantom-worker'));
+    assert.equal(r.decision.lanes.heavy.busy, 4);
+  });
+
+  test('a count the hook does not back is trusted for the grace, then counted as the hook counts it', () => {
+    // Four heavy Workers, but the hook's log has only two of them holding a slot.
+    const runners = fleet5({ 'laptop-app-heavy-5': { workingLocally: false, ghBusy: false, lane: null } });
+    const hook = { runners: { 'laptop-app-heavy': { lane: 'heavy', waiting: false }, 'laptop-app-heavy-2': { lane: 'heavy', waiting: false } } };
+    let r = step({ runners, hook, state: { ...SHEDDING, evidenceAt: {} } });
+    assert.equal(r.decision.lanes.heavy.atCap, true);
+    assert.equal(r.decision.lanes.heavy.evidenced, false);
+    assert.ok(!r.decision.triggers.some((t) => t.id === 'primary-at-cap'), 'no evidence, no trigger');
+    r = step({ runners, hook, state: r.state, now: NOW + 3 * MIN + SEC });
+    assert.equal(r.decision.lanes.heavy.atCap, false);
+    assert.equal(r.decision.lanes.heavy.busy, 2);
+    assert.ok(r.decision.violations.some((v) => v.id === 'hook-disagrees' && v.lane === 'heavy'));
+  });
+
+  test('a lane does not start shedding on a count nothing else backs', () => {
+    const open = { ...SHEDDING, shed: { ...SHEDDING.shed, heavy: { on: false, since: NOW - 60 * MIN } }, evidenceAt: {} };
+    const runners = fleet5({ 'laptop-app-heavy-5': { workingLocally: false, ghBusy: false, lane: null } });
+    const r = step({ runners, hook: { runners: {} }, state: open });
+    assert.equal(r.decision.lanes.heavy.shedding, false);
+    assert.deepEqual(primaryActs(r, 'drain'), []);
+  });
+
+  test('shedding past shedNoEvidenceMs with nothing to back it stops at once and resumes its runners', () => {
+    // The hold would keep it shedding another hour; nothing has shown the lane full for 31 min.
+    const config = { ...LANES, selfMinHoldMs: 120 * MIN };
+    const runners = fleet5({
+      'laptop-app-heavy-4': { workingLocally: false, ghBusy: false, lane: null },
+      'laptop-app-heavy-5': { workingLocally: false, ghBusy: false, lane: null },
+      'laptop-app-web': owned(), 'laptop-app-web-2': owned(),
+    });
+    const state = { ...SHEDDING, shed: { ...SHEDDING.shed, heavy: { on: true, since: NOW - 40 * MIN } }, evidenceAt: { heavy: NOW - 31 * MIN }, freeSince: { ...SHEDDING.freeSince, heavy: NOW - 31 * MIN }, atCapSince: {} };
+    const r = step({ config, runners, state });
+    assert.equal(r.decision.healed.length, 1);
+    assert.equal(r.decision.healed[0].lane, 'heavy');
+    assert.equal(r.decision.lanes.heavy.shedding, false);
+    assert.deepEqual(primaryActs(r, 'resume'), ['laptop-app-web', 'laptop-app-web-2']);
+    // With evidence 29 min ago the hold stands.
+    const held = step({ config, runners, state: { ...state, evidenceAt: { heavy: NOW - 29 * MIN } } });
+    assert.deepEqual(held.decision.healed, []);
+    assert.deepEqual(primaryActs(held, 'resume'), []);
+  });
+
+  test('a restart while the heavy lane sheds holds the heavy lane only: light repos and light runs come back at once', () => {
+    const runners = fleet5({ 'laptop-agents': owned(), 'laptop-agents-2': owned(), 'laptop-app-web': owned(), 'laptop-app-web-2': owned() });
+    const r = step({ runners, state: null });
+    assert.equal(r.decision.lanes.heavy.shedding, true);
+    assert.equal(r.decision.lanes.light.shedding, false, 'the drains were the heavy lane\'s');
+    assert.deepEqual(primaryActs(r, 'resume'), ['laptop-agents', 'laptop-agents-2']);
+    // Nothing at cap at the restart: every lane holds, as before.
+    const idle = fleet5({ 'laptop-app-heavy-4': { workingLocally: false, ghBusy: false, lane: null }, 'laptop-app-heavy-5': { workingLocally: false, ghBusy: false, lane: null }, 'laptop-app-web': owned() });
+    const quiet = step({ runners: idle, state: null, hook: { runners: {} } });
+    assert.equal(quiet.decision.lanes.heavy.shedding, true);
+    assert.equal(quiet.decision.lanes.light.shedding, true);
+  });
+
+  test('a timer in the future is reset to now and reported', () => {
+    const r = step({ state: { ...SHEDDING, atCapSince: { heavy: NOW + 5 * MIN } } });
+    assert.ok(r.decision.violations.some((v) => v.id === 'clock'));
+    assert.equal(r.decision.lanes.heavy.atCapForMs, 0);
+  });
+
+  test('tiersConfigFromEnv reads the evidence settings', () => {
+    const c = tiersConfigFromEnv({
+      FLEET_TIERS_LIGHT_REPO_PCT: '95', FLEET_TIERS_LIGHT_REPO_MIN_JOBS: '50', FLEET_TIERS_PHANTOM_GRACE_S: '240',
+      FLEET_TIERS_HOOK_GRACE_S: '120', FLEET_TIERS_SHED_NO_EVIDENCE_S: '900',
+    });
+    assert.deepEqual([c.lightRepoShare, c.lightRepoMinJobs, c.phantomGraceMs, c.hookGraceMs, c.shedNoEvidenceMs], [0.95, 50, 240_000, 120_000, 900_000]);
+    const d = tiersConfigFromEnv({});
+    assert.deepEqual([d.lightRepoShare, d.lightRepoMinJobs, d.shedNoEvidenceMs], [0.9, 20, 1_800_000]);
   });
 });

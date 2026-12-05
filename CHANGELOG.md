@@ -8,6 +8,27 @@ version numbers (`v0.1.0`, `v0.1.1`, etc.).
 
 ## [Unreleased]
 
+### Fixed
+
+- **Standby tiers: a full heavy lane no longer parks light work, and the lane
+  counts are checked every step.** On forge 2026-12-05 the controller kept 71
+  of 75 runners drained for 14 hours with the light lane at 0/12, including
+  all four `agents` runners (97% light jobs), whose PRs queued behind ultra's
+  heavy line; its log repeated `heavy lane 5/4 for 101s` all day.
+  - A repo whose jobs are at least `FLEET_TIERS_LIGHT_REPO_PCT` (90) percent
+    light is no member of the heavy lane: its idle runners stay online.
+  - A primary runner with a standby twin is released for a queued run's light
+    jobs while the light lane and total have room (heavy runs still go to the
+    twin).
+  - The overflow `reason` is the current one; `entryReason` keeps why it
+    switched. Lanes report `running` and `held` (`heavy 4/4 +1 held`).
+  - Self-checks: phantom Workers, counts the hook's live holders do not back,
+    lane sums and future timers are corrected in the step, logged as
+    `tiers: SELF-CHECK FAILED` and raised as the `tiers:self-check` alert. A
+    lane needs evidence to trigger overflow or start shedding, and stops
+    shedding after `FLEET_TIERS_SHED_NO_EVIDENCE_S` (1800) without any.
+  - A restart puts the controller's drains down to the lanes at cap then.
+
 ### Added
 
 - **`cleanup.sh` erases idle simulators and wipes idle CI AVDs.** On ultra

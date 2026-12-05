@@ -261,9 +261,28 @@ describe('lanes', () => {
     ]);
     const m = admission.currentLanes();
     assert.deepEqual([...m.keys()].sort(), ['h1', 'h2', 'l1']);
-    assert.deepEqual(m.get('h2'), { lane: 'heavy', run: '12' });
+    assert.deepEqual(m.get('h2'), { lane: 'heavy', run: '12', waiting: true });
+    assert.equal(m.get('h1').waiting, false);
     assert.equal(m.get('l1').lane, 'light');
     assert.equal(admission.currentLanes('elsewhere').size, 0, 'another host\'s runners are not this host\'s');
+  });
+
+  test('repoLanes: admitted jobs per repo and lane, this host only, since a time', () => {
+    const { admission } = fresh([
+      lane({ event: 'admitted', runner: 'a1', repo: 'o/agents', lane: 'light' }),
+      lane({ event: 'released', runner: 'a1', repo: 'o/agents', lane: 'light' }),
+      lane({ event: 'admitted', runner: 'a1', repo: 'o/agents', lane: 'light', run: '8' }),
+      lane({ event: 'admitted', runner: 'a2', repo: 'o/agents', lane: 'heavy' }),
+      lane({ event: 'held', runner: 'w1', repo: 'o/web', lane: 'heavy' }),
+      lane({ event: 'admitted', runner: 'w1', repo: 'o/web', lane: 'simulator' }),
+      lane({ ts: now - 86_400 * 30, event: 'admitted', runner: 'old', repo: 'o/old', lane: 'light' }),
+    ]);
+    const r = admission.repoLanes(undefined, (now - 86_400 * 14) * 1000);
+    assert.deepEqual(r, {
+      'o/agents': { light: 2, heavy: 1, simulator: 0 },
+      'o/web': { light: 0, heavy: 0, simulator: 1 },
+    });
+    assert.deepEqual(admission.repoLanes('elsewhere', 0), {});
   });
 });
 

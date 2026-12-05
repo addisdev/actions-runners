@@ -114,6 +114,10 @@ export function createAdmission({ db, logPath, warn = () => {}, hostId = null })
     // waiting right now — the one thing about this mechanism an operator needs
     // live rather than after the fact, because an unexplained pause before a
     // job's first step is otherwise invisible.
+    repoLanesSince: db.prepare(`
+      SELECT repo, lane, host_id, COUNT(*) AS n FROM admission_events_dedup
+      WHERE event = 'admitted' AND ts >= ? AND lane IS NOT NULL
+      GROUP BY repo, lane, host_id`),
     latestPerRunner: db.prepare(`
       SELECT runner, repo, run_id, event, ts, reason, busy, limit_n, host_id, lane, lanes,
              lane_would_hold, lane_reason, waited_s, priority, pr
@@ -371,7 +375,24 @@ export function createAdmission({ db, logPath, warn = () => {}, hostId = null })
       for (const r of stmt.latestPerRunner.all()) {
         if ((r.host_id ?? hostId) !== host || !r.lane) continue;
         if (!RUNNING_EVENTS.includes(r.event) && !WAITING_EVENTS.includes(r.event)) continue;
-        out.set(r.runner, { lane: r.lane, run: r.run_id ?? null });
+        out.set(r.runner, { lane: r.lane, run: r.run_id ?? null, waiting: WAITING_EVENTS.includes(r.event) });
+      }
+      return out;
+    },
+
+    /**
+     * Jobs the hook admitted per repo and lane since `since` (ms), on one
+     * host: { [repo]: { light, heavy, simulator } }. The standby tiers read it
+     * to tell a repo whose jobs are nearly all light (lib/tiers.js lightRepoShare).
+     * @param {string|null} [host] - the host's id; this host's own rows by default
+     * @param {number} since
+     */
+    repoLanes(host = hostId, since = 0) {
+      const out = {};
+      for (const r of stmt.repoLanesSince.all(since)) {
+        if ((r.host_id ?? hostId) !== host || !r.repo || !r.lane) continue;
+        out[r.repo] ??= { light: 0, heavy: 0, simulator: 0 };
+        out[r.repo][r.lane] = (out[r.repo][r.lane] ?? 0) + r.n;
       }
       return out;
     },

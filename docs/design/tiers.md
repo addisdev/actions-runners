@@ -171,7 +171,28 @@ the hook does.
   lane is full.
 - An idle runner sheds while either lane is at cap, because GitHub may hand it
   a job of either kind; a runner kept online for a queued light run is not
-  parked.
+  parked. Two exceptions since 12-05: a runner of a **light repo** is no member
+  of the heavy lane, and a primary runner **with a standby twin** is released
+  for a queued run's light jobs too (below).
+- A light repo is one whose jobs the primary's hook admitted were at least
+  `FLEET_TIERS_LIGHT_REPO_PCT` (90) percent light, over at least
+  `FLEET_TIERS_LIGHT_REPO_MIN_JOBS` (20) jobs in 14 days (`admission.repoLanes`).
+  A full heavy lane leaves its idle runners online for the light lane. The few
+  heavy jobs such a runner takes wait in the hook for a heavy slot, as they
+  would on the twin. On 12-05 forge's four `agents` runners (2,217 light jobs,
+  63 heavy) sat drained for 14 hours while the light lane read 0/12, and
+  `agents` PRs queued behind ultra's heavy line instead.
+- Released runners: twinless ones first, as before; then twinned ones, into the
+  light lane only. A heavy run still goes to the twin. Before 12-05 only
+  twinless runners were released, so with overflow active every repo with a
+  standby twin sent its light work to the standby host while the primary's
+  light lane sat empty.
+- At a restart, the controller's own drains are put down to the lanes at their
+  cap at that moment (all lanes, if none is): a drain the heavy lane made no
+  longer holds the light lane shut for `FLEET_TIERS_SELF_MIN_HOLD_S`.
+- `busy` counts held jobs, so heavy can read 5/4 while the total reads 4: the
+  decision reports `running` and `held` per lane, and the log writes
+  `heavy 4/4 +1 held`.
 - GitHub still hands a released runner any job its labels fit, so a runner
   released for a light run can take a heavy one. It is then counted heavy from
   the next step, no further heavy run is released, and that one job waits in
@@ -195,6 +216,39 @@ Two costs. A parked repo's next job starts a tick plus a runner start later
 (about 15–30 s) than a held one would have been admitted. And if fleetd stops,
 parked runners stay parked until it is back, where twin drains at least left
 the twin serving.
+
+### Evidence and self-checks
+
+On 12-05 forge's log repeated `overflow active — heavy lane 5/4 for 101s` from
+00:17 to 14:00 UTC. Nothing had leaked: replaying the hook's log against every
+tiers line that day, 143 of 156 agreed exactly (4 heavy running, 1 held), the
+rest off by one for the seconds between a Worker starting and its hook line.
+The sentence was the reason written when the tier switched, and never again.
+Now `reason` is what keeps the tier where it is at this step and
+`entryReason` is why it switched.
+
+The lane counts are still Worker counts, and nothing checked them against
+anything. Each step now checks them, and every check that fails is corrected
+for in the same step, logged once per change as `tiers: SELF-CHECK FAILED` in
+`fleetd.log`, written to the event log, and kept open as the
+`tiers:self-check` alert (warning) for 30 minutes:
+
+| Check | Fails when | Correction |
+|---|---|---|
+| `phantom-worker` | a Worker sits on a runner GitHub reports online and idle for `FLEET_TIERS_PHANTOM_GRACE_S` (180) | left out of every lane count |
+| `hook-disagrees` | the Worker count puts a lane at its cap but the hook's live holders (runners whose newest hook line admitted or holds a job, with a Worker now) leave it room, for `FLEET_TIERS_HOOK_GRACE_S` (180) | the lane is counted as the hook counts it: the hook's slots are reaped by PID, so they are what runs |
+| `lane-sum` | the total is not heavy running plus light running | reported (a code fault) |
+| `lane-over-workers` | a lane counts more jobs than the primary has Workers | reported (a code fault) |
+| `clock` | a stored timer stands in the future | reset to now |
+
+**Evidence.** A lane counts as full for the `primary-at-cap` trigger and for
+starting to shed only with evidence: the hook agrees it is at its cap (or,
+with no hook view, GitHub reports at least that many of the primary's Workers
+busy) within the hook grace. A lane that has shed for
+`FLEET_TIERS_SHED_NO_EVIDENCE_S` (1800) past its last evidence stops shedding
+at once, past the hold, and its runners resume in the same step
+(`decision.healed`); this is the cap on how long a lane can stay drained on a
+count nothing backs.
 
 ## A host that cannot admit
 
