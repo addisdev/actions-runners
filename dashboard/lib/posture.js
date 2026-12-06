@@ -89,6 +89,27 @@ export async function checkPosture({ sh, root, snapshot, lint = [], labelPrefix 
     items.push(OK('versions', 'Every runner on one version', [...versions.keys()][0]));
   }
 
+  // Registrations GitHub lists offline that no host the fleet watches runs:
+  // no runner directory on the coordinator, no agent reporting it
+  // (lib/fleet.js `unattributed`). A machine without an agent may only be
+  // asleep, or the registration outlived its host. Either way the fleet
+  // cannot repair it, so it is not a dead service (lib/verdict.js); it stays
+  // here until someone removes it on GitHub or brings its machine back.
+  const ghOnly = (snapshot.fleetRunners ?? []).filter((r) => r.unattributed && !r.ephemeral && r.ghStatus === 'offline');
+  if (ghOnly.length) {
+    const when = (t) => new Date(t).toISOString().slice(0, 16).replace('T', ' ') + 'Z';
+    const seen = (r) => (r.lastOnlineAt ? `last online ${when(r.lastOnlineAt)}`
+      : r.watchedSince ? `not online since ${when(r.watchedSince)}` : 'offline');
+    items.push(RISK('github-only-runners',
+      `${ghOnly.length} runner registration(s) offline on machines the fleet does not watch`,
+      ghOnly.slice(0, 8).map((r) => `${r.name} (${String(r.repo).split('/').pop()}): ${seen(r)}`).join('; ')
+        + (ghOnly.length > 8 ? `; and ${ghOnly.length - 8} more` : ''),
+      'If its machine is gone, remove the runner in the repo\'s Settings → Actions → Runners; if not, bring the machine back online.',
+      'owner'));
+  } else {
+    items.push(OK('github-only-runners', 'No stale runner registrations', 'every registration GitHub lists offline is on a watched host'));
+  }
+
   // The repair loop itself.
   const agents = await sh('/bin/launchctl', ['list'], 5000);
   const health = [`${labelPrefix}.fleet-health`, `${labelPrefix}.runner-health`].find((l) => agents.includes(l));

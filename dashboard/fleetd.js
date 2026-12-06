@@ -579,6 +579,11 @@ const verdictTracker = createVerdictTracker();
 const etaBaselines = createEtaBaselines(db);
 const diskForecaster = createDiskForecaster(db);
 let postureCache = null;
+// When each GitHub-only runner (lib/fleet.js `unattributed`) was last listed
+// online, for posture's stale-registration item. In memory: a restart forgets
+// it and the item then says "not online since <start>".
+const ghOnlyLastOnline = new Map();
+const FLEETD_STARTED = Date.now();
 
 // What the lint needs to know about each repo: archived ones are skipped (GitHub
 // will not run them), and public ones do not bill for hosted macOS. Read from the
@@ -2264,8 +2269,12 @@ async function fastTick(progress = null) {
   // Used for sizing, queue classification, and placement decisions.
   // Control actions (drain, duplicate, deregister) keep using local `runners`.
   const localHostName = CONFIG.hostName;
+  // A GitHub-only runner (lib/fleet.js `unattributed`: no directory here, no
+  // agent) keeps no host. Until 12-06 it was stamped as this host, so a
+  // retired host's registration GitHub listed offline read as a dead service
+  // on the primary and woke ultra's whole overflow tier 18 times in a day.
   const fleetRunners = buildFleetRunners(runners, elsewhere, hostState, started).map((r) =>
-    r.hostId ? r : {
+    r.hostId || r.unattributed ? r : {
       ...r,
       hostId: LOCAL_HOST_ID,
       hostName: localHostName,
@@ -2274,6 +2283,12 @@ async function fastTick(progress = null) {
       hostOff: localDrain === 'off',
     }
   );
+  for (const r of fleetRunners) {
+    if (!r.unattributed) continue;
+    if (r.ghStatus === 'online') ghOnlyLastOnline.set(r.name, started);
+    r.lastOnlineAt = ghOnlyLastOnline.get(r.name) ?? null;
+    r.watchedSince = FLEETD_STARTED;
+  }
 
   const active = allRuns
     .filter((r) => isActiveRunStatus(r.status))

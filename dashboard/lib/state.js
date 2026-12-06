@@ -132,6 +132,14 @@ export function buildRunners({ dirs, ghRunnersByRepo, launchd, processes, runner
   // launchd state guessed from GitHub's `offline`, so every taylab-social run
   // read runner-down ("launchd state: dead") for the whole night window. The
   // copy carries this host's state for that runner (lib/fleet.js uses it).
+  //
+  // The id alone is not the runner: a repo-level runner's id is counted per
+  // repository, so two repos hand out the same small numbers. On forge
+  // (2026-12-06) addisdev/worklake's `worklake-mac` (id 24, on a machine the
+  // fleet does not watch) matched forge-lizbeasley-site (id 24 in
+  // addisdev/lizbeasley-site) and took over its directory, launchd job and
+  // pid. A renamed repo lists the same runner under the same name, so the
+  // name has to match too.
   const localById = new Map(runners.filter((r) => r.ghId != null).map((r) => [r.ghId, r]));
   const hostSide = (r) => ({
     dirName: r.dirName, dir: r.dir, instance: r.instance, launchdLabel: r.launchdLabel,
@@ -146,7 +154,8 @@ export function buildRunners({ dirs, ghRunnersByRepo, launchd, processes, runner
   for (const [repo, list] of ghRunnersByRepo) {
     for (const r of list) {
       if (seenGh.has(`${repo}::${r.name}`)) continue;
-      const same = r.id != null ? localById.get(r.id) ?? null : null;
+      const byId = r.id != null ? localById.get(r.id) ?? null : null;
+      const same = byId && byId.name === r.name ? byId : null;
       elsewhere.push({
         // The same GitHub runner as a local one, listed under another repo name.
         ...(same ? { sameAs: same.name, local: hostSide(same) } : {}),

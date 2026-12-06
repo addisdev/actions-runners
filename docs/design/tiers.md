@@ -43,7 +43,10 @@ Any one of these resumes it at once:
 - a queued run has waited `FLEET_TIERS_QUEUE_AGE_S` (120 s) with no idle,
   matching primary runner, and some overflow runner could take it;
 - the primary is unfit: the verdict shows `disk-floor`, `saturated` or a dead
-  primary runner (`dead-service`), its memory pressure is critical, or (for a
+  primary runner (`dead-service`; a runner GitHub lists that has no directory
+  on the coordinator and no agent is on no host and never counts: on 12-06 two
+  such registrations, stamped as forge's, woke the overflow tier 18 times),
+  its memory pressure is critical, or (for a
   primary that is an agent) its heartbeat is older than
   `FLEET_TIERS_PRIMARY_STALE_S`.
 

@@ -42,6 +42,13 @@ describe('adaptRemoteRunner', () => {
     assert.equal(r.ghStatus, 'offline');
   });
 
+  test('no agent data: GitHub-only (unattributed) and on no host; an agent\'s runner is attributed', () => {
+    const gone = adaptRemoteRunner(elsewhere({ ghStatus: 'offline' }));
+    assert.equal(gone.unattributed, true);
+    assert.equal(gone.hostId, null);
+    assert.equal(adaptRemoteRunner(elsewhere(), { hostId: 'id-studio' }).unattributed, false);
+  });
+
   test('busy remote runner has workingLocally derived from ghBusy', () => {
     const r = adaptRemoteRunner(elsewhere({ ghBusy: true }));
     assert.equal(r.workingLocally, true);

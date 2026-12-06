@@ -178,6 +178,12 @@ describe('helpers', () => {
     assert.deepEqual(primaryRungs(verdict, [], { primaryId: 'laptop', primaryIsLocal: false, staleHostIds: ['laptop'] }),
       ['host-down']);
   });
+
+  test('a GitHub-only registration is never the primary\'s dead service, even stamped with its id', () => {
+    const verdict = { open: [{ id: 'dead-service' }] };
+    assert.deepEqual(primaryRungs(verdict, [{ hostId: 'laptop', state: 'offline', unattributed: true }], { primaryId: 'laptop', primaryIsLocal: true }), []);
+    assert.deepEqual(primaryRungs(verdict, [{ hostId: 'laptop', state: 'dead', unattributed: false }], { primaryId: 'laptop', primaryIsLocal: true }), ['dead-service']);
+  });
 });
 
 describe('overflow tier', () => {

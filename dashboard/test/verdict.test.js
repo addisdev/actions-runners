@@ -70,6 +70,47 @@ describe('precedence', () => {
   });
 });
 
+// forge, 2026-12-06: two GitHub-only registrations (no runner directory on the
+// coordinator, no agent), stamped as the coordinator's, opened dead-service on
+// the primary 18 times and woke ultra's whole overflow tier each time.
+describe('a GitHub-only registration offline', () => {
+  const ghOnly = (extra = {}) => ({
+    name: 'RL6P9G7WYT-copilot-suite', repo: 'acme/copilot-suite', launchdState: 'dead', drainState: null,
+    registered: true, ghUnknown: false, ghStatus: 'offline', ghBusy: false, workingLocally: false,
+    labels: ['self-hosted', 'macOS', 'copilot-suite'], hostId: null, unattributed: true, ...extra,
+  });
+  const after = (snapshot, now) => {
+    const t = createVerdictTracker();
+    t.observe(snapshot, {}, now - 60 * 60_000);
+    return t.observe(snapshot, {}, now);
+  };
+
+  test('is not a dead service, however long it stays offline', () => {
+    const s = SCENARIOS.quiet();
+    s.snapshot.fleetRunners = [...(s.snapshot.fleetRunners ?? []), ghOnly()];
+    const r = after(s.snapshot, s.now);
+    assert.ok(!r.verdict.open.some((o) => o.id === 'dead-service'), r.verdict.open.map((o) => o.id).join(','));
+    const st = r.runners.get('RL6P9G7WYT-copilot-suite');
+    assert.equal(st.state, 'offline');
+    assert.equal(st.unattributed, true);
+    assert.match(st.detail, /machine the fleet does not watch/);
+  });
+
+  test('even when it was stamped with the coordinator\'s host id', () => {
+    const s = SCENARIOS.quiet();
+    s.snapshot.fleetRunners = [...(s.snapshot.fleetRunners ?? []), ghOnly({ hostId: 'forge' })];
+    const r = after(s.snapshot, s.now);
+    assert.ok(!r.verdict.open.some((o) => o.id === 'dead-service'));
+  });
+
+  test('a runner that lives on the host and died still opens it', () => {
+    const s = SCENARIOS.quiet();
+    s.snapshot.fleetRunners = [...(s.snapshot.fleetRunners ?? []), ghOnly({ name: 'forge-copilot-suite', unattributed: false, hostId: 'forge' })];
+    const r = after(s.snapshot, s.now);
+    assert.equal(r.verdict.id, 'dead-service');
+  });
+});
+
 describe('what does not count', () => {
   test('one lost job is a blip, not saturation', () => {
     const s = SCENARIOS.saturated();

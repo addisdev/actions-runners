@@ -70,6 +70,13 @@ export function adaptRemoteRunner(r, agentData = null) {
     hostStale: Boolean(agentData?.hostStale),
     staleForMs: agentData?.staleForMs ?? 0,
     hostOff: Boolean(agentData?.hostOff),
+    // GitHub-only: registered, but no runner directory on the coordinator and
+    // no agent reports it, so no host the fleet watches runs it (a machine
+    // without an agent, or a registration nobody cleaned up). Its offline is a
+    // fact about GitHub's list, not a dead service on any fleet host: it is
+    // never attributed to the coordinator (fleetd) and never opens
+    // dead-service (lib/verdict.js); posture lists it (lib/posture.js).
+    unattributed: !agentData,
   };
 }
 

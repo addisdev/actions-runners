@@ -337,6 +337,7 @@ export function computeVerdict(snapshot, facts = {}, opts = {}) {
       detail = state === 'settling'
         ? `offline for ${minutes(now - since)}; usually reconnects within 5 min`
         : `offline for ${minutes(now - since)}`;
+      if (r.unattributed) detail += ' · registered on GitHub on a machine the fleet does not watch (no runner directory here, no agent)';
     } else if (held) {
       state = held.disk ? 'held-disk' : 'held-slot';
       // A priority PR's own job says so: "held (priority PR #12): 4 heavy job(s)…".
@@ -366,6 +367,8 @@ export function computeVerdict(snapshot, facts = {}, opts = {}) {
       repo: r.repo ?? null,
       project: r.project ?? null,
       hostId: r.hostId ?? null,
+      // GitHub-only (lib/fleet.js): never a dead service on a fleet host.
+      unattributed: Boolean(r.unattributed),
       state,
       detail,
       since,
@@ -441,7 +444,12 @@ export function computeVerdict(snapshot, facts = {}, opts = {}) {
     });
   }
 
-  const dead = inState('dead', 'offline');
+  // A GitHub-only registration (lib/fleet.js `unattributed`) is no service
+  // the fleet runs, and health repair cannot touch it: posture lists it as a
+  // stale registration instead (lib/posture.js `github-only-runners`). On
+  // 2026-12-06 two of them, a retired host's RL6P9G7WYT-copilot-suite and the
+  // work Mac's worklake-mac, flapped this rung all day.
+  const dead = inState('dead', 'offline').filter((r) => !r.unattributed);
   const downQueued = queue.filter((q) => q.cause === 'runner-down');
   if (dead.length || downQueued.length) {
     const evidence = dead.slice(0, 6).map((r) => `${r.name}: ${r.detail}`);
