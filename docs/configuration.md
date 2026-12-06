@@ -413,6 +413,7 @@ tiers work and why the timers are what they are:
 | `FLEET_TIERS_ADMIT_RESUME_AFTER_S` | `300` | A host whose admission hook would hold every job (disk under its own `FLEET_ADMIT_MIN_FREE_DISK_GB` or `FLEET_ADMIT_MIN_PLAIN_FREE_GB`) has all its runners drained. It gets them back once it has been able to admit this long. |
 | `FLEET_TIERS_BUILD_CAP` | `FLEET_ADMIT_MAX_CONCURRENT` | The primary's build-lane cap, if it differs from the admission setting `fleetctl.sh` passes through. |
 | `FLEET_TIERS_SIMULATOR_CAP` | `FLEET_ADMIT_SIMULATOR_MAX_CONCURRENT` | The primary's Simulator-lane cap; runners in the lane are the ones `FLEET_SIMULATOR_RUNNERS` matches. `0`: no Simulator lane. |
+| `FLEET_TIERS_NIGHT_MODE` | `off` | The night rule for standby hosts ([tiers](design/tiers.md#the-night-rule-on-standby-hosts)): inside the night cap's window at most `FLEET_NIGHT_CAP_MAX_BUSY` runners busy on each standby host, using `FLEET_NIGHT_CAP_WINDOW` and `FLEET_NIGHT_CAP_TZ`. `off` / `observe` (log what it would drain or resume) / `enforce`. Read from `fleet.env` on every tick, no restart. Anything else reads as `off`. Has effect only while `FLEET_TIERS_MODE` is not `off`. |
 
 The standby host's agent needs `FLEET_AGENT_ALLOW_COMMANDS=1` to carry out
 `tiers.drain` and `tiers.resume`; `FLEET_AGENT_COMMANDS` can narrow it to
@@ -422,8 +423,10 @@ drain and resume only.
 
 Read by the coordinator's daemon (`dashboard/lib/night-cap.js`) from
 `fleet.env` on every fast tick, so a change, switching it off included, takes
-effect within a tick and needs no restart. It caps this host's own runners.
-How it works: [Night cap](admission-and-scaling.md#night-cap).
+effect within a tick and needs no restart. `FLEET_NIGHT_CAP_MODE` caps this
+host's own runners. The window, zone and maximum are also what the standby
+tiers' night rule (`FLEET_TIERS_NIGHT_MODE`) applies to standby hosts, whatever
+`FLEET_NIGHT_CAP_MODE` says. How it works: [Night cap](admission-and-scaling.md#night-cap).
 
 | Variable | Default | What it does |
 |---|---|---|

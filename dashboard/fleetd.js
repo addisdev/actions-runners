@@ -646,6 +646,10 @@ let nightCapState = null;
 let lastDisagreeing = 0;
 let nightCapSignature = '';
 const nightCapHistory = [];
+// The standby tiers' night rule (lib/tiers.js "THE NIGHT RULE"): the night
+// cap's window and maximum applied to the standby hosts, under its own switch
+// FLEET_TIERS_NIGHT_MODE, also reread from fleet.env on every tick.
+let tiersNightSignature = '';
 
 function diskFloorGb() {
   return CONFIG.admitMinFreeDiskGb ?? settings.limits().minFreeDiskGb ?? null;
@@ -2783,6 +2787,11 @@ async function runTiers(snap, localRunners, now) {
     ? admissionBlocker(snap.host ?? {}, admissionSettings({ root: CONFIG.root }))
     : primaryHost?.admission?.blocked ?? null;
 
+  // The night rule's settings, from fleet.env on every step: the night cap's
+  // window, zone and maximum, under FLEET_TIERS_NIGHT_MODE.
+  const nightCfg = nightCapConfig({ root: CONFIG.root, modeKey: 'FLEET_TIERS_NIGHT_MODE' });
+  const nightWin = nightWindow(now, nightCfg);
+
   const { state, decision } = decideTiers({
     config,
     now,
@@ -2822,6 +2831,14 @@ async function runTiers(snap, localRunners, now) {
     // are checked against (lib/tiers.js "evidence and self-checks").
     hook: laneCaps ? { runners: Object.fromEntries(hookLanes) } : null,
     repoLanes: laneCaps ? tiersRepoLanes.value : null,
+    night: {
+      mode: nightCfg.mode,
+      active: nightWin.active,
+      maxBusy: nightCfg.maxBusy,
+      until: nightWin.until,
+      window: `${nightWin.start}-${nightWin.end}`,
+      timeZone: nightWin.timeZone,
+    },
   });
 
   // Self-checks: a count the hook or GitHub does not back, a phantom Worker, a
@@ -2878,6 +2895,24 @@ async function runTiers(snap, localRunners, now) {
     try {
       stmt.insertEvent.run(now, '(tiers)', null, 'tiers', `overflow ${decision.overflow}: ${decision.reason}`);
     } catch { /* event log is best-effort */ }
+  }
+
+  // The night rule: one line on every step inside the window, so a night can
+  // be read back from fleetd.log step by step; outside it, one line per change
+  // (the window closing, the switch moving).
+  const nd = decision.night;
+  if (nd) {
+    const nightSig = `${nd.mode}|${nd.active}|${nd.reason}|${nd.actions.map((a) => `${a.action}:${a.name}`).sort().join(',')}`;
+    if ((nd.active && nd.mode !== 'off') || nightSig !== tiersNightSignature) {
+      const verb = nd.mode === 'observe' ? 'would ' : '';
+      const what = nd.actions.length
+        ? nd.actions.map((a) => `${verb}${a.action} ${a.name}`).join(', ')
+        : 'no runner changes';
+      const notApplied = nd.mode === 'enforce' && nd.actions.length && !act ? ', not applied' : '';
+      log(`standby night[${nd.mode}${notApplied}]: ${nd.reason}; ${what}`);
+      if (nightSig !== tiersNightSignature) for (const p of nightCfg.problems) warn(`standby night: ${p}`);
+      tiersNightSignature = nightSig;
+    }
   }
 
   if (act && decision.actions.length) {

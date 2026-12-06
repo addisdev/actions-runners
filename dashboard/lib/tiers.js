@@ -31,6 +31,20 @@
 // and it only ever resumes runners whose marker says so. A runner an operator
 // drained is never touched, on either host.
 //
+// THE NIGHT RULE (input.night, FLEET_TIERS_NIGHT_MODE). Inside the night cap's
+// window (lib/night-cap.js: FLEET_NIGHT_CAP_WINDOW, _TZ, _MAX_BUSY) a standby
+// host keeps at most maxBusy of its runners busy, whatever the overflow tier
+// is doing, so the night queue on that host (studio/harness/night.py, which
+// waits while more than 2 Runner.Workers run) gets the machine. Every standby
+// runner on the host counts (floor, sole and overflow alike: night.py counts
+// Workers). Each free slot keeps or brings back one runner for one queued run,
+// runs only that host can take first, then the oldest; every other idle
+// runner there is drained (--by=tiers) and its jobs wait in GitHub's queue
+// for the primary, or for a slot, or for the window to end. A busy runner is
+// never stopped; over the cap (the window opened on a busy host) it is drained
+// so it stops after its current job. maxBusy 0 sends nothing to the host at
+// night. Outside the window, or with the rule off, nothing here changes.
+//
 // This module is pure: inputs in, decision out, timers carried in `state`.
 // fleetd gathers the inputs on every fast tick and carries out the actions.
 // docs/design/tiers.md explains the thresholds.
@@ -284,9 +298,12 @@ export function primaryRungs(verdict, runnerStates, { primaryId, primaryIsLocal,
  *   are then trusted as they are).
  * @param {object|null} [input.repoLanes] - { [repo]: { light, heavy, simulator } },
  *   jobs the primary's hook admitted per lane lately.
+ * @param {object|null} [input.night] - the night rule for standby hosts:
+ *   { mode, active, maxBusy, until, window, timeZone }, `active` while inside
+ *   the window. Null, or mode off: no rule.
  * @returns {{ state: object, decision: object }}
  */
-export function decideTiers({ config, now, state = null, primary, standby = [], runners = [], queue = [], hook = null, repoLanes = null }) {
+export function decideTiers({ config, now, state = null, primary, standby = [], runners = [], queue = [], hook = null, repoLanes = null, night = null }) {
   const cfg = { ...TIERS_DEFAULTS, ...config, caps: { ...TIERS_DEFAULTS.caps, ...(config?.caps ?? {}) } };
   const prev = state ?? {};
   const standbyIds = new Set(standby.map((h) => h.id));
@@ -685,12 +702,92 @@ export function decideTiers({ config, now, state = null, primary, standby = [], 
   };
 
   const off = cfg.mode === 'off';
+
+  // ---- the night rule for standby hosts (header, "THE NIGHT RULE") --------------
+  const nightMode = TIER_MODES.includes(night?.mode) ? night.mode : 'off';
+  const nightOn = !off && nightMode !== 'off' && Boolean(night?.active);
+  const nightMax = Number.isFinite(Number(night?.maxBusy)) ? Math.max(0, Math.floor(Number(night.maxBusy))) : 2;
+  const nightUntil = night?.until ?? 'the window ends';
+  const nightHosts = {};
+  const nightSlot = new Map();
+  if (nightOn) {
+    for (const h of standby) {
+      if (!h?.id) continue;
+      const mine = standbyRunners.filter((r) => r.hostId === h.id);
+      const busyN = mine.filter(busy).length;
+      const slots = Math.max(0, nightMax - busyN);
+      let left = slots;
+      // A run some runner off this host can take soon (online and not drained,
+      // or drained by this controller, which brings it back) can wait for it.
+      const elsewhere = (q) => runners.some((o) => !o.ephemeral && o.hostId !== h.id && jobFits(q, o)
+        && !operatorDrained(o) && ((online(o) && !o.drainState) || own(o)));
+      // Runs only this host can take come first; the rest only while the
+      // overflow tier is active, as they would without the rule.
+      const wanted = servable
+        .filter((q) => mine.some((r) => jobFits(q, r)))
+        .map((q) => ({ q, only: !elsewhere(q) }))
+        .filter(({ q, only }) => only || (overflow === 'active' && overflowRunners.some((r) => r.hostId === h.id && jobFits(q, r))))
+        .sort((a, b) => (Number(b.only) - Number(a.only)) || ((b.q.queuedSinceMs ?? 0) - (a.q.queuedSinceMs ?? 0)));
+      let waitingN = 0;
+      let onlyWaiting = 0;
+      for (const { q, only } of wanted) {
+        const fit = left > 0 && usableHost(h.id)
+          ? mine.filter((r) => jobFits(q, r) && !operatorDrained(r) && !busy(r) && !nightSlot.has(r.name))
+          : [];
+        const r = fit.find((x) => !x.drainState && online(x))
+          ?? fit.find((x) => pending[x.name]?.action === 'resume')
+          ?? fit.find(own);
+        if (!r) {
+          waitingN += 1;
+          if (only) onlyWaiting += 1;
+          continue;
+        }
+        nightSlot.set(r.name, q.id);
+        left -= 1;
+      }
+      nightHosts[h.id] = { id: h.id, name: h.name ?? h.id, busy: busyN, maxBusy: nightMax, slots, waiting: waitingN, onlyWaiting };
+    }
+  }
+  // What the rule wants for one standby runner: { action, why } (action null:
+  // the rule leaves it to the tiers), or null for a runner it does not cover.
+  const nightWant = (r) => {
+    const nh = nightOn ? nightHosts[r.hostId] : null;
+    if (!nh || operatorDrained(r)) return null;
+    if (nightSlot.has(r.name)) {
+      return { action: 'resume', why: `night rule: a slot on ${nh.name} for queued run ${nightSlot.get(r.name)} (at most ${nightMax} busy until ${nightUntil})` };
+    }
+    if (busy(r)) {
+      return nh.busy > nightMax && r.workingLocally
+        ? { action: 'drain', why: `night rule: ${nh.busy} busy on ${nh.name}, over ${nightMax}: stops after its current job, until ${nightUntil}` }
+        : { action: null };
+    }
+    return { action: 'drain', why: `night rule: at most ${nightMax} busy CI runners on ${nh.name} until ${nightUntil}` };
+  };
+  const nightWould = [];
+  // True when the rule decided this runner (enforce), so the tiers' own logic
+  // is skipped for it. In observe it only records what it would do.
+  const nightRules = (r, tier) => {
+    const n = nightWant(r);
+    if (!n?.action) return false;
+    // An operator's drain was ruled out above, so any drain marker is ours.
+    const done = n.action === 'drain' ? Boolean(r.drainState) : !r.drainState;
+    if (nightMode === 'enforce') {
+      // A slotted runner already online is simply kept so.
+      if (n.action === 'resume' && done) return true;
+      want(r, n.action, tier, n.why);
+      return true;
+    }
+    if (!done) nightWould.push({ hostId: r.hostId, name: r.name, action: n.action, tier, reason: n.why });
+    return false;
+  };
+
   for (const [tier, r] of [...floorRunners.map((x) => ['floor', x]), ...soleRunners.map((x) => ['sole', x])]) {
     // Never drained by the controller, except on a host that cannot admit:
-    // there a floor runner only takes jobs to hold them. One it drained (for
-    // that, under an older floor list, or before it was known to be sole)
-    // goes back online.
+    // there a floor runner only takes jobs to hold them, and at night (the
+    // night rule). One it drained (for that, under an older floor list, or
+    // before it was known to be sole) goes back online.
     if (operatorDrained(r)) continue;
+    if (nightRules(r, tier)) continue;
     const why = hostInfo.get(r.hostId)?.cannotAdmit;
     if (why && !off) {
       want(r, 'drain', tier, `${hostInfo.get(r.hostId).name} cannot start jobs: ${why}`);
@@ -705,6 +802,10 @@ export function decideTiers({ config, now, state = null, primary, standby = [], 
   for (const r of overflowRunners) {
     if (operatorDrained(r)) continue;
     const h = hostInfo.get(r.hostId);
+    // Before the covering check: a primary runner whose twin the rule drains
+    // is twinless from here on, so it is parked and its jobs queue for the
+    // primary.
+    if (!off && nightRules(r, 'overflow')) continue;
     if (off) {
       if (own(r)) want(r, 'resume', 'overflow', 'tiers switched off');
       continue;
@@ -916,6 +1017,33 @@ export function decideTiers({ config, now, state = null, primary, standby = [], 
       actions: issued,
       applied: cfg.mode === 'enforce' || (off && issued.length > 0),
       deferred,
+      night: nightDecision(),
     },
   };
+
+  function nightDecision() {
+    const win = night?.window ?? null;
+    const hosts = Object.values(nightHosts);
+    const reason = !nightOn
+      ? (nightMode === 'off' || off ? 'off' : `outside the window${win ? ` (${win})` : ''}`)
+      : hosts.map((h) => `${h.name}: at most ${h.maxBusy} busy CI runners until ${nightUntil}: ${h.busy} busy, `
+        + `${h.slots} slot(s), ${h.waiting ? `${h.waiting} run(s) waiting${h.onlyWaiting ? ` (${h.onlyWaiting} only ${h.name} can run)` : ''}` : 'nothing waiting'}`).join('; ')
+        || 'no standby host';
+    return {
+      mode: off ? 'off' : nightMode,
+      active: nightOn,
+      window: win,
+      timeZone: night?.timeZone ?? null,
+      maxBusy: nightMax,
+      until: nightOn ? nightUntil : null,
+      hosts,
+      slotted: Object.fromEntries(nightSlot),
+      reason,
+      // Enforce: the actions above whose reason is the rule. Observe: what it
+      // would have changed, none of it done.
+      actions: nightMode === 'enforce'
+        ? issued.filter((a) => String(a.reason).startsWith('night rule'))
+        : nightWould,
+    };
+  }
 }

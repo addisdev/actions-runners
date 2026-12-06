@@ -279,6 +279,64 @@ the floor, and without the wait each crossing would drain or resume the whole
 host. An agent too old to send the block counts as able to admit. Mode `off`
 drains nothing and releases what it drained.
 
+## The night rule on standby hosts
+
+The standby host can run its own night work. On ultra the night queue
+(`studio/harness/night.py`) waits while more than 2 `Runner.Worker`s run (more
+than 0 for jobs that unload models), and the owner's policy (WB-992, WB-995)
+is at most 2 busy CI runners there from 22:00 to 06:00 ET. The
+[night cap](../admission-and-scaling.md#night-cap) used to hold that line, but it
+caps only the coordinator's own runners; after the coordinator moved to forge
+(2026-11-24) it was switched off, and overflow woke all of ultra's runners at
+any hour: 715, 487 and 1,436 CI jobs were admitted on ultra between 22:00 and
+06:00 on the nights of 12-01, 12-02 and 12-04, and nine night jobs were skipped
+on 12-04.
+
+So the controller carries the limit for its standby hosts
+(`FLEET_TIERS_NIGHT_MODE`). It reads the night cap's window, zone and maximum
+(`FLEET_NIGHT_CAP_WINDOW`, `FLEET_NIGHT_CAP_TZ`, `FLEET_NIGHT_CAP_MAX_BUSY`)
+from `fleet.env` on every step. Inside the window, on each standby host:
+
+- every runner there counts toward the maximum, floor and sole runners too,
+  because the night queue counts every `Runner.Worker`;
+- each free slot (maximum minus busy) keeps or brings back one runner for one
+  queued run: first runs only that host can take (no runner elsewhere can take
+  them soon), then the oldest of the rest, and those only while the overflow
+  tier is active, as they would be by day;
+- every other idle runner there is drained (`--by=tiers`). Its jobs wait in
+  GitHub's queue: for the primary, which parks and releases its own runners per
+  free lane slot as usual (a primary runner whose twin the rule drained is
+  twinless and parked, so its jobs queue for the primary), for a night slot, or
+  for the window to end;
+- a running job is never stopped. Over the maximum (the window opened on a busy
+  host) a busy runner is drained so it stops after its current job;
+- `0` is a valid maximum: nothing runs on the standby host at night.
+
+A job only the standby host can run (a sole or floor runner's labels) is not
+stranded: it takes the first night slot that frees, ahead of older work the
+primary could take, and with a maximum of `0`, or no slot all night, it starts
+when the window ends and its runner comes back. GitHub keeps a queued job for
+24 hours, longer than any window.
+
+The overflow tier's own state machine is unchanged: it still goes active and
+standby on its triggers, and outside the window, or with the rule off,
+nothing here changes. When the window ends, the runners the rule drained come
+back by the day's rules: floor and sole runners at once, overflow runners if
+the tier is active.
+
+`observe` changes nothing and logs what it would do. Every step inside the
+window logs one line, and outside it one line per change:
+
+```
+standby night[enforce]: ultra: at most 2 busy CI runners until 06:00: 2 busy, 0 slot(s), 7 run(s) waiting (1 only ultra can run); drain ultra-jerv-2, drain ultra-aliquant
+standby night[observe]: ...; would drain ultra-jerv-2
+```
+
+The decision is `tiers.night` on `/api/state` (`hosts`, `slotted`, `actions`),
+and each drain or resume it makes is a `tiers` row in `runner_events` whose
+reason starts with `night rule:`. The standby agent needs nothing new: it
+already carries out `tiers.drain` and `tiers.resume`.
+
 ## Whose drain is it
 
 Every drain the controller makes goes through `drain-runner.sh --by=tiers`,

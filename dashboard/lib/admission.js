@@ -33,6 +33,19 @@ export const WAITING_EVENTS = ['held', 'continued-hold', 'hold-reason', 'promote
 // A runner whose newest event is one of these is running the job it admitted.
 export const RUNNING_EVENTS = ['admitted', 'timeout', 'observed', 'would-hold'];
 
+// A hold whose newest line is older than this is not a wait any more: the job
+// behind it is gone and nothing will write its closing line. The hook logs a
+// hold once (`held`) and then only on a change, so a live hold can be quiet for
+// hours, but not for this long: the hold counts against the job's
+// timeout-minutes, and at GitHub's default of 360 the job is cancelled within
+// a quarter of this bound (a workflow that sets more than 1440 would outlive
+// it, and its hold would only drop out of this summary early). What it catches is a runner whose host went
+// away mid-hold: RL6P9G7WYT-channelsmith-3, from a host retired in October,
+// read "held 67d" in every summary. An age, not "is the runner still known":
+// the summary has no runner list, and a known runner whose hook died mid-hold
+// is just as stale. The rows stay in the database.
+export const STALE_HOLD_MS = 24 * 3600 * 1000;
+
 // One NDJSON line from hooks/ → the row's values, or null for a line that is
 // not an object. Shared by the local file ingest and lines an agent host ships
 // in its heartbeat, so both hosts' events are read identically.
@@ -299,8 +312,8 @@ export function createAdmission({ db, logPath, warn = () => {}, hostId = null })
       return installed;
     },
 
-    summary() {
-      const since = Date.now() - 24 * 3600 * 1000;
+    summary({ now = Date.now() } = {}) {
+      const since = now - 24 * 3600 * 1000;
       const counts = {};
       let heldSeconds = 0;
       for (const row of stmt.countsSince.all(since)) {
@@ -311,7 +324,9 @@ export function createAdmission({ db, logPath, warn = () => {}, hostId = null })
         if (row.event === 'admitted' || row.event === 'timeout') heldSeconds += row.waited ?? 0;
       }
       const last = stmt.last.get(local);
-      const latest = stmt.latestPerRunner.all();
+      // A stale hold (STALE_HOLD_MS) is left out of every count here.
+      const latest = stmt.latestPerRunner.all()
+        .filter((r) => !(WAITING_EVENTS.includes(r.event) && now - r.ts > STALE_HOLD_MS));
       const waiting = latest
         .filter((r) => WAITING_EVENTS.includes(r.event))
         .map((r) => ({

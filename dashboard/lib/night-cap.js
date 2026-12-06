@@ -2,7 +2,17 @@
 // window (default 2 from 22:00 to 06:00 local), so the night queue's batch
 // jobs get the machine. It is the night queue's own limit (CI_MAX_BUSY in
 // Model Ladder's studio/harness/night.py, decision D4 of NIGHT-QUEUE-PLAN.md,
-// 2026-11-04), held until a separate CI box takes CI off ultra.
+// 2026-11-04; owner policy WB-992, WB-995).
+//
+// WHICH HOST IT COVERS. This controller caps the coordinator's OWN runners
+// only. Since 2026-11-24 the coordinator is the CI box (forge) and the night
+// queue's host (ultra) is a standby agent, so FLEET_NIGHT_CAP_MODE is off on
+// both and the limit on ultra is the standby tiers' night rule instead
+// (lib/tiers.js "THE NIGHT RULE", FLEET_TIERS_NIGHT_MODE). That rule reads its
+// window, zone and maximum from this file's settings (FLEET_NIGHT_CAP_WINDOW,
+// FLEET_NIGHT_CAP_TZ, FLEET_NIGHT_CAP_MAX_BUSY) through nightCapConfig() with
+// its own mode key. Turn this cap on again only on a coordinator whose own host
+// runs the night queue.
 //
 // HOW IT HOLDS JOBS. GitHub hands a queued job to the first online idle runner
 // whose labels match; nothing here can refuse one a runner has already taken.
@@ -82,8 +92,10 @@ export function validTimeZone(tz) {
  * edit to fleet.env (FLEET_NIGHT_CAP_MODE=off) takes effect on the next tick
  * without a restart. A value that does not parse keeps its default and is
  * named in `problems`; an unknown mode is off, never the stricter reading.
+ * `modeKey` names the switch: the standby tiers' night rule reads the same
+ * window, zone and maximum under FLEET_TIERS_NIGHT_MODE.
  */
-export function nightCapConfig({ root, env = process.env, read = readFileSync } = {}) {
+export function nightCapConfig({ root, env = process.env, read = readFileSync, modeKey = 'FLEET_NIGHT_CAP_MODE' } = {}) {
   let file = {};
   if (root) {
     try { file = parseEnvFile(read(join(root, 'fleet.env'), 'utf8')); } catch { /* no fleet.env */ }
@@ -92,9 +104,9 @@ export function nightCapConfig({ root, env = process.env, read = readFileSync } 
   const problems = [];
   const cfg = { ...NIGHT_CAP_DEFAULTS, problems };
 
-  const mode = String(v('FLEET_NIGHT_CAP_MODE') ?? 'off').trim().toLowerCase();
+  const mode = String(v(modeKey) ?? 'off').trim().toLowerCase();
   if (NIGHT_CAP_MODES.includes(mode)) cfg.mode = mode;
-  else problems.push(`FLEET_NIGHT_CAP_MODE=${mode} is not off, observe or enforce: read as off`);
+  else problems.push(`${modeKey}=${mode} is not off, observe or enforce: read as off`);
 
   const win = v('FLEET_NIGHT_CAP_WINDOW');
   if (win != null && String(win).trim() !== '') {
