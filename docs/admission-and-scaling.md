@@ -465,10 +465,16 @@ repo whose runners are all taken, it still waits for one of them to finish.
 
 From 22:00 to 06:00 local time, at most 2 CI runners on the coordinator's host
 may be busy, so the night queue's batch jobs get the machine (Model Ladder's
-`CI_MAX_BUSY`, decision D4 of its night-queue plan, 2026-11-04). It holds until
-CI moves to its own box, so it is a setting: `FLEET_NIGHT_CAP_MODE=off` in
-`fleet.env` ends it within a tick. Settings:
-[Night cap variables](configuration.md#night-cap-variables).
+`CI_MAX_BUSY`, decision D4 of its night-queue plan, 2026-11-04). It is a
+setting: `FLEET_NIGHT_CAP_MODE=off` in `fleet.env` ends it within a tick.
+Settings: [Night cap variables](configuration.md#night-cap-variables).
+
+**It caps the coordinator's own host only.** Since CI moved to forge
+(2026-11-24) the night queue's host, ultra, is a standby agent, so this cap is
+off on both and ultra's limit is the standby tiers'
+[night rule](design/tiers.md#the-night-rule-on-standby-hosts)
+(`FLEET_TIERS_NIGHT_MODE`), which uses this section's window, zone and maximum.
+The rest of this section describes the coordinator-host cap.
 
 **Jobs wait in GitHub's queue, not in the hook.** A hold in `job-started.sh`
 is charged to the job's `timeout-minutes`, and the held job's `Runner.Worker`

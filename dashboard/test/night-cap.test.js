@@ -32,6 +32,20 @@ describe('night cap settings', () => {
     assert.deepEqual(c.problems, []);
   });
 
+  test('the standby tiers\' night rule reads the same window and maximum under its own switch', () => {
+    const file = 'FLEET_NIGHT_CAP_MODE=off\nFLEET_TIERS_NIGHT_MODE=enforce\nFLEET_NIGHT_CAP_MAX_BUSY=0\nFLEET_NIGHT_CAP_TZ=America/New_York\n';
+    const read = () => file;
+    const cap = nightCapConfig({ root: '/fleet', env: {}, read });
+    const rule = nightCapConfig({ root: '/fleet', env: {}, read, modeKey: 'FLEET_TIERS_NIGHT_MODE' });
+    assert.equal(cap.mode, 'off');
+    assert.equal(rule.mode, 'enforce');
+    assert.equal(rule.maxBusy, 0, '0 is a valid maximum');
+    assert.equal(rule.timeZone, NY);
+    const bad = nightCapConfig({ root: '/fleet', env: {}, read: () => 'FLEET_TIERS_NIGHT_MODE=on\n', modeKey: 'FLEET_TIERS_NIGHT_MODE' });
+    assert.equal(bad.mode, 'off');
+    assert.match(bad.problems[0], /^FLEET_TIERS_NIGHT_MODE=on is not off, observe or enforce/);
+  });
+
   test('fleet.env wins over the process environment, so an edit there turns it off without a restart', () => {
     const c = env('FLEET_NIGHT_CAP_MODE=off\n', { FLEET_NIGHT_CAP_MODE: 'enforce' });
     assert.equal(c.mode, 'off');

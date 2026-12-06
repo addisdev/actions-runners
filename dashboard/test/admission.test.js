@@ -4,7 +4,7 @@ import { writeFileSync, appendFileSync, mkdtempSync, rmSync, mkdirSync } from 'n
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { openDb } from '../lib/db.js';
-import { createAdmission } from '../lib/admission.js';
+import { createAdmission, STALE_HOLD_MS } from '../lib/admission.js';
 
 // createAdmission reads a real file and a real database rather than mocks: the
 // two things that have actually broken here are the byte cursor into a file
@@ -127,6 +127,38 @@ describe('summary', () => {
 
   test('a runner stops waiting once admitted', () => {
     assert.equal(s.waiting.some((w) => w.runner === 'a2'), false);
+  });
+});
+
+// A hold whose host went away never gets its closing line. Until 12-06
+// RL6P9G7WYT-channelsmith-3, from a host retired in October, read "held 67d".
+describe('stale holds', () => {
+  const DAY = 86_400;
+  let a;
+  before(() => {
+    ({ admission: a } = fresh([
+      line({ event: 'held', runner: 'RL6P9G7WYT-channelsmith-3', ts: now - 67 * DAY, lane: 'heavy', lanes: 'enforce', reason: 'at the limit of 3' }),
+      line({ event: 'held', runner: 'gone-2', ts: now - DAY - 60, reason: 'at the limit of 3' }),
+      line({ event: 'held', runner: 'quiet', ts: now - 5 * 3600, reason: 'at the limit of 3' }),
+      line({ event: 'held', runner: 'live', ts: now - 60, lane: 'heavy', lanes: 'enforce', reason: 'at the limit of 3' }),
+    ]));
+  });
+
+  test('a hold older than STALE_HOLD_MS is not waiting; a quiet one inside it still is', () => {
+    const s = a.summary({ now: now * 1000 });
+    assert.deepEqual(s.waiting.map((w) => w.runner).sort(), ['live', 'quiet']);
+    assert.equal(s.lanes.waiting.heavy, 1, 'the lane count drops it too');
+  });
+
+  test('the bound is 24 hours', () => {
+    assert.equal(STALE_HOLD_MS, 24 * 3600 * 1000);
+    // Seen from a day before, the "gone-2" hold was live.
+    const s = a.summary({ now: (now - DAY) * 1000 });
+    assert.ok(s.waiting.some((w) => w.runner === 'gone-2'));
+  });
+
+  test('no row is deleted', () => {
+    assert.ok(a.recent(10).some((r) => r.runner === 'RL6P9G7WYT-channelsmith-3'));
   });
 });
 

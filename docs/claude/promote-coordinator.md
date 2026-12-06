@@ -42,7 +42,7 @@ moves to the box; "repoint" means it stays and its target changes.
 | `ultra-ops restart fleetd` | `~/harness/bin/ultra-ops` on ultra | restarts ultra's fleetd | after the move ultra runs the agent; the command must refuse or target the agent |
 | Load Warden's fleet hosts | laptop config | `ultra-ts` | add the box |
 | Tiers | ultra `fleet.env` | `FLEET_TIERS_MODE=off` | on the box: `FLEET_TIERS_PRIMARY_HOST=<box>`, `FLEET_TIERS_STANDBY_HOSTS=ultra`, `observe` for a day, then `enforce` |
-| Night cap | ultra `fleet.env` `FLEET_NIGHT_CAP_MODE=enforce` | coordinator host only | off on the box; ultra is protected by being drained overflow |
+| Night cap | ultra `fleet.env` `FLEET_NIGHT_CAP_MODE=enforce` | coordinator host only | off on both; ultra's night limit is the tiers' night rule, `FLEET_TIERS_NIGHT_MODE=enforce` in the box's `fleet.env` (overflow alone did not protect it: 12-01..12-04) |
 
 Not the CI fleet, do not move: `<prefix>.fleet`, `.fleet-phone`,
 `.fleet-lan-forward` and `.fleet-backup` (`~/backup-brain.sh`) are the device lab

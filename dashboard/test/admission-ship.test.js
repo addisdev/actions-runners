@@ -107,7 +107,8 @@ describe('coordinator side', () => {
     admission.ingest();
     // Newer, from the other host, with a different limit.
     admission.ingestLines([ev({ ts: 1790000100, runner: 'ultra-web', event: 'held', limit: 6 })], 'ultra');
-    const s = admission.summary();
+    // Seen at the fixtures' time: a hold a day old is stale (STALE_HOLD_MS).
+    const s = admission.summary({ now: 1790000200 * 1000 });
     assert.equal(s.limit, 2);
     assert.equal(s.byHost['runner-host'].limit, 2);
     assert.equal(s.byHost.ultra.limit, 6);
@@ -119,6 +120,6 @@ describe('coordinator side', () => {
     const { admission } = fresh('a');
     admission.ingestLines([ev({ runner: 'web', event: 'held' })], 'a');
     admission.ingestLines([ev({ runner: 'web', event: 'admitted' })], 'b');
-    assert.deepEqual(admission.summary().waiting.map((w) => w.host), ['a']);
+    assert.deepEqual(admission.summary({ now: 1790000200 * 1000 }).waiting.map((w) => w.host), ['a']);
   });
 });

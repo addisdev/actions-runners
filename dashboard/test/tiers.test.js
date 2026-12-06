@@ -1302,3 +1302,124 @@ describe('12-05: lanes checked against the hook and GitHub, and light repos kept
     assert.deepEqual([d.lightRepoShare, d.lightRepoMinJobs, d.shedNoEvidenceMs], [0.9, 20, 1_800_000]);
   });
 });
+
+describe('the night rule on standby hosts (FLEET_TIERS_NIGHT_MODE)', () => {
+  // 12-01..12-04: the coordinator moved to forge, the night cap (which caps
+  // only the coordinator's own runners) went off, and overflow woke all of
+  // ultra's runners at night: 715, 487 and 1,436 CI jobs between 22:00 and
+  // 06:00 while ultra's night queue waited behind "16 CI jobs are running".
+  const NIGHT = { mode: 'enforce', active: true, maxBusy: 2, until: '06:00', window: '22:00-06:00', timeZone: 'America/New_York' };
+  const DAY = { ...NIGHT, active: false, until: null };
+  const ACTIVE = { overflow: 'active', since: NOW - 20 * MIN, reason: 'busy', pending: {} };
+  const queued = (id, repo, ageMin, labels = []) => ({ id, repo, labels: [...BASE, ...labels], queuedSinceMs: ageMin * MIN, cause: 'runner-down' });
+  // A repo only the standby host serves: its ci runner has no twin anywhere.
+  const tv = (extra = {}) => runner('studio', 'o/app-tv', 1, { labels: ['tv'], ...extra });
+  // Overflow woken by a dead runner on the primary, the trigger of 12-06.
+  const step = (over = {}) => decideTiers(input({
+    state: ACTIVE,
+    primary: { id: 'laptop', lastHeartbeat: NOW, memPressure: 'normal', rungs: ['dead-service'] },
+    ...over,
+  }));
+
+  test('outside the window it changes nothing', () => {
+    const runners = fleet();
+    const queue = [queued(11, 'o/app-web', 5, ['ci'])];
+    const without = step({ runners, queue });
+    const day = step({ runners, queue, night: DAY });
+    assert.deepEqual(day.decision.actions, without.decision.actions);
+    assert.equal(day.decision.night.active, false);
+    assert.match(day.decision.night.reason, /outside the window \(22:00-06:00\)/);
+    // Overflow active: every standby runner stays online by day.
+    assert.deepEqual(names(without.decision.actions, 'drain'), []);
+  });
+
+  test('inside it, at most maxBusy busy on the standby host: one slot for the oldest run, the rest drained', () => {
+    const runners = fleet({ 'studio-app-api': { workingLocally: true } });
+    const queue = [queued(12, 'o/app-web', 3, ['ci']), queued(11, 'o/app-web', 5, ['ci'])];
+    const r = step({ runners, queue, night: NIGHT });
+    assert.equal(r.decision.overflow, 'active', 'the tier stays active; the rule only meters it');
+    assert.deepEqual(r.decision.night.slotted, { 'studio-app-web': 11 });
+    // The floor runner too: the night queue counts every Worker on the host.
+    assert.deepEqual(names(r.decision.actions, 'drain'), ['studio-app-ios', 'studio-app-web-2']);
+    assert.ok(r.decision.actions.every((a) => /^night rule: at most 2 busy CI runners on studio until 06:00/.test(a.reason)));
+    assert.deepEqual(r.decision.night.hosts, [{ id: 'studio', name: 'studio', busy: 1, maxBusy: 2, slots: 1, waiting: 1, onlyWaiting: 0 }]);
+    assert.match(r.decision.night.reason, /studio: at most 2 busy CI runners until 06:00: 1 busy, 1 slot\(s\), 1 run\(s\) waiting/);
+    assert.deepEqual(names(r.decision.night.actions), ['studio-app-ios', 'studio-app-web-2']);
+  });
+
+  test('a busy runner is never stopped; over the cap it is drained to stop after its job', () => {
+    const runners = fleet({ 'studio-app-api': { workingLocally: true }, 'studio-app-web': { workingLocally: true }, 'studio-app-web-2': { workingLocally: true } });
+    const r = step({ runners, night: NIGHT });
+    assert.deepEqual(names(r.decision.actions, 'drain'), ['studio-app-api', 'studio-app-ios', 'studio-app-web', 'studio-app-web-2']);
+    const busyOnes = r.decision.actions.filter((a) => a.name !== 'studio-app-ios');
+    assert.ok(busyOnes.every((a) => /3 busy on studio, over 2: stops after its current job/.test(a.reason)));
+  });
+
+  test('maxBusy 0: nothing runs on the standby host at night, and runs queue for the primary', () => {
+    const runners = fleet();
+    const r = step({ runners, queue: [queued(11, 'o/app-web', 5, ['ci'])], night: { ...NIGHT, maxBusy: 0 } });
+    assert.deepEqual(r.decision.night.slotted, {});
+    assert.deepEqual(names(r.decision.actions, 'drain'), ['studio-app-api', 'studio-app-ios', 'studio-app-web', 'studio-app-web-2']);
+    // Already drained: nothing more is sent, and nothing comes back.
+    const parked = fleet({ ...resting(), 'studio-app-ios': owned() });
+    const again = step({ runners: parked, queue: [queued(11, 'o/app-web', 5, ['ci'])], night: { ...NIGHT, maxBusy: 0 } });
+    assert.deepEqual(again.decision.actions, []);
+  });
+
+  test('a run only the standby host can take gets a slot before an older run the primary could take', () => {
+    const runners = [...fleet(), tv()];
+    const queue = [queued(11, 'o/app-web', 30, ['ci']), queued(12, 'o/app-tv', 2, ['tv'])];
+    const r = step({ runners, queue, night: { ...NIGHT, maxBusy: 1 } });
+    assert.deepEqual(r.decision.sole, ['studio-app-tv']);
+    assert.deepEqual(r.decision.night.slotted, { 'studio-app-tv': 12 });
+    assert.ok(!names(r.decision.actions).includes('studio-app-tv'));
+  });
+
+  test('with no slot, a standby-only run waits for the window to end, then its runner comes back', () => {
+    const runners = [...fleet(), tv()];
+    const queue = [queued(12, 'o/app-tv', 2, ['tv'])];
+    const night = step({ runners, queue, night: { ...NIGHT, maxBusy: 0 } });
+    assert.ok(names(night.decision.actions, 'drain').includes('studio-app-tv'));
+    assert.match(night.decision.night.reason, /1 run\(s\) waiting \(1 only studio can run\)/);
+    const parked = [...fleet({ ...resting(), 'studio-app-ios': owned() }), tv(owned())];
+    const morning = step({ runners: parked, queue, night: DAY, state: night.state });
+    assert.ok(names(morning.decision.actions, 'resume').includes('studio-app-tv'));
+    // ...or, at night, as soon as a slot frees.
+    const slot = step({ runners: parked, queue, night: { ...NIGHT, maxBusy: 1 }, state: night.state });
+    assert.deepEqual(slot.decision.actions.map((a) => [a.name, a.action]), [['studio-app-tv', 'resume']]);
+    assert.match(slot.decision.actions[0].reason, /night rule: a slot on studio for queued run 12/);
+  });
+
+  test('a twin covering a self-drained primary runner is drained anyway; the primary runner is then twinless', () => {
+    const runners = fleet({ 'laptop-app-web': owned() });
+    const quiet = { ...STANDBY_STATE, overflow: 'standby' };
+    const without = decideTiers(input({ runners, state: quiet }));
+    assert.ok(without.decision.deferred.some((d) => d.name === 'studio-app-web' && /covering/.test(d.reason)));
+    const r = decideTiers(input({ runners, state: quiet, night: { ...NIGHT, maxBusy: 0 } }));
+    assert.ok(names(r.decision.actions, 'drain').includes('studio-app-web'));
+  });
+
+  test('observe: the tiers act as without the rule, and the log line says what it would do', () => {
+    const runners = fleet({ 'studio-app-api': { workingLocally: true } });
+    const queue = [queued(11, 'o/app-web', 5, ['ci'])];
+    const without = step({ runners, queue });
+    const r = step({ runners, queue, night: { ...NIGHT, mode: 'observe' } });
+    assert.deepEqual(r.decision.actions, without.decision.actions);
+    assert.equal(r.decision.night.mode, 'observe');
+    assert.deepEqual(r.decision.night.actions.map((a) => [a.name, a.action]), [['studio-app-ios', 'drain'], ['studio-app-web-2', 'drain']]);
+  });
+
+  test('off, an unknown mode, or the tiers off: no rule', () => {
+    const runners = fleet();
+    const without = step({ runners });
+    for (const mode of ['off', 'enforec']) {
+      const r = step({ runners, night: { ...NIGHT, mode } });
+      assert.deepEqual(r.decision.actions, without.decision.actions);
+      assert.equal(r.decision.night.mode, 'off');
+      assert.equal(r.decision.night.reason, 'off');
+    }
+    const tiersOff = step({ runners: fleet(resting()), night: NIGHT, config: { ...CONFIG, mode: 'off' } });
+    assert.deepEqual(names(tiersOff.decision.actions, 'drain'), []);
+    assert.equal(tiersOff.decision.night.active, false);
+  });
+});
