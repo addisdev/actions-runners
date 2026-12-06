@@ -391,4 +391,28 @@ describe('a runner listed under its repo\'s old and new names', () => {
     assert.equal(elsewhere[0].sameAs, undefined);
     assert.equal(elsewhere[0].local, undefined);
   });
+
+  // forge, 2026-12-06: repo runner ids are counted per repo. worklake-mac (id
+  // 24 in addisdev/worklake) took forge-lizbeasley-site's directory, launchd
+  // job and pid because that runner is id 24 in addisdev/lizbeasley-site.
+  test('the same id in another repo under another name is another runner', () => {
+    const site = { name: 'forge-lizbeasley-site', repo: 'addisdev/lizbeasley-site', dir: '/fleet/lizbeasley-site', dirName: 'lizbeasley-site', launchdLabel: 'actions.runner.addisdev-lizbeasley-site.forge-lizbeasley-site' };
+    const { runners, elsewhere } = buildRunners({
+      dirs: [site],
+      ghRunnersByRepo: new Map([
+        ['addisdev/lizbeasley-site', [{ ...gh('forge-lizbeasley-site', 24), status: 'online' }]],
+        ['addisdev/worklake', [gh('worklake-mac', 24)]],
+      ]),
+      launchd: new Map([[site.launchdLabel, { pid: 9360 }]]),
+      processes: { listeners: new Map(), workers: new Map() },
+    });
+    assert.equal(runners.length, 1);
+    assert.equal(elsewhere.length, 1);
+    assert.equal(elsewhere[0].sameAs, undefined);
+    assert.equal(elsewhere[0].local, undefined);
+    const mac = buildFleetRunners(runners, elsewhere, new Map()).find((r) => r.name === 'worklake-mac');
+    assert.equal(mac.dirName, 'worklake-mac');
+    assert.equal(mac.pid, null);
+    assert.equal(mac.unattributed, true);
+  });
 });

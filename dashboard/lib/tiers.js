@@ -244,7 +244,8 @@ const secs = (ms) => (ms >= 120_000 ? `${Math.round(ms / 60_000)}m` : `${Math.ro
  * The ladder is fleet-wide. disk-floor and saturated are read from the
  * coordinator's own vitals, so they describe the primary only when the primary
  * is the coordinator; dead-service counts when a runner on the primary is dead
- * or offline; host-down when the primary itself is a stale remote host.
+ * or offline (never a GitHub-only registration, `unattributed`); host-down
+ * when the primary itself is a stale remote host.
  *
  * @param {object} verdict         - { open: [{ id }] }
  * @param {Iterable} runnerStates  - verdict runner states: { hostId, state }
@@ -265,7 +266,9 @@ export function primaryRungs(verdict, runnerStates, { primaryId, primaryIsLocal,
     if (hosts.some((h) => (h == null ? primaryIsLocal : h === primaryId))) rungs.push('disk-floor');
   }
   if (open.has('dead-service')) {
-    const dead = [...(runnerStates ?? [])].some((r) => r.hostId === primaryId && (r.state === 'dead' || r.state === 'offline'));
+    // A GitHub-only registration is on no fleet host, whatever it is stamped.
+    const dead = [...(runnerStates ?? [])].some((r) => r.hostId === primaryId && !r.unattributed
+      && (r.state === 'dead' || r.state === 'offline'));
     if (dead) rungs.push('dead-service');
   }
   if (primaryIsLocal && open.has('saturated')) rungs.push('saturated');

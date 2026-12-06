@@ -29,6 +29,28 @@ describe('hosted macOS on public repos', () => {
   });
 });
 
+describe('GitHub-only registrations', () => {
+  const base = { sh: async () => '', root: '/r' };
+  const reg = (name, extra = {}) => ({ name, repo: `addisdev/${name.split('-').slice(1).join('-')}`, unattributed: true, ghStatus: 'offline', ...extra });
+  test('an offline one is a standing risk for the owner, with when it was last online', async () => {
+    const fleetRunners = [
+      reg('RL6P9G7WYT-copilot-suite', { lastOnlineAt: Date.UTC(2026, 11, 6, 20, 15), watchedSince: Date.UTC(2026, 11, 6, 9) }),
+      reg('worklake-mac', { repo: 'addisdev/worklake', watchedSince: Date.UTC(2026, 11, 6, 9) }),
+      reg('server-app-release', { ghStatus: 'online' }),
+      { name: 'forge-web', repo: 'addisdev/web', ghStatus: 'offline', unattributed: false },
+    ];
+    const item = byId(await checkPosture({ ...base, snapshot: { fleetRunners } }))['github-only-runners'];
+    assert.equal(item.ok, false);
+    assert.equal(item.who, 'owner');
+    assert.match(item.title, /^2 runner registration/);
+    assert.equal(item.detail, 'RL6P9G7WYT-copilot-suite (copilot-suite): last online 2026-12-06 20:15Z; worklake-mac (worklake): not online since 2026-12-06 09:00Z');
+  });
+  test('none offline: ok', async () => {
+    const item = byId(await checkPosture({ ...base, snapshot: { fleetRunners: [reg('server-app-release', { ghStatus: 'online' })] } }))['github-only-runners'];
+    assert.equal(item.ok, true);
+  });
+});
+
 describe('checkPosture', () => {
   test('the host as measured on 2026-09-30: Spotlight indexing _work, no auto-login', async () => {
     const r = await checkPosture({

@@ -406,8 +406,10 @@ system setting only a person can change, possibly blocked by MDM), `command`
 or `button`. Checked on the slow loop; `refresh=1` checks now. Items: Spotlight
 indexing the fleet root, auto-login, system sleep, admission hooks on every
 runner, runner version drift, the periodic health-repair agent, workflows still
-targeting GitHub-hosted macOS, this checkout behind `origin/main`, and GitHub
-API headroom. Every probe is a read. The glance carries the open ones as
+targeting GitHub-hosted macOS, runner registrations GitHub lists offline on
+machines the fleet does not watch (`github-only-runners`: no runner directory
+on the coordinator and no agent; name, repo and when it was last seen online),
+this checkout behind `origin/main`, and GitHub API headroom. Every probe is a read. The glance carries the open ones as
 `posture`.
 
 ### `GET /api/timeline?days=7`
