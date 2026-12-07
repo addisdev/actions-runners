@@ -10,6 +10,16 @@ version numbers (`v0.1.0`, `v0.1.1`, etc.).
 
 ### Fixed
 
+- **cleanup.sh bounds the kit's per-runner Duo simulators like CI's own.** A
+  `duo-<runner>` device (the launch kit's Duo lane keeps one per runner) whose
+  runner is registered here is now one of CI's: erased past
+  `FLEET_CLEANUP_SIM_MAX_GB` while its runner is idle, deleted once untouched
+  `FLEET_CLEANUP_SIM_STALE_HOURS`. Before, it counted as anyone's device and
+  was erased only after 3 idle days, which a device CI uses daily never
+  reaches: on ultra (2026-12-07) 15 of them held 87 GB, one 19 GB, while the
+  admission floor held jobs. A `duo-` name with no runner here keeps the old
+  rule.
+
 - **Standby tiers: a full heavy lane no longer parks light work, and the lane
   counts are checked every step.** On forge 2026-12-05 the controller kept 71
   of 75 runners drained for 14 hours with the light lane at 0/12, including

@@ -848,6 +848,11 @@ say "    ${n} directories"
 # <version>" (Jerv's ci/sim.py: "ci-ultra-jerv-2 jerv iOS 27.0"). Matching only
 # the kit's shape missed those: on ultra (2026-10-22) nine of them held 19 GB
 # and none had ever been erased.
+# The kit's Duo lane (duo.yml) keeps one "duo-<runner>" per runner too, and
+# each job adds 0.5-1 GB to it (the posters store). Left to the 3-day rule
+# below, a Duo device CI uses daily was never erased: on ultra (2026-12-07)
+# 15 of them held 87 GB, one 19 GB, with the admission floor holding jobs.
+# One counts here only when its runner is registered on this host.
 # ---------------------------------------------------------------------------
 sim_limit="$SIM_MAX_GB"; [ "$PRESSURE" = 1 ] && sim_limit="$SIM_PRESSURE_GB"
 say "==> CI simulators: stale ones (shut down, untouched ${SIM_STALE_H}h) deleted, others over ${sim_limit} GB erased"
@@ -907,13 +912,14 @@ while IFS='|' read -r udid state bytes runner idle_h name; do
     erase_n=$((erase_n + 1)); erase_kb=$((erase_kb + kb))
   fi
   n=$((n + 1))
-done < <(xcrun simctl list devices -j 2>/dev/null | python3 -c '
+done < <(xcrun simctl list devices -j 2>/dev/null | KNOWN="$known" python3 -c '
 import json, os, re, sys, time
 from datetime import datetime
 try:
     devices = json.load(sys.stdin)["devices"]
 except Exception:
     sys.exit(0)
+known = os.environ.get("KNOWN", "").split()
 for devs in devices.values():
     for d in devs:
         name = d.get("name", "")
@@ -928,6 +934,12 @@ for devs in devices.values():
             continue
         m = re.match(r"ci-(\S+) (?:\S+ )?(iOS|tvOS|watchOS|visionOS|xrOS) [0-9.]+$", name) \
             or re.match(r"agent-shots-([A-Za-z0-9.-]+?)_*$", name)
+        # The kit'"'"'s Duo lane (duo.yml) keeps one "duo-<runner>" per runner;
+        # ours only when that runner is registered here (a bare "duo-" name may
+        # be anyone'"'"'s, and the next step erases those after days).
+        duo = re.match(r"duo-(\S+)$", name)
+        if not m and duo and duo.group(1) in known:
+            m = duo
         if not m or "|" in name:
             continue
         # Hours since the device was last touched: the newer of device.plist
@@ -957,7 +969,8 @@ say "    ${n} devices: delete ${del_n} (${del_gb} GB), erase ${erase_n} (up to $
 # step above deletes CI's own devices and leaves the rest alone, and the rest
 # is where the disk went on ultra (2026-11-30): Xcode's default devices that
 # sessions and tools boot by name, per-runner Duo devices
-# ("duo-<runner>"), one 7.6 GB, about 20 GB in all. One is erased when it is
+# ("duo-<runner>", now the step above's when the runner is registered here),
+# one 7.6 GB, about 20 GB in all. One is erased when it is
 # shut down, neither Load Warden nor the Fleet Runner registry lists it (as
 # above: if either cannot be read, none is), FLEET_CLEANUP_DEVICE_KEEP does
 # not name it, no runner named in it is building, its data is
@@ -1002,7 +1015,8 @@ for devs in devices.values():
             continue
         # CI'"'"'s own devices are the step above'"'"'s (same patterns).
         if re.match(r"ci-(\S+) (?:\S+ )?(iOS|tvOS|watchOS|visionOS|xrOS) [0-9.]+$", name) \
-                or re.match(r"agent-shots-([A-Za-z0-9.-]+?)_*$", name):
+                or re.match(r"agent-shots-([A-Za-z0-9.-]+?)_*$", name) \
+                or (name.startswith("duo-") and name[4:] in known):
             continue
         data = d.get("dataPath") or ""
         if not data:
