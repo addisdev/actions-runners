@@ -39,4 +39,23 @@ import Testing
         #expect(text.contains("heavy, p90 under 90 s: add to FLEET_ADMIT_LIGHT_PATTERNS: aliquant:web"))
         #expect(text.contains("light, median 7 min: remove kitproof:e2e from FLEET_ADMIT_LIGHT_PATTERNS"))
     }
+
+    @Test func printsTheRunnerQueueByLabelsAndANoTargetMeasure() throws {
+        let withQueue = """
+        {"days":4,"since":1764633600000,"until":1764979200000,
+         "measures":[{"id":"runnerQueueHours","label":"Hours queued before a runner took the job","value":849,"unit":"h","target":null,"met":null,"detail":"568 h run, p90 41 min"}],
+         "lanes":{},
+         "runnerQueue":{"jobs":7798,"queueHours":849,"runHours":568,"p90Min":41,
+           "byLabels":[{"labels":"self-hosted,macOS,homelake","jobs":352,"queueHours":290.5,"runHours":70,"avgMin":49.5}]}}
+        """
+        let text = try SpeedTable.decode(Data(withQueue.utf8)).text()
+        #expect(text.contains("  Hours queued before a runner took the job"))
+        #expect(text.contains("849 h      – h  (568 h run, p90 41 min)"))
+        #expect(text.contains("runner queue by labels asked for (h queued/h run, avg wait):"))
+        #expect(text.contains("  self-hosted,macOS,homelake: 290.5/70, 49.5 min over 352 jobs"))
+    }
+
+    @Test func anOlderDaemonWithoutTheRunnerQueueStillDecodes() throws {
+        #expect(try SpeedTable.decode(Data(json.utf8)).runnerQueue == nil)
+    }
 }

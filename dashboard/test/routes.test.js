@@ -372,7 +372,7 @@ test('GET /api/speed returns the plan measures for the window', async () => {
   const body = await r.json();
   assert.equal(body.days, 7);
   assert.deepEqual(body.measures.map((m) => m.id), ['heavySlotHours', 'heavyWaitHours', 'heavyWaitP90Min',
-    'scheduledDayJobHours', 'pushDefaultJobHours', 'releaseTagRuns']);
+    'scheduledDayJobHours', 'pushDefaultJobHours', 'runnerQueueHours', 'releaseTagRuns']);
 });
 
 test('GET /api/queue-history validates run ids and returns bounded rows', async () => {
