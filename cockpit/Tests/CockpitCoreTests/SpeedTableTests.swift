@@ -50,7 +50,7 @@ import Testing
         """
         let text = try SpeedTable.decode(Data(withQueue.utf8)).text()
         #expect(text.contains("  Hours queued before a runner took the job"))
-        #expect(text.contains("849 h        –"))
+        #expect(text.contains("849 h      – h  (568 h run, p90 41 min)"))
         #expect(text.contains("runner queue by labels asked for (h queued/h run, avg wait):"))
         #expect(text.contains("  self-hosted,macOS,homelake: 290.5/70, 49.5 min over 352 jobs"))
     }
