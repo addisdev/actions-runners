@@ -49,6 +49,23 @@ public struct SpeedTable: Codable, Sendable, Equatable {
         public var lightLong: [Pin]
     }
 
+    /// The wait before a runner takes a job (jobs.queued_ms), by the labels the
+    /// job asked for: a label too few runners carry queues here, not in a lane.
+    public struct RunnerQueue: Codable, Sendable, Equatable {
+        public struct ByLabels: Codable, Sendable, Equatable {
+            public var labels: String
+            public var jobs: Int
+            public var queueHours: Double
+            public var runHours: Double
+            public var avgMin: Double?
+        }
+        public var jobs: Int
+        public var queueHours: Double
+        public var runHours: Double
+        public var p90Min: Double?
+        public var byLabels: [ByLabels]
+    }
+
     public var days: Int
     public var since: Double
     public var until: Double
@@ -57,6 +74,7 @@ public struct SpeedTable: Codable, Sendable, Equatable {
     public var jobHoursByTrigger: [String: Double]?
     public var notes: [String]?
     public var lanePins: LanePins?
+    public var runnerQueue: RunnerQueue?
 
     public static func decode(_ data: Data) throws -> SpeedTable {
         try JSONDecoder().decode(SpeedTable.self, from: data)
@@ -96,6 +114,12 @@ public struct SpeedTable: Codable, Sendable, Equatable {
                 let parts = trig.sorted { $0.value.slotHours > $1.value.slotHours }
                     .map { "\($0.key) \(num($0.value.slotHours))/\(num($0.value.waitHours))" }
                 out.append("  by trigger (slot-h/waited h): " + parts.joined(separator: ", "))
+            }
+        }
+        if let rq = runnerQueue, !rq.byLabels.isEmpty {
+            out.append("runner queue by labels asked for (h queued/h run, avg wait):")
+            for r in rq.byLabels {
+                out.append("  \(r.labels): \(num(r.queueHours))/\(num(r.runHours)), \(num(r.avgMin)) min over \(r.jobs) jobs")
             }
         }
         if let byTrig = jobHoursByTrigger, !byTrig.isEmpty {

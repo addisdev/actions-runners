@@ -8,6 +8,17 @@ version numbers (`v0.1.0`, `v0.1.1`, etc.).
 
 ## [Unreleased]
 
+### Added
+
+- **`cockpit speed` shows the wait before a runner takes a job.** The speed
+  measures counted only the admission lanes, which start after a runner took
+  the job; a label too few runners carry queued before that and never showed.
+  New measure "Hours queued before a runner took the job" (self-hosted
+  `jobs.queued_ms`, no target yet) and a `runnerQueue` block by the labels jobs
+  asked for. From 2026-12-02 to 12-06 it read 849 hours queued for 568 run,
+  291 of them on HomeLake's one-runner `homelake` label (CI speed plan, audit
+  A2).
+
 ### Fixed
 
 - **cleanup.sh bounds the kit's per-runner Duo simulators like CI's own.** A
