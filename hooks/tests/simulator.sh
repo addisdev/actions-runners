@@ -163,6 +163,21 @@ sim test-ios complete
 ok "device an xcodebuild names stays booted" "$(grep -c "$CI_TWO" "$SIM_STATE")" "1"
 ok "device only its own processes name is shut down" "$(cat "$SIM_LOG")" "$CI_ONE"
 
+echo "== a device with a keep mark survives a selected job's end =="
+# ultra, 2026-12-07: an iPhone Duo booted for the owner's hand sign-in is a
+# person's device, whatever job was running when it booted.
+setup
+echo "$MANUAL" > "$SIM_STATE"
+worker
+sim test-ios start "$WORKER_PID"
+printf '%s\n%s\n' "$CI_ONE" "$CI_TWO" >> "$SIM_STATE"
+: > "$PS_OUT"
+mkdir -p "$ROOT/keep"
+touch "$ROOT/keep/$CI_TWO"
+FLEET_SIM_KEEP_DIR="$ROOT/keep" sim test-ios complete
+ok "the marked device stays booted" "$(grep -c "$CI_TWO" "$SIM_STATE")" "1"
+ok "the unmarked one is shut down" "$(cat "$SIM_LOG")" "$CI_ONE"
+
 echo "== job hooks invoke simulator lifecycle with admission off =="
 setup
 echo "$MANUAL" > "$SIM_STATE"

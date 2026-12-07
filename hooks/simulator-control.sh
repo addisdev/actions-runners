@@ -178,6 +178,18 @@ sim_in_use() {
     | grep -v -F -e "/Devices/$udid/" -e 'launchd_sim ' | grep -q .
 }
 
+# A keep mark: a file named for the device's id in FLEET_SIM_KEEP_DIR, touched
+# within FLEET_SIM_KEEP_S, put there for a device a person is using (a hand
+# sign-in on a simulator). cleanup.sh's stray pass honors the same mark.
+sim_kept() {
+  local dir="${FLEET_SIM_KEEP_DIR:-$HOME/.fleet/sim-keep}" ttl="${FLEET_SIM_KEEP_S:-86400}" now m
+  case "$ttl" in '' | *[!0-9]*) ttl=86400 ;; esac
+  [ -f "$dir/$1" ] || return 1
+  now="$(date +%s)"
+  m="$(stat -f %m "$dir/$1" 2>/dev/null || stat -c %Y "$dir/$1" 2>/dev/null || echo 0)"
+  [ $((now - m)) -lt "$ttl" ]
+}
+
 sim_cleanup_new_devices() {
   local udid procs
   [ -f "$BASELINE" ] || return 0
@@ -186,6 +198,7 @@ sim_cleanup_new_devices() {
     [ -n "$udid" ] || continue
     grep -Fxq "$udid" "$BASELINE" 2>/dev/null && continue
     sim_in_use "$udid" "$procs" && continue
+    sim_kept "$udid" && continue
     sim_shutdown "$udid"
   done
 }

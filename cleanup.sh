@@ -99,6 +99,16 @@ case "$SIM_CRASH_KEEP_DAYS" in '' | *[!0-9]*) SIM_CRASH_KEEP_DAYS=3 ;; esac
 # A booted simulator nobody is using, past this, is shut down on any tick.
 SIM_STRAY_S="${FLEET_CLEANUP_SIM_STRAY_S:-21600}"
 case "$SIM_STRAY_S" in '' | *[!0-9]*) SIM_STRAY_S=21600 ;; esac
+# A simulator a person is using has a keep mark: a file named for its id in
+# FLEET_SIM_KEEP_DIR, touched within FLEET_SIM_KEEP_S. Nothing here shuts it
+# down. ultra, 2026-12-07: DeviceHub (Xcode 27's simulator window) is no
+# Simulator.app, so the stray pass shut down an iPhone Duo that waited 6 h on
+# its sign-in screen for the owner's hand sign-in. DeviceHub stays open for
+# days, so an open DeviceHub cannot mean "a person is looking" as Simulator.app
+# did; the mark names the one device instead.
+SIM_KEEP_DIR="${FLEET_SIM_KEEP_DIR:-$HOME/.fleet/sim-keep}"
+SIM_KEEP_S="${FLEET_SIM_KEEP_S:-86400}"
+case "$SIM_KEEP_S" in '' | *[!0-9]*) SIM_KEEP_S=86400 ;; esac
 # Any other simulator, and a runner's snapshot AVD, untouched this many days
 # is erased (simulator) or wiped back to its base images (AVD); neither is
 # deleted. On ultra (2026-11-30) eight such simulators (Xcode's default set,
@@ -269,9 +279,19 @@ reap_orphan_emulators
 # down (never erased or deleted) when its launchd_sim is older than
 # FLEET_CLEANUP_SIM_STRAY_S, no host process outside the device names its id
 # (xcodebuild -destination id=…, simctl, a test driver), and Simulator.app is
-# closed: an open Simulator.app may be a person looking at it. A CI job's own
+# closed: an open Simulator.app may be a person looking at it. A device with a
+# keep mark (sim_kept) is never shut down. A CI job's own
 # device is shut down by the job, and no job runs anywhere near 6 h.
 # ---------------------------------------------------------------------------
+# A keep mark touched within SIM_KEEP_S (see SIM_KEEP_DIR above).
+sim_kept() {
+  local f="$SIM_KEEP_DIR/$1" now m
+  [ -f "$f" ] || return 1
+  now="$(date +%s)"
+  m="$(stat -f %m "$f" 2>/dev/null || stat -c %Y "$f" 2>/dev/null || echo 0)"
+  [ $((now - m)) -lt "$SIM_KEEP_S" ]
+}
+
 reap_stray_simulators() {
   local procs old udid secs
   procs="$("${FLEET_PS:-/bin/ps}" -axo pid=,ppid=,etime=,command= 2>/dev/null)"
@@ -296,6 +316,10 @@ reap_stray_simulators() {
   fi
   while read -r udid secs; do
     [ -n "$udid" ] || continue
+    if sim_kept "$udid"; then
+      say "    $udid (up ${secs}s): keep mark, kept"
+      continue
+    fi
     if printf '%s\n' "$procs" | grep -F -- "$udid" \
       | grep -v -F -e "/Devices/$udid/" -e 'launchd_sim ' | grep -q .; then
       say "    $udid (up ${secs}s): in use, kept"

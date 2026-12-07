@@ -21,6 +21,15 @@ version numbers (`v0.1.0`, `v0.1.1`, etc.).
 
 ### Fixed
 
+- **A simulator a person is using has a keep mark, and nothing shuts it down.**
+  On ultra 2026-12-07 the stray pass shut down an iPhone Duo that had waited
+  6 h on its sign-in screen for the owner's hand sign-in: it spared devices
+  only while `Simulator.app` was open, and Xcode 27's simulator window is
+  DeviceHub, which stays open for days. A file named for the device's id in
+  `FLEET_SIM_KEEP_DIR` (`~/.fleet/sim-keep`), touched within `FLEET_SIM_KEEP_S`
+  (a day), keeps it booted through `cleanup.sh`'s stray pass and through a
+  selected job's end in `hooks/simulator-control.sh`. A lapsed mark keeps
+  nothing.
 - **cleanup.sh bounds the kit's per-runner Duo simulators like CI's own.** A
   `duo-<runner>` device (the launch kit's Duo lane keeps one per runner) whose
   runner is registered here is now one of CI's: erased past
