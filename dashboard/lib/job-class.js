@@ -28,6 +28,14 @@ function median(values) {
   return s.length % 2 ? s[mid] : Math.round((s[mid - 1] + s[mid]) / 2);
 }
 
+// The nearest-rank 90th percentile: the run the hook's timeout budget plans
+// for (hooks/common.sh admit_budget_init), so one slow run in ten still fits.
+function p90(values) {
+  if (!values.length) return null;
+  const s = [...values].sort((a, b) => a - b);
+  return s[Math.min(s.length - 1, Math.ceil(0.9 * s.length) - 1)];
+}
+
 const likeEscape = (s) => s.replace(/[\\%_]/g, (c) => `\\${c}`);
 
 /**
@@ -55,7 +63,7 @@ export function createJobClass({ db, now = () => Date.now(), shortJobS = () => D
   return {
     /**
      * @returns {{ repo: string, job: string, class: 'light'|'heavy'|'unknown',
-     *             p50Ms: number|null, n: number, source: string, shortJobS: number }}
+     *             p50Ms: number|null, p90Ms: number|null, n: number, source: string, shortJobS: number }}
      * @throws {Error} with .status 400 for a malformed query
      */
     lookup({ repo, job, shortS } = {}) {
@@ -87,8 +95,10 @@ export function createJobClass({ db, now = () => Date.now(), shortJobS = () => D
       }
       const n = samples.length;
       const p50Ms = median(samples);
+      // Too few runs to trust a tail: no p90, and the hook plans without one.
+      const p90Ms = n < cfg.minSamples ? null : p90(samples);
       const cls = n < cfg.minSamples ? 'unknown' : p50Ms < threshold * 1000 ? 'light' : 'heavy';
-      const value = { repo, job, class: cls, p50Ms, n, source: n ? source : 'none', shortJobS: threshold };
+      const value = { repo, job, class: cls, p50Ms, p90Ms, n, source: n ? source : 'none', shortJobS: threshold };
       cache.set(key, { at, value });
       if (cache.size > 2000) cache.clear();
       return value;

@@ -20,6 +20,52 @@ const cancelled = (r) => r.conclusion === 'cancelled';
 export const CANCELLED_HINT =
   'cancelled is not a pass: usually a timeout under load or a newer push. Check the diagnosis, then re-run the failed jobs.';
 
+// How long a red answer waits for the fast tick to classify a cancelled job
+// the hook held (fleetd classifyRecentFailures), before answering without it.
+export const HOLD_CLASSIFY_MS = 150_000;
+
+/** The hint for a red made only of admission-hold runs. */
+export function admissionHoldHint({ heldS = null, workPassed = null } = {}) {
+  const held = heldS ? ` ${Math.round(heldS / 60)} min` : '';
+  const work = workPassed === true ? ' Its steps had passed when the timeout fell.'
+    : workPassed === false ? ' Its steps had not finished.' : '';
+  return `not your code: the fleet's admission hook held the job${held} at "Set up runner" for a host slot, `
+    + `and the hold counted against its timeout-minutes.${work} Re-run the failed jobs; do not change the code.`;
+}
+
+/**
+ * Whether a red set is the admission hold's doing: every failed run classed
+ * admission-hold (lib/failures.js runFailureClass). `pending` while one of
+ * them still has a held, cancelled job the fast tick has not classified.
+ *
+ * @param {object} set - a check set
+ * @param {object} source - needs runFailure(repo, runId, sinceMs); without it, null
+ * @param {object} [g] - the glance, for each run's latest-attempt start
+ */
+export function holdVerdict(set, source, g = null) {
+  if (typeof source?.runFailure !== 'function') return null;
+  const startedAt = new Map((g?.runs ?? []).map((r) => [r.id, r.startedAt]));
+  const runs = (set?.failed ?? []).map((r) => {
+    const id = r.id > 0 ? r.id : runIdFromUrl(r.url);
+    return id ? { id, repo: r.repo ?? set.repo, since: r.startedAt ?? startedAt.get(id) ?? 0 } : null;
+  });
+  if (!runs.length || runs.some((r) => !r)) return null;
+  const classes = runs.map((r) => {
+    try { return source.runFailure(r.repo, r.id, r.since); } catch { return null; }
+  });
+  if (classes.some((c) => c?.pending)) return { pending: true };
+  if (!classes.every((c) => c?.cls === 'admission-hold')) return null;
+  const heldS = Math.max(0, ...classes.map((c) => Number(c.heldS) || 0)) || null;
+  const workPassed = classes.every((c) => c.workPassed === true) ? true
+    : classes.some((c) => c.workPassed === false) ? false : null;
+  return { cause: 'admission-hold', notYourCode: true, heldS, workPassed, hint: admissionHoldHint({ heldS, workPassed }) };
+}
+
+// The fields a red answer carries for a hold verdict.
+function holdFields(h) {
+  return h && !h.pending ? { hint: h.hint, cause: h.cause, notYourCode: true, heldS: h.heldS, workPassed: h.workPassed } : {};
+}
+
 // Of two rows for one run, the one describing its latest attempt: the higher
 // runAttempt, else the later updatedAt; a tie keeps `a`. A re-run keeps the
 // run id (jot-ios PR #181, 2026-10-11, where a wait read attempt 2's failure
@@ -510,12 +556,23 @@ export async function waitForChecks(target, source, {
   };
   const githubAnswer = (v, g, d) => {
     const set = githubSet(lastGitHub, target, v);
+    const hold = v.state === 'red' ? holdVerdict(set, source, g) : null;
     return finish(v.state, {
       source: 'github', checks: set, reason: null,
       hint: v.state === 'red' && set.failed.some(cancelled) ? CANCELLED_HINT : null,
       fleetAgeMs: g.ageMs ?? null, fleetSaid: d.set?.progress ?? null,
       verified: v.state === 'green' ? confirmation(lastGitHub) : null,
+      ...holdFields(hold),
     });
+  };
+  // A red whose cancelled job the hook held is classified on the next fast
+  // tick; until then (at most HOLD_CLASSIFY_MS) the wait goes on, so the
+  // answer can say whose it was.
+  let redSince = null;
+  const holdPending = (h) => {
+    if (!h?.pending) return false;
+    redSince = redSince ?? now();
+    return now() - redSince < HOLD_CLASSIFY_MS;
   };
 
   // The head first: a fleet answer about the previous head is no answer.
@@ -535,11 +592,15 @@ export async function waitForChecks(target, source, {
       d = decide(overlay(g, [...fresh.values()]), t);
     }
     if (d.state === 'red') {
-      return finish('red', {
-        source: 'fleet', checks: d.set, reason: null,
-        hint: d.set.failed.some(cancelled) ? CANCELLED_HINT : null,
-        fleetAgeMs: g.ageMs ?? null,
-      });
+      const hold = holdVerdict(d.set, source, g);
+      if (!holdPending(hold) || now() >= deadline) {
+        return finish('red', {
+          source: 'fleet', checks: d.set, reason: null,
+          hint: d.set.failed.some(cancelled) ? CANCELLED_HINT : null,
+          fleetAgeMs: g.ageMs ?? null,
+          ...holdFields(hold),
+        });
+      }
     }
     if (d.state === 'green') {
       if (askedAt === null || now() - askedAt >= confirmMs) await askGitHub();
@@ -581,7 +642,11 @@ export async function waitForChecks(target, source, {
         nextCross = now() + (eager ? crossStaleMs : crossFreshMs);
       }
       // GitHub's finished answer ends a wait the fleet has not finished.
-      if (unread && verdict && verdict.state !== 'pending') return githubAnswer(verdict, g, d);
+      if (unread && verdict && verdict.state !== 'pending') {
+        const pend = verdict.state === 'red' && now() < deadline
+          && holdPending(holdVerdict(githubSet(lastGitHub, target, verdict), source, g));
+        if (!pend) return githubAnswer(verdict, g, d);
+      }
     }
     unread = false;
 

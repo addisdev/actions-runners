@@ -436,6 +436,35 @@ describe('loadFailureFacts', () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  // agents run 47752325867 attempt 3, 2026-12-07: kit-library held 25.5 min
+  // and cancelled at 30 with its steps passed, then `gate` failed for it. The
+  // gate ended last, so the run used to read job-failed: the code's.
+  test('a gate that failed only for a held job does not make the run the code\'s', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'fleet-verdict-'));
+    try {
+      const db = openDb(join(dir, 't.db'));
+      const now = LIVE_TS;
+      const iso = (m) => new Date(now - m * 60000).toISOString();
+      db.prepare('INSERT INTO runs (id, repo, workflow_name, status, conclusion, run_started_at) VALUES (?,?,?,?,?,?)')
+        .run(47752325867, 'addisdev/agents', 'ci', 'completed', 'failure', iso(35));
+      const ins = db.prepare(`INSERT INTO jobs (id, run_id, repo, name, status, conclusion, started_at, completed_at,
+        runner_name, failure_class, hold_s, work_passed) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`);
+      // Attempt 1, hours earlier: before this attempt began, so not this result.
+      ins.run(1, 47752325867, 'addisdev/agents', 'kit-library', 'completed', 'cancelled', iso(100), iso(70), 'forge-agents-2', 'admission-hold', 1472, 0);
+      ins.run(2, 47752325867, 'addisdev/agents', 'kit-library', 'completed', 'cancelled', iso(31), iso(1.1), 'forge-agents-4', 'admission-hold', 1535, 1);
+      ins.run(3, 47752325867, 'addisdev/agents', 'gate', 'completed', 'failure', iso(1.05), iso(1), 'forge-agents-3', 'job-failed', null, null);
+      const f = loadFailureFacts(db, now);
+      assert.equal(f.recentFailures.length, 1);
+      const r = f.recentFailures[0];
+      assert.deepEqual([r.cls, r.heldS, r.workPassed, r.runner], ['admission-hold', 1535, true, 'forge-agents-4']);
+      const { s: sc, r: rv } = run('quiet');
+      const row = buildGlance(sc.snapshot, rv, { now: sc.now, failures: f.recentFailures }).failures[0];
+      assert.deepEqual([row.cls, row.notYourCode, row.heldS, row.workPassed], ['admission-hold', true, 1535, true]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });
 
 describe('held-timeout classification (lib/failures.js)', () => {
@@ -450,6 +479,9 @@ describe('held-timeout classification (lib/failures.js)', () => {
 
   test('heldSeconds: held to the end when the job was cancelled before any closing event', () => {
     assert.equal(heldSeconds([ev(36, 'held'), ev(636, 'continued-hold', 600)], job), 1790);
+    // As fleetd reads them: admission_events.ts is in milliseconds.
+    const ms = (e) => ({ ...e, ts: e.ts * 1000 });
+    assert.equal(heldSeconds([ev(36, 'held'), ev(630, 'continued-hold', 600), ev(1556, 'admitted', 1520)].map(ms), job), 1520);
   });
 
   test('heldSeconds ignores other runners, other attempts and runs with no hold', () => {

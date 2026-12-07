@@ -25,6 +25,7 @@
 
 import { shmPressure } from './shm.js';
 import { gitHubDisagreement, runnersWithJobs } from './state.js';
+import { runFailureClass } from './failures.js';
 
 // The rungs this daemon can see. The cockpit adds two above these that no
 // process on the host can ever report — its own absence ("host down" for the
@@ -146,18 +147,44 @@ export function loadFailureFacts(db, now = Date.now(), opts = {}) {
     // One row per failed run in the window, carrying the class that sends the
     // reader somewhere other than the diff. The cockpit uses it to say "not
     // your code" on a red run that the host or the account failed.
-    facts.recentFailures = db.prepare(`
+    // A run is red for the class runFailureClass gives its red jobs: an
+    // admission-hold job with only a gate failing after it is the host's.
+    const rows = db.prepare(`
       SELECT j.run_id AS runId, j.repo, r.workflow_name AS workflow, r.head_branch AS branch,
-             r.html_url AS url, j.failure_class AS cls, MAX(j.completed_at) AS at, j.runner_name AS runner
+             r.html_url AS url, j.failure_class AS cls, j.started_at AS startedAt,
+             j.completed_at AS completedAt, j.runner_name AS runner,
+             j.hold_s AS heldS, j.work_passed AS workPassed, r.run_started_at AS runStartedAt
       FROM jobs j LEFT JOIN runs r ON r.id = j.run_id
       -- A timeout after an admission hold concludes 'cancelled', but it is a
       -- red check all the same (lib/failures.js classifyCancelled).
       WHERE (j.conclusion IN ('failure', 'timed_out') OR j.failure_class = 'admission-hold')
         AND j.completed_at >= ?
-      GROUP BY j.run_id
-      ORDER BY at DESC LIMIT 8`)
-      .all(new Date(now - o.recentFailureWindowMs).toISOString())
-      .map((r) => ({ ...r, at: Date.parse(r.at) || null, cls: r.cls ?? 'unknown' }));
+      ORDER BY j.completed_at DESC LIMIT 400`)
+      .all(new Date(now - o.recentFailureWindowMs).toISOString());
+    const byRun = new Map();
+    for (const r of rows) {
+      // Only the run's latest attempt: a re-run keeps the run id, and an
+      // earlier attempt's red jobs are not this result.
+      if (r.runStartedAt && (Date.parse(r.completedAt) || 0) < (Date.parse(r.runStartedAt) || 0)) continue;
+      const list = byRun.get(r.runId) ?? [];
+      list.push({ ...r, workPassed: r.workPassed == null ? null : Boolean(r.workPassed) });
+      byRun.set(r.runId, list);
+    }
+    facts.recentFailures = [...byRun.values()].map((jobs) => {
+      const newest = jobs[0];
+      const c = runFailureClass(jobs);
+      const out = {
+        runId: newest.runId, repo: newest.repo, workflow: newest.workflow, branch: newest.branch,
+        url: newest.url, cls: c?.cls ?? 'unknown', at: Date.parse(newest.completedAt) || null, runner: newest.runner,
+      };
+      if (c?.cls === 'admission-hold') {
+        const held = jobs.find((j) => j.cls === 'admission-hold');
+        if (held?.runner) out.runner = held.runner;
+        out.heldS = c.heldS;
+        out.workPassed = c.workPassed;
+      }
+      return out;
+    }).sort((a, b) => (b.at ?? 0) - (a.at ?? 0)).slice(0, 8);
   } catch { /* pre-migration db */ }
   try {
     facts.runnerLost = db.prepare(`
@@ -790,6 +817,10 @@ export function buildGlance(snapshot, result, opts = {}) {
       notYourCode: NOT_YOUR_CODE.includes(f.cls),
       runner: f.runner ?? null,
       at: f.at ?? null,
+      // An admission-hold run: how long the hook held its job, and whether
+      // the job's own steps had passed when the timeout ended it.
+      heldS: f.heldS ?? null,
+      workPassed: f.workPassed ?? null,
     })),
     // Standing risks that are currently open (lib/posture.js), for the
     // cockpit's posture chip. Checked on the slow loop.
