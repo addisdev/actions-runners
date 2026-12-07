@@ -14,6 +14,12 @@
 //     or master when the repo row has none).
 //   - Release runs from a tag push: push runs of a workflow file named
 //     *release* whose ref is a version tag (ios/v1.2.3, android/v0.5.15, v1.2.5).
+//   - The runner queue (added 2026-12-07, audit A2): a job's queued_ms, the time
+//     from GitHub creating it to a runner taking it, on self-hosted runners only.
+//     The lane figures start after a runner took the job, so a label too few
+//     runners carry (HomeLake's `homelake`, 12-02..06: 291 h queued for 70 h
+//     run) never shows there. A job behind `needs:` is created when its needs
+//     finish, so that wait is not in it.
 
 export const TARGETS = {
   // per 14 days unless said otherwise
@@ -127,6 +133,43 @@ export function speedMeasures(db, { days = 14, until = Date.now() } = {}) {
   }
   const msH = (ms) => Math.round(ms / 360_000) / 10;
 
+  // ---- the wait before a runner takes the job, by the labels it asked for
+  const queued = db.prepare(`
+    SELECT j.labels AS labels, j.queued_ms AS q, j.duration_ms AS ms FROM jobs j
+    WHERE j.started_at >= ? AND j.started_at < ? AND j.runner_name IS NOT NULL
+      AND j.runner_name NOT LIKE 'GitHub Actions%' AND j.queued_ms IS NOT NULL
+      AND j.conclusion IS NOT NULL AND j.conclusion != 'skipped' AND j.id > 0`).all(sinceIso, endIso);
+  const byLabels = new Map();
+  const qAll = [];
+  let qMs = 0;
+  let runMs = 0;
+  for (const j of queued) {
+    const q = Math.max(0, Number(j.q) || 0);
+    const ms = Math.max(0, Number(j.ms) || 0);
+    qAll.push(q); qMs += q; runMs += ms;
+    let key = '(none)';
+    try { const l = JSON.parse(j.labels ?? '[]'); if (Array.isArray(l) && l.length) key = l.join(','); } catch { /* keep (none) */ }
+    const row = byLabels.get(key) ?? { labels: key, jobs: 0, queueMs: 0, runMs: 0 };
+    row.jobs++; row.queueMs += q; row.runMs += ms;
+    byLabels.set(key, row);
+  }
+  qAll.sort((a, b) => a - b);
+  const runnerQueue = {
+    jobs: queued.length,
+    queueHours: Math.round(qMs / 360_000) / 10,
+    runHours: Math.round(runMs / 360_000) / 10,
+    p90Min: qAll.length ? round1(pct(qAll, 90) / 60_000) : null,
+    byLabels: [...byLabels.values()]
+      .sort((a, b) => b.queueMs - a.queueMs)
+      .slice(0, 6)
+      .map((r) => ({
+        labels: r.labels, jobs: r.jobs,
+        queueHours: Math.round(r.queueMs / 360_000) / 10,
+        runHours: Math.round(r.runMs / 360_000) / 10,
+        avgMin: round1(r.queueMs / r.jobs / 60_000),
+      })),
+  };
+
   // ---- release runs started by a tag push
   const releaseRows = db.prepare(`
     SELECT repo, head_branch AS ref FROM runs
@@ -146,9 +189,11 @@ export function speedMeasures(db, { days = 14, until = Date.now() } = {}) {
     // The 2026-12-01 baseline (421 h) counted every push, tags included; the
     // detail keeps that figure beside the default-branch one.
     { id: 'pushDefaultJobHours', label: 'Job-hours on push to a default branch', value: msH(pushDefaultMs), unit: 'h', target: round1(TARGETS.pushDefaultJobHours * scale), detail: `all pushes ${msH(byTrigger.push ?? 0)} h` },
+    // No target yet: the plan set none for it (audit A2, 12-07).
+    { id: 'runnerQueueHours', label: 'Hours queued before a runner took the job', value: runnerQueue.queueHours, unit: 'h', target: null, detail: `${runnerQueue.runHours} h run, p90 ${runnerQueue.p90Min ?? '–'} min` },
     { id: 'releaseTagRuns', label: 'Release runs from a tag push', value: releaseRows.length, unit: 'runs', target: round1(TARGETS.releaseTagRuns * d / 30), detail: `${tags.size} tags` },
   ];
-  for (const m of measures) m.met = m.value == null ? null : m.value <= m.target;
+  for (const m of measures) m.met = m.value == null || m.target == null ? null : m.value <= m.target;
 
   return {
     days: d,
@@ -165,9 +210,11 @@ export function speedMeasures(db, { days = 14, until = Date.now() } = {}) {
         .sort((a, b) => Number(a[0]) - Number(b[0])).map(([k, v]) => [k, msH(v)])),
     },
     releaseTagRuns: { runs: releaseRows.length, tags: tags.size },
+    runnerQueue,
     notes: [
       'Lane figures: slot log deduplicated (admission_events_dedup); waits include zero waits.',
       'Job-hours: GitHub job duration, admission wait inside "Set up runner" included.',
+      'Runner queue: created to taken by a self-hosted runner (jobs.queued_ms), before any lane wait.',
       `Targets are the plan's, scaled to ${d} day(s) (release runs per 30 days).`,
     ],
   };

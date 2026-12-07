@@ -382,8 +382,15 @@ The CI speed plan's measures over a window (`/api/speed`), each beside its
 target: heavy-lane slot-hours, hours waited for a heavy slot and the wait's
 90th percentile (from the slot log, duplicates removed), scheduled job-hours
 that started 08:00–20:00 US Eastern, job-hours on pushes to a default branch,
-and release runs started by a version-tag push. Below them, each lane by host
-and by trigger (`gh_event`, recorded from 2026-12-01), and job-hours by trigger.
+release runs started by a version-tag push, and the hours jobs waited before
+any runner took them (no target yet). Below them, each lane by host and by
+trigger (`gh_event`, recorded from 2026-12-01), that runner queue by the labels
+jobs asked for, and job-hours by trigger.
+
+The lane figures start once a runner has taken the job. A label too few runners
+carry queues before that, and only the runner queue shows it: HomeLake's
+`homelake` label (one runner per host) queued 291 hours for 70 hours run from
+2026-12-02 to 12-06 while its lane waits looked small.
 
 ```console
 $ cockpit speed --days 14 --until 2026-12-01
