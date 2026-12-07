@@ -27,8 +27,10 @@ export const ADMISSION_EVENTS = ['admitted', 'held', 'timeout', 'released', 'wou
 // `continued-hold` (a strict hold past FLEET_ADMIT_MAX_WAIT_S), `hold-reason`
 // (the reason changed, e.g. a priority PR is now ahead) and `promoted` (the
 // priority lane's starvation guard) all come after a `held` and before the
-// event that ends the wait.
-export const WAITING_EVENTS = ['held', 'continued-hold', 'hold-reason', 'promoted'];
+// event that ends the wait. `budget-spent` is a job whose timeout budget ran
+// out while something the budget never overrides (disk, memory, the Simulator
+// limit, enough jobs already over) still held it.
+export const WAITING_EVENTS = ['held', 'continued-hold', 'hold-reason', 'promoted', 'budget-spent'];
 
 // A runner whose newest event is one of these is running the job it admitted.
 export const RUNNING_EVENTS = ['admitted', 'timeout', 'observed', 'would-hold'];

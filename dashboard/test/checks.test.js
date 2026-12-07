@@ -5,6 +5,7 @@ import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   checkSets, findCheckSet, decide, refusedRepos, waitForChecks, parseGitHubChecks, githubState, githubVerdict, githubSet, runIdFromUrl,
+  holdVerdict, HOLD_CLASSIFY_MS,
 } from '../lib/checks.js';
 
 // The same cases as cockpit's RollupTests.swift, against the same glance
@@ -535,5 +536,62 @@ describe('waiting', () => {
     const g = glance({ runs: [run(1, 'ci', { status: 'in_progress', elapsed: 1, expected: 10 })] });
     const out = await waitForChecks(target, source(g), { waitS: 3600, now: c.now, sleep: c.sleep, tickMs: 5000 });
     assert.equal(out.waitedMs, 300_000);
+  });
+});
+
+// agents#485, 2026-12-07: kit-library held 25.5 min at "Set up runner", its
+// steps passed in 4, GitHub cancelled it at 30 and `gate` failed for it.
+describe('a red the admission hold caused', () => {
+  const red = () => glance({ recent: [run(7, 'ci', { conclusion: 'failure' })] });
+  const hold = { cls: 'admission-hold', heldS: 1535, workPassed: true, pending: false };
+
+  test('every failed run held: not your code, with how long and whether the work passed', async () => {
+    const out = await waitForChecks(target, source(red(), { runFailure: () => hold }), { waitS: 60 });
+    assert.equal(out.state, 'red');
+    assert.equal(out.notYourCode, true);
+    assert.equal(out.cause, 'admission-hold');
+    assert.equal(out.workPassed, true);
+    assert.equal(out.heldS, 1535);
+    assert.match(out.hint, /^not your code: the fleet's admission hook held the job 26 min/);
+    assert.match(out.hint, /Its steps had passed/);
+  });
+
+  test('a red of the code\'s own carries none of it', async () => {
+    const out = await waitForChecks(target, source(red(), { runFailure: () => ({ cls: 'job-failed', pending: false }) }), { waitS: 60 });
+    assert.equal(out.state, 'red');
+    assert.equal(out.notYourCode, undefined);
+    assert.equal(out.cause, undefined);
+  });
+
+  test('a held job not classified yet: the wait goes on until it is', async () => {
+    const c = clock();
+    let calls = 0;
+    const runFailure = () => (++calls < 4 ? { cls: null, pending: true } : hold);
+    const out = await waitForChecks(target, source(red(), { runFailure }), { waitS: 600, now: c.now, sleep: c.sleep, tickMs: 5000 });
+    assert.equal(out.state, 'red');
+    assert.equal(out.notYourCode, true);
+    assert.ok(out.waitedMs > 0 && out.waitedMs < HOLD_CLASSIFY_MS, `answered after ${out.waitedMs} ms`);
+  });
+
+  test('...but not for longer than HOLD_CLASSIFY_MS', async () => {
+    const c = clock();
+    const out = await waitForChecks(target, source(red(), { runFailure: () => ({ cls: null, pending: true }) }),
+      { waitS: 600, now: c.now, sleep: c.sleep, tickMs: 5000 });
+    assert.equal(out.state, 'red');
+    assert.equal(out.notYourCode, undefined);
+    assert.ok(out.waitedMs >= HOLD_CLASSIFY_MS && out.waitedMs < HOLD_CLASSIFY_MS + 60_000, `answered after ${out.waitedMs} ms`);
+  });
+
+  test('holdVerdict: a mix of held and own reds is no hold; GitHub\'s runs are found by URL', () => {
+    const set = { repo: 'acme/comet-web', failed: [{ id: 7 }, { id: 8 }] };
+    const by = { 7: hold, 8: { cls: 'job-failed' } };
+    assert.equal(holdVerdict(set, { runFailure: (_r, id) => by[id] }), null);
+    const gh = { repo: 'acme/comet-web', failed: [{ id: -1, url: 'https://github.com/acme/comet-web/actions/runs/7' }] };
+    let asked = null;
+    const v = holdVerdict(gh, { runFailure: (r, id, since) => { asked = [r, id, since]; return hold; } },
+      { runs: [{ id: 7, startedAt: 1234 }] });
+    assert.equal(v.cause, 'admission-hold');
+    assert.deepEqual(asked, ['acme/comet-web', 7, 1234]);
+    assert.equal(holdVerdict(set, {}), null, 'a source without runFailure answers nothing');
   });
 });

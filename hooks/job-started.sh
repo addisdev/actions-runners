@@ -21,7 +21,9 @@
 #
 #   A held job is IN PROGRESS as far as GitHub is concerned, so the hold counts
 #   against that job's own `timeout-minutes`. The wait is bounded for exactly
-#   this reason, and the job is admitted anyway when the bound is reached.
+#   this reason, and the job is admitted anyway when the bound is reached. With
+#   FLEET_ADMIT_TIMEOUT_ACTION=hold the bound is each job's own timeout budget
+#   (THE TIMEOUT BUDGET in common.sh).
 #
 #   The hold also counts toward the job's measured duration, which means it
 #   lands in the duration percentiles on the Analytics tab. waited_s is recorded
@@ -203,6 +205,13 @@ while :; do
   SIMULATOR_BUSY=0
   STRICT_LIMIT=0
   BLOCKER=""
+  # The timeout budget is spent: held any longer, GitHub's timeout-minutes
+  # ends the job. It decides under the mutex from here on, whatever its place
+  # in line (THE TIMEOUT BUDGET in common.sh).
+  BUDGET_DUE=0
+  if [ -n "$ADMIT_BUDGET_S" ] && [ "$WAITED" -ge "$ADMIT_BUDGET_S" ]; then
+    BUDGET_DUE=1
+  fi
   if admit_owner_gone; then
     admit_leave_waiters
     admit_log orphaned 'its Runner.Worker exited while it waited' "$WAITED" "$BUSY"
@@ -221,7 +230,9 @@ while :; do
   # enforced the line is the job's own lane, not the host.
   BEHIND=0
   ADMIT_PRIORITY_HEAD=""
-  if [ "$ADMIT_LANES" = enforce ]; then
+  if [ "$BUDGET_DUE" -eq 1 ]; then
+    :
+  elif [ "$ADMIT_LANES" = enforce ]; then
     if admit_waiting_behind_older_in_lane; then
       BEHIND=1
       BLOCKER="$(admit_lane_queue_reason)"
@@ -277,6 +288,38 @@ while :; do
       admit_unlock
       admit_log admitted '' "$WAITED" "$BUSY"
       exit 0
+    fi
+    # Its budget spent, the job goes in over the lane and host limits, unless
+    # the disk, memory or Simulator limit holds it, or enough jobs already run
+    # over the limits this way. Logged as `timeout`, the bounded wait's own
+    # event, with over=budget; a job still held logs `budget-spent` once.
+    if [ "$BUDGET_DUE" -eq 1 ]; then
+      BUDGET_WHY=""
+      if [ "$STRICT_LIMIT" -eq 1 ]; then
+        BUDGET_WHY="$BLOCKER"
+      else
+        BUDGET_WHY="$(admit_budget_host_blocker)"
+      fi
+      if [ -z "$BUDGET_WHY" ]; then
+        BUDGET_OVER="$(admit_budget_over_count)"
+        if [ "$BUDGET_OVER" -ge "$ADMIT_BUDGET_OVER_MAX" ]; then
+          BUDGET_WHY="$BUDGET_OVER job(s) already past the limits on their timeout budget, at the limit of $ADMIT_BUDGET_OVER_MAX"
+        elif [ "$ADMIT_BUDGET" = observe ]; then
+          BUDGET_WHY="observe: would admit past: $BLOCKER"
+        else
+          admit_claim_slot "$KEY" budget
+          admit_leave_waiters
+          admit_unlock
+          ADMIT_BUDGET_OVER=1
+          admit_log timeout "$BLOCKER" "$WAITED" "$BUSY"
+          echo "fleet: admitted past the limit after ${WAITED}s — its timeout-minutes leaves no more time to wait ($BLOCKER)"
+          exit 0
+        fi
+      fi
+      if [ "$ADMIT_BUDGET_LOGGED" -eq 0 ]; then
+        ADMIT_BUDGET_LOGGED=1
+        admit_log budget-spent "$BUDGET_WHY" "$WAITED" "$BUSY"
+      fi
     fi
     admit_unlock
   else
@@ -347,6 +390,9 @@ while :; do
     if admit_yielding_to_priority; then echo "fleet: holding this job — $BLOCKER"; fi
   fi
   if [ "$ANNOUNCED" -eq 0 ]; then
+    # Once, when the job first has to wait: how long it may (network, cached,
+    # outside the mutex).
+    admit_budget_init
     admit_log held "$BLOCKER" 0 "$BUSY"
     LOGGED_HOLD="$HOLD_NOW"
     ANNOUNCED=1
@@ -354,6 +400,9 @@ while :; do
       echo "fleet: holding this job — $BLOCKER (strict resource limit)"
     else
       echo "fleet: holding this job — $BLOCKER (waiting up to ${ADMIT_MAX_WAIT}s)"
+    fi
+    if [ -n "$ADMIT_BUDGET_S" ]; then
+      echo "fleet: its timeout-minutes allow ${ADMIT_BUDGET_S}s of waiting; then it starts past the limit"
     fi
   fi
 

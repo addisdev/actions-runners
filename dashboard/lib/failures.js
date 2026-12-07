@@ -115,7 +115,7 @@ export const HOLD_BLAME_MIN_S = 120;
  * `held` once, then `continued-hold`, and one closing event carrying the total
  * in waited_s; a job cancelled before any closing event was held to its end.
  *
- * @param {object[]} events - { ts (s), event, runner, waited_s }
+ * @param {object[]} events - { ts (s, or ms as admission_events stores it), event, runner, waited_s }
  * @param {object} job      - { runner_name, started_at, completed_at } (ISO)
  * @returns {number} seconds held, 0 when there is no hold
  */
@@ -123,7 +123,12 @@ export function heldSeconds(events, job) {
   const start = Date.parse(job?.started_at) / 1000;
   const end = Date.parse(job?.completed_at) / 1000;
   if (!Number.isFinite(start) || !Number.isFinite(end)) return 0;
-  const mine = (events ?? []).filter((e) => e.runner === job.runner_name && e.ts >= start - 5 && e.ts <= end + 5);
+  // admission_events stores ts in MILLISECONDS (the hook's line has seconds).
+  // Read as seconds it matched no job, so until 2026-12-07 this returned 0 for
+  // every hold and forge never classed one job admission-hold.
+  const secs = (ts) => (Number(ts) > 1e11 ? Number(ts) / 1000 : Number(ts));
+  const mine = (events ?? []).map((e) => ({ ...e, ts: secs(e.ts) }))
+    .filter((e) => e.runner === job.runner_name && e.ts >= start - 5 && e.ts <= end + 5);
   const held = mine.find((e) => e.event === 'held');
   if (!held) return 0;
   const closed = mine.filter((e) => ['admitted', 'cancelled', 'timeout', 'orphaned'].includes(e.event) && e.ts >= held.ts);
@@ -139,4 +144,69 @@ export function classifyCancelled(messages, heldS) {
   const list = (messages ?? []).filter((m) => typeof m === 'string');
   if (!list.some((m) => TIMED_OUT.test(m))) return null;
   return heldS >= HOLD_BLAME_MIN_S ? 'admission-hold' : null;
+}
+
+// Steps the runner adds around a job's own: they say nothing about the work.
+const RUNNER_STEP = /^(Set up job|Set up runner|Complete runner|Complete job|Post .*)$/;
+
+/**
+ * Whether a job's own work passed before GitHub ended it: at least one of its
+ * steps succeeded and none failed or was cancelled, the runner's own steps
+ * aside. On agents run 47752325867 kit-library's eleven steps all passed
+ * after a 25.5 min hold, and only "Complete job" was still running when the
+ * 30 min timeout fell. A job cancelled while still held has its steps
+ * skipped: its work never ran, which is not a pass.
+ *
+ * @param {{name?: string, conclusion?: string|null}[]} steps - GitHub's job steps
+ * @returns {boolean|null} null when there are no steps to judge
+ */
+export function workPassedFromSteps(steps) {
+  const own = (steps ?? []).filter((s) => s && !RUNNER_STEP.test(String(s.name ?? '')));
+  if (!own.length) return null;
+  if (own.some((s) => s.conclusion === 'failure' || s.conclusion === 'cancelled' || s.conclusion === 'timed_out')) return false;
+  if (own.some((s) => s.conclusion == null)) return false;
+  return own.some((s) => s.conclusion === 'success');
+}
+
+// A red job that started this soon after a held job ended, and after it, is
+// read as waiting on it (a `gate` job with `needs:` that fails when one of its
+// needs was cancelled).
+export const DOWNSTREAM_WINDOW_MS = 5 * 60 * 1000;
+
+/**
+ * The class of one run's red result, from its red jobs (failure, timed_out,
+ * or cancelled with a class). An admission-hold job makes the run
+ * admission-hold when every other red job only reacted to it: it started
+ * after the held job ended, within DOWNSTREAM_WINDOW_MS. A gate job then fails
+ * with `job-failed`, which is the code's only on its face. A red job of its
+ * own beside the hold wins, whenever it ended. Without a hold, the newest red
+ * job's class, as before.
+ *
+ * @param {{cls?: string|null, startedAt?: string|null, completedAt?: string|null,
+ *          heldS?: number|null, workPassed?: boolean|null}[]} jobs
+ * @returns {{cls: string, heldS: number|null, workPassed: boolean|null}|null}
+ */
+export function runFailureClass(jobs) {
+  const red = (jobs ?? []).filter(Boolean);
+  if (!red.length) return null;
+  const t = (s) => Date.parse(s ?? '') || 0;
+  const holds = red.filter((j) => j.cls === 'admission-hold');
+  if (holds.length) {
+    const firstHeldEnd = Math.min(...holds.map((j) => t(j.completedAt)));
+    const others = red.filter((j) => j.cls !== 'admission-hold');
+    const downstream = (j) => t(j.startedAt) >= firstHeldEnd && t(j.startedAt) - firstHeldEnd <= DOWNSTREAM_WINDOW_MS;
+    const own = others.filter((j) => !downstream(j));
+    if (!own.length) {
+      const heldS = Math.max(...holds.map((j) => Number(j.heldS) || 0)) || null;
+      const passes = holds.map((j) => j.workPassed);
+      const workPassed = passes.every((p) => p === true) ? true : passes.some((p) => p === false) ? false : null;
+      return { cls: 'admission-hold', heldS, workPassed };
+    }
+    // A failure of its own beside the hold: that one is the run's answer,
+    // whichever ended last. Calling it the host's would hide a real failure.
+    const newestOwn = own.reduce((a, b) => (t(b.completedAt) > t(a.completedAt) ? b : a));
+    return { cls: newestOwn.cls ?? 'unknown', heldS: null, workPassed: null };
+  }
+  const newest = red.reduce((a, b) => (t(b.completedAt) > t(a.completedAt) ? b : a));
+  return { cls: newest.cls ?? 'unknown', heldS: null, workPassed: null };
 }

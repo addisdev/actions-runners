@@ -454,6 +454,10 @@ export function openDb(path) {
   // needing a fetch; 'unknown' means looked at and GitHub had nothing left.
   addColumn(db, 'jobs', 'failure_class', 'TEXT');
   addColumn(db, 'jobs', 'failure_detail', 'TEXT');
+  // For an admission-hold job: how long the hook held it, and whether its own
+  // steps had passed when GitHub's timeout ended it (1/0; NULL = not known).
+  addColumn(db, 'jobs', 'hold_s', 'INTEGER');
+  addColumn(db, 'jobs', 'work_passed', 'INTEGER');
   // Who ran an action: the master token, a paired device or a scoped token,
   // by name. NULL for the daemon's own actions (autoscale, standby tiers).
   addColumn(db, 'action_log', 'caller', 'TEXT');

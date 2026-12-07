@@ -341,6 +341,10 @@ judge the host by the limits the hooks actually enforce. After changing any of t
 | `FLEET_ADMIT_SIMULATOR_MAX_CONCURRENT` | `0` | Strict max for runners matching `FLEET_SIMULATOR_RUNNERS`; `0` or no matching patterns disables the extra limit. |
 | `FLEET_ADMIT_MAX_WAIT_S` | `600` | Max wait before `FLEET_ADMIT_TIMEOUT_ACTION` takes effect. |
 | `FLEET_ADMIT_TIMEOUT_ACTION` | `admit` | `admit` fails open after max-wait for host and disk limits; the Simulator limit remains strict. `hold` keeps every limit strict until the run ends. |
+| `FLEET_ADMIT_BUDGET` | `enforce` | Each job's [timeout budget](admission-and-scaling.md#timeout-budget): `enforce` admits a held job past the lane and host limits once its `timeout-minutes` minus its p90 run minus the slack is spent; `observe` logs `budget-spent` instead; `off` holds as before. |
+| `FLEET_ADMIT_BUDGET_SLACK_S` | `120` | Kept back from the budget for checkout, post steps and "Complete job". |
+| `FLEET_ADMIT_BUDGET_OVER_MAX` | `2` | At most this many jobs running past the limits on their budget at once. |
+| `FLEET_ADMIT_BUDGET_MIN_S` | `60` | A budget under this is none: the job's runs fill its timeout. |
 | `FLEET_ADMIT_CANCEL_POLL_S` | `30` | How often a held hook checks whether GitHub has completed or cancelled its run. |
 | `FLEET_ADMIT_STATUS_URL` | `http://127.0.0.1:${FLEET_PORT:-7878}/api/run-status` | Where a held hook asks for its run's status before trying `gh` and `curl`. Jobs run without the keychain, so the daemon's token is the one that works. Empty skips the daemon. |
 | `FLEET_ADMIT_MIN_FREE_DISK_GB` | `40` | Refuse job (then admit after max wait) below this much usable disk: plain free plus what macOS can purge, as macOS reports it for important use. |

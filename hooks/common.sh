@@ -86,6 +86,35 @@ case "${FLEET_ADMIT_TIMEOUT_ACTION:-admit}" in
   *) ADMIT_TIMEOUT_ACTION=admit ;;
 esac
 
+# THE TIMEOUT BUDGET. FLEET_ADMIT_MAX_WAIT_S is one bound for every job, and
+# with FLEET_ADMIT_TIMEOUT_ACTION=hold not a bound at all: GitHub's
+# timeout-minutes ends the hold, and the job with it. On forge 2026-12-07
+# agents' kit-library waited 25.5 min for a heavy slot, its steps passed in 4,
+# and GitHub cancelled it at 30 (run 47752325867); over 11-23..12-07, 361 jobs
+# ended that way after a hold. So each job gets its own bound: its
+# timeout-minutes (from the dashboard's workflow cache, via /api/job-class)
+# minus the 90th percentile of its recent runs minus FLEET_ADMIT_BUDGET_SLACK_S.
+# Past it the job is let in over the lane and host limits, because held any
+# longer it is lost whatever happens next. The disk floors, the memory hold and
+# the Simulator limit stay strict, and at most FLEET_ADMIT_BUDGET_OVER_MAX jobs
+# run over the limits this way at once (2: a replay of those two weeks saved
+# 151 of the 210 lost jobs whose timeout is known, never more than 2 over at
+# once; 1 saved 99). A job whose timeout is unknown, or too short for its own
+# runs, has no budget and is held as before.
+#   enforce (default) - admit at the budget; observe - log `budget-would-admit`
+#   and keep holding; off - no budget.
+case "${FLEET_ADMIT_BUDGET:-enforce}" in
+  off) ADMIT_BUDGET=off ;;
+  observe) ADMIT_BUDGET=observe ;;
+  *) ADMIT_BUDGET=enforce ;;
+esac
+# Checkout, post steps and "Complete job" after the run, and the poll.
+ADMIT_BUDGET_SLACK="$(admit_int "${FLEET_ADMIT_BUDGET_SLACK_S:-}" 120)"
+# shellcheck disable=SC2034  # used by job-started.sh after this file is sourced
+ADMIT_BUDGET_OVER_MAX="$(admit_int "${FLEET_ADMIT_BUDGET_OVER_MAX:-}" 2)"
+# A budget shorter than this is no budget: the job's runs fill its timeout.
+ADMIT_BUDGET_MIN="$(admit_int "${FLEET_ADMIT_BUDGET_MIN_S:-}" 60)"
+
 # A waiting hook does not reliably receive GitHub's cancellation signal. Poll
 # the run periodically so a cancelled run returns from "Set up runner" instead
 # of occupying its runner until the admission timeout.
@@ -380,7 +409,7 @@ admit_log() {
     "$(admit_json_str "$ADMIT_OWNER_PID")" \
     "$(admit_json_str "$reason")" \
     "$(admit_priority_json)" \
-    "$(admit_lane_json)$(admit_order_json)" \
+    "$(admit_lane_json)$(admit_order_json)$(admit_budget_json)" \
     >> "$ADMIT_LOG" 2>/dev/null || true
 }
 
@@ -544,14 +573,18 @@ admit_resolve_owner() {
   return 0
 }
 
+# $2 = budget for a job the timeout budget let in over the limits: its slot
+# says so (over=budget), which is how admit_budget_over_count finds it.
 admit_claim_slot() {
-  local key="$1"
+  local key="$1" over="${2:-}"
   mkdir -p "$ADMIT_SLOTS" 2>/dev/null || return 1
   admit_resolve_owner
-  printf 'pid=%s\nowner=%s\nts=%s\nrunner=%s\nrepo=%s\nrun=%s\njob=%s\nlane=%s\n' \
+  printf 'pid=%s\nowner=%s\nts=%s\nrunner=%s\nrepo=%s\nrun=%s\njob=%s\nlane=%s\n%s' \
     "$ADMIT_OWNER_PID" "$ADMIT_OWNER_KIND" "$(admit_now)" \
     "${RUNNER_NAME:-}" \
     "${GITHUB_REPOSITORY:-}" "${GITHUB_RUN_ID:-}" "${GITHUB_JOB:-}" "$ADMIT_LANE" \
+    "${over:+over=$over
+}" \
     > "$ADMIT_SLOTS/$key" 2>/dev/null || return 1
   return 0
 }
@@ -944,27 +977,42 @@ admit_job_matches() {
 # the daemon is down or too old to know the route.
 ADMIT_DAEMON_CLASS=""
 ADMIT_DAEMON_P50_S=""
+# The job's timeout-minutes in seconds and its runs' 90th percentile in whole
+# seconds, for the timeout budget; empty when the daemon does not know them.
+ADMIT_DAEMON_TIMEOUT_S=""
+ADMIT_DAEMON_P90_S=""
 admit_daemon_class() {
-  local repo="${GITHUB_REPOSITORY:-}" job="${GITHUB_JOB:-}" key file now ts cls p50 body tmp
+  local repo="${GITHUB_REPOSITORY:-}" job="${GITHUB_JOB:-}" key file now ts cls p50 p90 timeout body tmp wf
   ADMIT_DAEMON_CLASS=""
   ADMIT_DAEMON_P50_S=""
+  ADMIT_DAEMON_TIMEOUT_S=""
+  ADMIT_DAEMON_P90_S=""
   [ -n "$repo" ] && [ -n "$job" ] || return 1
   [ -n "$ADMIT_CLASS_URL" ] && command -v curl >/dev/null 2>&1 || return 1
-  key="$(printf '%s__%s' "$repo" "$job" | tr -c 'A-Za-z0-9._-' '_')"
+  # The workflow the job runs under, so the daemon can tell two workflows'
+  # jobs of one id apart for the timeout (part of the cache key for that).
+  wf="${GITHUB_WORKFLOW_REF:-}"
+  wf="${wf%%@*}"
+  key="$(printf '%s__%s__%s' "$repo" "$job" "${wf##*/}" | tr -c 'A-Za-z0-9._-' '_')"
   file="$ADMIT_CLASSES/$key"
   now="$(admit_now)"
-  # A cached answer from before the median was kept (no p50= line) is asked
-  # again, so the order never reads a known job as unknown for a whole TTL.
-  if [ -f "$file" ] && grep -q '^p50=' "$file" 2>/dev/null; then
+  # A cached answer from before the median or the timeout was kept (no p50=
+  # or timeout= line) is asked again, so a known job is never read as unknown
+  # for a whole TTL.
+  if [ -f "$file" ] && grep -q '^p50=' "$file" 2>/dev/null && grep -q '^timeout=' "$file" 2>/dev/null; then
     ts="$(sed -n 's/^ts=//p' "$file" 2>/dev/null | head -1)"
     cls="$(sed -n 's/^class=//p' "$file" 2>/dev/null | head -1)"
     p50="$(sed -n 's/^p50=//p' "$file" 2>/dev/null | head -1)"
+    p90="$(sed -n 's/^p90=//p' "$file" 2>/dev/null | head -1)"
+    timeout="$(sed -n 's/^timeout=//p' "$file" 2>/dev/null | head -1)"
     case "$ts" in
       '' | *[!0-9]*) ;;
       *)
         if [ $((now - ts)) -lt "$ADMIT_CLASS_TTL" ] && [ -n "$cls" ]; then
           ADMIT_DAEMON_CLASS="$cls"
           case "$p50" in '' | *[!0-9]*) ;; *) ADMIT_DAEMON_P50_S="$p50" ;; esac
+          case "$p90" in '' | *[!0-9]*) ;; *) ADMIT_DAEMON_P90_S="$p90" ;; esac
+          case "$timeout" in '' | *[!0-9]*) ;; *) ADMIT_DAEMON_TIMEOUT_S="$timeout" ;; esac
           return 0
         fi
         ;;
@@ -972,7 +1020,8 @@ admit_daemon_class() {
   fi
   body="$(curl -fsS --max-time 3 -G "$ADMIT_CLASS_URL" \
     --data-urlencode "repo=$repo" --data-urlencode "job=$job" \
-    --data-urlencode "short_s=$ADMIT_SHORT_JOB_S" 2>/dev/null)" || return 1
+    --data-urlencode "short_s=$ADMIT_SHORT_JOB_S" \
+    --data-urlencode "workflow=${GITHUB_WORKFLOW_REF:-}" 2>/dev/null)" || return 1
   cls="$(printf '%s' "$body" | sed -n 's/.*"class":"\([a-z]*\)".*/\1/p' | head -1)"
   case "$cls" in
     light | heavy | unknown) ;;
@@ -984,14 +1033,96 @@ admit_daemon_class() {
     '' | *[!0-9]*) p50="" ;;
     *) [ "${#p50}" -le 12 ] && p50=$(((10#$p50 + 999) / 1000)) || p50="" ;;
   esac
+  p90="$(printf '%s' "$body" | sed -n 's/.*"p90Ms":\([0-9][0-9]*\).*/\1/p' | head -1)"
+  case "$p90" in
+    '' | *[!0-9]*) p90="" ;;
+    *) [ "${#p90}" -le 12 ] && p90=$(((10#$p90 + 999) / 1000)) || p90="" ;;
+  esac
+  # timeoutS: whole seconds already; null (or a daemon without it) stays empty.
+  timeout="$(printf '%s' "$body" | sed -n 's/.*"timeoutS":\([0-9][0-9]*\).*/\1/p' | head -1)"
+  case "$timeout" in
+    '' | *[!0-9]*) timeout="" ;;
+    *) [ "${#timeout}" -le 9 ] && timeout=$((10#$timeout)) || timeout="" ;;
+  esac
   # Written aside and renamed, so a concurrent reader never sees half a file.
   mkdir -p "$ADMIT_CLASSES" 2>/dev/null || true
   tmp="$file.$$"
-  if printf 'class=%s\nts=%s\np50=%s\n' "$cls" "$now" "$p50" > "$tmp" 2>/dev/null; then
+  if printf 'class=%s\nts=%s\np50=%s\np90=%s\ntimeout=%s\n' "$cls" "$now" "$p50" "$p90" "$timeout" > "$tmp" 2>/dev/null; then
     mv -f "$tmp" "$file" 2>/dev/null || rm -f "$tmp" 2>/dev/null
   fi
   ADMIT_DAEMON_CLASS="$cls"
   ADMIT_DAEMON_P50_S="$p50"
+  ADMIT_DAEMON_P90_S="$p90"
+  ADMIT_DAEMON_TIMEOUT_S="$timeout"
+  return 0
+}
+
+# ---------------------------------------------------------------------------
+# The timeout budget (THE TIMEOUT BUDGET above). Like the lane functions these
+# return 0 unless they are tests.
+# ---------------------------------------------------------------------------
+
+# Sets ADMIT_BUDGET_S, how long this job may be held (empty: no budget), and
+# ADMIT_JOB_TIMEOUT_S and ADMIT_BUDGET_RUN_S, what it was worked out from.
+# Network (the daemon, cached), so called once, outside the mutex, when the
+# job first has to wait. The run planned for is the job's p90; with too few
+# runs to have one, its median and a half; with no history at all, half the
+# timeout.
+ADMIT_BUDGET_S=""
+ADMIT_JOB_TIMEOUT_S=""
+ADMIT_BUDGET_RUN_S=""
+# shellcheck disable=SC2034  # job-started.sh logs budget-spent once with it
+ADMIT_BUDGET_LOGGED=0
+admit_budget_init() {
+  local t run b
+  ADMIT_BUDGET_S=""
+  ADMIT_JOB_TIMEOUT_S=""
+  ADMIT_BUDGET_RUN_S=""
+  [ "$ADMIT_BUDGET" = off ] && return 0
+  [ -n "$ADMIT_DAEMON_CLASS" ] || admit_daemon_class || return 0
+  t="$ADMIT_DAEMON_TIMEOUT_S"
+  case "$t" in '' | *[!0-9]*) return 0 ;; esac
+  run="$ADMIT_DAEMON_P90_S"
+  case "$run" in '' | *[!0-9]*) run="" ;; esac
+  if [ -z "$run" ]; then
+    case "$ADMIT_DAEMON_P50_S" in
+      '' | *[!0-9]*) run=$((t / 2)) ;;
+      *) run=$((ADMIT_DAEMON_P50_S * 3 / 2)) ;;
+    esac
+  fi
+  ADMIT_JOB_TIMEOUT_S="$t"
+  ADMIT_BUDGET_RUN_S="$run"
+  b=$((t - run - ADMIT_BUDGET_SLACK))
+  [ "$b" -ge "$ADMIT_BUDGET_MIN" ] && ADMIT_BUDGET_S="$b"
+  return 0
+}
+
+# Jobs running now that the budget let in over the limits. Callers hold the
+# mutex, after admit_live_slots has reaped the dead slots.
+admit_budget_over_count() {
+  local n
+  n="$(grep -l '^over=budget$' "$ADMIT_SLOTS"/* 2>/dev/null | wc -l | tr -d ' ')"
+  case "$n" in '' | *[!0-9]*) n=0 ;; esac
+  printf '%s' "$n"
+}
+
+# What would still hold a job whose budget is spent: the disk floors and the
+# memory hold, which the budget never overrides. Empty: let it in.
+admit_budget_host_blocker() {
+  local r
+  r="$(admit_disk_blocker)"
+  [ -n "$r" ] || r="$(admit_memory_blocker)"
+  printf '%s' "$r"
+}
+
+# The budget fields of a log line, with their leading comma, or nothing for a
+# job whose timeout is unknown: the line is then exactly the one it was.
+ADMIT_BUDGET_OVER=0
+admit_budget_json() {
+  [ -n "$ADMIT_JOB_TIMEOUT_S" ] || return 0
+  printf ',"job_timeout_s":%s,"budget_s":%s,"budget_run_s":%s' \
+    "$ADMIT_JOB_TIMEOUT_S" "${ADMIT_BUDGET_S:-null}" "${ADMIT_BUDGET_RUN_S:-null}"
+  [ "$ADMIT_BUDGET_OVER" = 1 ] && printf ',"over":"budget"'
   return 0
 }
 

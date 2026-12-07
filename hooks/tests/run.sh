@@ -1342,6 +1342,9 @@ wname() { printf '%020d-%010d-%s' "$((NOW - $1))" "$2" "$3"; }
 
 echo "== order off: arrival order, no question asked, the line is unchanged =="
 order_setup off 1
+# The timeout budget asks the same route once a job waits; this case is about
+# the order alone.
+echo "FLEET_ADMIT_BUDGET=off" >> "$ROOT/fleet.env"
 LIVE=$(fake_slot occupied)
 start_bg h-long
 wait_for "1" "events held" 10
@@ -1641,6 +1644,148 @@ printf 'at=%s\ncount=5000\nrate=\n' "$(( $(date +%s) - 10 ))" > "$S"
 ok "a counter that went back (reboot) is no rate" "$(rate_at 10)" ""
 printf 'at=garbage\ncount=1000\n' > "$S"
 ok "a damaged sample is no baseline" "$(rate_at 2000)" ""
+
+# ---------------------------------------------------------------------------
+# The timeout budget (FLEET_ADMIT_BUDGET). A heavy lane of 1, held strictly,
+# and a daemon that says the job's timeout is $1 s and its p90 run $2 ms
+# ("null" for an unknown timeout): with 1 s of slack the budget is
+# $1 - p90 - 1.
+# ---------------------------------------------------------------------------
+budget_setup() {
+  lanes_setup enforce 8 1 4
+  {
+    echo "FLEET_ADMIT_TIMEOUT_ACTION=hold"
+    echo "FLEET_ADMIT_MAX_WAIT_S=600"
+    echo "FLEET_ADMIT_BUDGET_SLACK_S=1"
+    echo "FLEET_ADMIT_BUDGET_MIN_S=1"
+    echo "FLEET_ADMIT_CLASS_URL=http://fleet.test/api/job-class"
+  } >> "$ROOT/fleet.env"
+  cat > "$BIN/curl" <<CURL
+#!/usr/bin/env bash
+case "\$*" in
+  *fleet.test/api/job-class*)
+    printf '{"repo":"acme/x","job":"build","class":"heavy","p50Ms":2000,"p90Ms":$2,"n":9,"source":"admission","shortJobS":90,"timeoutS":$1}'
+    exit 0 ;;
+esac
+exit 7
+CURL
+  chmod +x "$BIN/curl"
+}
+# A slot standing in for a job already let in on its budget.
+fake_over_slot() {
+  local pid
+  pid="$(fake_slot "$1")"
+  echo "over=budget" >> "$ROOT/.admission/slots/$1"
+  echo "$pid"
+}
+
+echo "== budget: a full heavy lane lets a job in once its budget is spent =="
+budget_setup 7 3000
+LIVE=$(fake_slot h-busy)
+BEFORE=$(date +%s)
+start h-1
+AFTER=$(date +%s)
+R="$(row h-1 timeout)"
+ok "held first" "$(events held)" "1"
+ok "let in by the budget, as a timeout" "$(field "$R" over)" "budget"
+ok "budget is timeout - p90 - slack" "$(field "$R" budget_s)" "3"
+ok "the line carries the job's timeout" "$(field "$R" job_timeout_s)" "7"
+ok "and the run it planned for" "$(field "$R" budget_run_s)" "3"
+ok "waited its budget, not its timeout" \
+  "$(W="$(field "$R" waited_s)"; [ "${W:-0}" -ge 3 ] && [ "${W:-0}" -lt 7 ] && echo budget || echo "$W")" "budget"
+ok "the reason is the limit it went past" "$(field "$R" reason)" "1 heavy job(s) already running, at the heavy limit of 1"
+ok "its slot is marked over" "$(count_in '^over=budget$' "$ROOT/.admission/slots/h-1")" "1"
+ok "returned within the budget's window" "$([ $((AFTER - BEFORE)) -lt 7 ] && echo yes || echo no)" "yes"
+kill "$LIVE" 2>/dev/null
+end_jobs
+
+echo "== budget: an older waiter ahead in the line does not hold it past its budget =="
+budget_setup 7 3000
+LIVE=$(fake_slot h-busy)
+sleep 300 >/dev/null 2>&1 &
+AHEAD=$!
+mkdir -p "$ROOT/.admission/waiters"
+printf 'pid=%s\nts=1\nrunner=h-0\nrepo=acme/h-0\nrun=1\njob=build\nlane=heavy\n' "$AHEAD" \
+  > "$ROOT/.admission/waiters/00000000000000000001-0000000001-heavy-h-0"
+start h-1
+ok "let in over the limit from behind the older waiter" "$(field "$(row h-1 timeout)" over)" "budget"
+ok "the older waiter is still waiting" "$(find "$ROOT/.admission/waiters" -name '*h-0' | wc -l | tr -d ' ')" "1"
+kill "$LIVE" "$AHEAD" 2>/dev/null
+end_jobs
+
+echo "== budget: at most FLEET_ADMIT_BUDGET_OVER_MAX jobs over the limits at once =="
+budget_setup 7 3000
+echo "FLEET_ADMIT_BUDGET_OVER_MAX=1" >> "$ROOT/fleet.env"
+LIVE=$(fake_slot h-busy)
+OVER=$(fake_over_slot h-over)
+start_bg h-1
+wait_for "1" "events budget-spent" 15
+R="$(row h-1 budget-spent)"
+ok "still held once the budget is spent" "$(events timeout)" "0"
+ok "budget-spent says why" "$(field "$R" reason)" "1 job(s) already past the limits on their timeout budget, at the limit of 1"
+ok "logged once" "$(events budget-spent)" "1"
+kill "$OVER" 2>/dev/null
+wait_for "1" "events timeout" 15
+ok "the over slot freeing lets it in on its budget" "$(field "$(row h-1 timeout)" over)" "budget"
+kill "$LIVE" 2>/dev/null
+end_jobs
+
+echo "== budget: observe logs what it would do and keeps holding =="
+budget_setup 7 3000
+echo "FLEET_ADMIT_BUDGET=observe" >> "$ROOT/fleet.env"
+LIVE=$(fake_slot h-busy)
+start_bg h-1
+wait_for "1" "events budget-spent" 15
+ok "would admit, logged" \
+  "$(field "$(row h-1 budget-spent)" reason)" "observe: would admit past: 1 heavy job(s) already running, at the heavy limit of 1"
+ok "not admitted" "$(events timeout)" "0"
+kill "$LIVE" 2>/dev/null
+end_jobs
+
+echo "== budget: the disk floor is never overridden =="
+budget_setup 7 3000
+echo "FLEET_ADMIT_MIN_FREE_DISK_GB=999999" >> "$ROOT/fleet.env"
+LIVE=$(fake_slot h-busy)
+start_bg h-1
+wait_for "1" "events budget-spent" 15
+ok "held by the floor past its budget" \
+  "$(field "$(row h-1 budget-spent)" reason | sed 's/[0-9][0-9]*/N/g')" "N GB disk free, below the N GB floor"
+ok "not admitted" "$(events timeout)" "0"
+kill "$LIVE" 2>/dev/null
+end_jobs
+
+echo "== budget: a job whose timeout is unknown is held as before =="
+budget_setup null 3000
+LIVE=$(fake_slot h-busy)
+start_bg h-1
+wait_for "1" "events held" 10
+sleep 5
+ok "no budget fields on its line" "$(count_in job_timeout_s "$LOG")" "0"
+ok "still held after the others' budget" "$(events timeout)$(events budget-spent)" "00"
+kill "$LIVE" 2>/dev/null
+end_jobs
+
+echo "== budget: a timeout its own runs fill gives no budget =="
+budget_setup 7 7000
+LIVE=$(fake_slot h-busy)
+start_bg h-1
+wait_for "1" "events held" 10
+sleep 4
+ok "budget_s is null" "$(field "$(row h-1 held)" budget_s)" "null"
+ok "held, not admitted" "$(events timeout)" "0"
+kill "$LIVE" 2>/dev/null
+end_jobs
+
+echo "== budget: off is the old hold =="
+budget_setup 7 3000
+echo "FLEET_ADMIT_BUDGET=off" >> "$ROOT/fleet.env"
+LIVE=$(fake_slot h-busy)
+start_bg h-1
+wait_for "1" "events held" 10
+sleep 5
+ok "no budget asked or used" "$(count_in job_timeout_s "$LOG")$(events timeout)" "00"
+kill "$LIVE" 2>/dev/null
+end_jobs
 
 echo
 echo "passed $PASS, failed $FAIL"
