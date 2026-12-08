@@ -40,7 +40,17 @@ describe('job class', () => {
     assert.equal(r.class, 'light');
     assert.equal(r.n, 6);
     assert.equal(r.p50Ms, 12500);
+    assert.equal(r.p90Ms, 200_000, 'nearest rank: the 6th of 6');
     assert.equal(r.source, 'admission');
+  });
+
+  test('p90 is the nearest-rank 90th percentile, and none below the sample floor', () => {
+    const db = fresh();
+    releases(db, 'acme/site', 'build', [100, 110, 120, 130, 140, 150, 160, 170, 180, 900]);
+    const c = createJobClass({ db, now: () => NOW });
+    assert.equal(c.lookup({ repo: 'acme/site', job: 'build' }).p90Ms, 180_000);
+    releases(db, 'acme/site', 'rare', [100, 200]);
+    assert.equal(c.lookup({ repo: 'acme/site', job: 'rare' }).p90Ms, null);
   });
 
   test('a long job is heavy, and the hook can send its own threshold', () => {

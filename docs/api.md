@@ -486,9 +486,9 @@ this to notice a run that ended while they waited: runner LaunchAgents set
 `SessionCreate`, so `gh` inside a job cannot read the keychain token. 400 for a
 malformed query, 404 for a repo this fleet does not serve.
 
-### `GET /api/job-class?repo=owner/name&job=<id>&short_s=90`
+### `GET /api/job-class?repo=owner/name&job=<id>&short_s=90&workflow=<GITHUB_WORKFLOW_REF>`
 
-`{ "repo", "job", "class": "light"|"heavy"|"unknown", "p50Ms", "n", "source", "shortJobS" }`:
+`{ "repo", "job", "class": "light"|"heavy"|"unknown", "p50Ms", "p90Ms", "n", "source", "shortJobS", "timeoutS" }`:
 the [admission lane](admission-and-scaling.md#lanes) for a job, which
 `hooks/job-started.sh` asks for every job its patterns do not name. `job` is
 `GITHUB_JOB` (the job's YAML id); a display name such as `ios / test` also
@@ -499,6 +499,12 @@ than 5 of those, its successful GitHub job rows matched by name or by
 under `short_s` seconds (the hook's `FLEET_ADMIT_SHORT_JOB_S`; the host's
 `fleet.env` when omitted); `unknown` with fewer than 5 samples, which the hook
 treats as heavy. `source` is `admission`, `jobs` or `none`. Cached for 60 s.
+`p90Ms` is the nearest-rank 90th percentile of the same samples (null under 5),
+and `timeoutS` the job's `timeout-minutes` in seconds from the cached workflow
+files of the repo's default branch: the one `workflow` names (the hook sends
+`GITHUB_WORKFLOW_REF`), else the shortest of the repo's jobs with that id; null
+when none sets one. Together they
+are the hook's [timeout budget](admission-and-scaling.md#timeout-budget).
 400 for a malformed query. No auth, like `/api/run-status`.
 
 ### `GET /api/job-priority?repo=owner/name&run=123&label=priority`

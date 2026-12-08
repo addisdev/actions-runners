@@ -30,6 +30,32 @@ version numbers (`v0.1.0`, `v0.1.1`, etc.).
   reaches: on ultra (2026-12-07) 15 of them held 87 GB, one 19 GB, while the
   admission floor held jobs. A `duo-` name with no runner here keeps the old
   rule.
+- **Admission: a hold no longer eats a job's `timeout-minutes`, and cockpit
+  calls the cancels it still causes the host's.** On forge 2026-12-07 agents'
+  `kit-library` waited 25.5 min at "Set up runner" for a heavy slot, passed
+  every step in 4, and was cancelled at 30 (run 47752325867); 361 jobs ended
+  that way over 11-23..12-07, 91 of them on 12-07.
+  - Each job's hold is bounded by its own timeout budget: `timeout-minutes`
+    (now on `/api/job-class` as `timeoutS`, read from the cached workflow
+    files) minus its p90 run (`p90Ms`) minus `FLEET_ADMIT_BUDGET_SLACK_S`.
+    Past it the job is let in over the lane and host limits, logged as
+    `timeout` with `over: "budget"`; the disk floors, the memory hold and the
+    Simulator limit stay strict, and at most `FLEET_ADMIT_BUDGET_OVER_MAX` (2)
+    jobs run over at once. A replay of the two weeks saves 151 of the 210 lost
+    jobs whose timeout is known. `FLEET_ADMIT_BUDGET=observe|off`.
+  - The admission-hold classifier never fired: `heldSeconds` read
+    `admission_events.ts`, stored in milliseconds, as seconds, so every hold
+    came out 0 s (forge: 0 `admission-hold` rows against 2,749 cancelled
+    jobs since 11-23). It also read only runs concluding `cancelled`, so a
+    held job whose `gate` then failed (run `failure`) was skipped, and the run
+    read `job-failed`. Both conclusions are read now; the job's
+    steps say whether its work passed (`jobs.work_passed`, `hold_s`); a run
+    whose only other red jobs started after the held one ended is
+    `admission-hold`, with `heldS` and `workPassed` on the glance's failures.
+  - `cockpit wait` / `wait_for_checks`: a red made only of such runs carries
+    `cause: admission-hold`, `notYourCode`, `heldS` and `workPassed`, and a
+    hint to re-run rather than change code. A red whose held job is not
+    classified yet waits up to 150 s for the fast tick.
 
 - **Standby tiers: a full heavy lane no longer parks light work, and the lane
   counts are checked every step.** On forge 2026-12-05 the controller kept 71

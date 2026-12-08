@@ -100,20 +100,90 @@ When a job starts on any runner, `hooks/job-started.sh` runs first. In
    then `curl` with a job token, are the fallbacks.
 6. At `FLEET_ADMIT_MAX_WAIT_S`, `FLEET_ADMIT_TIMEOUT_ACTION` either admits the
    job (`admit`, the compatibility default) or keeps the limit strict (`hold`).
+7. At its own [timeout budget](#timeout-budget), a job is admitted past the
+   lane and host limits whichever action is set, unless the disk, memory or
+   Simulator limit holds it.
 
 A held job is **in progress as far as GitHub is concerned** — the wait counts
 against `timeout-minutes`. In fail-open mode, keep `FLEET_ADMIT_MAX_WAIT_S`
 well under the tightest timeout in the fleet. In strict mode, cancellation
 polling releases the runner when that timeout ends the run.
 
-The hook cannot budget its hold against that timeout: GitHub enforces
-`timeout-minutes` on its side and leaves it out of the job message the runner
-receives. So the fleet keeps jobs out of the hook instead. With
-[tiers](design/tiers.md#parking-no-twin) on, a primary lane at its cap takes its
-idle runners offline (onto a standby twin, or parked when there is none), and
-the jobs wait in GitHub's queue, where the wait is not charged to the job. A
-hold that still ends in a timeout is classed `admission-hold` and shown as not
-your code.
+GitHub enforces `timeout-minutes` on its side and leaves it out of the job
+message the runner receives, so the fleet works on both sides of the hook:
+
+- **Keep jobs out of it.** With [tiers](design/tiers.md#parking-no-twin) on, a
+  primary lane at its cap takes its idle runners offline (onto a standby twin,
+  or parked when there is none), and the jobs wait in GitHub's queue, where the
+  wait is not charged to the job. This leaks by design: a repo whose jobs are
+  nearly all light keeps its runners online while the heavy lane is full, and
+  GitHub can hand any online runner a heavy job.
+- **Bound what reaches it by each job's own timeout.** See the next section.
+
+A hold that still ends in a timeout is classed `admission-hold` and shown as
+not your code.
+
+### Timeout budget
+
+On forge on 2026-12-07 agents' `kit-library` (`timeout-minutes: 30`) waited
+25.5 min at "Set up runner" for a heavy slot, its steps passed in 4, and GitHub
+cancelled it at 30 (run 47752325867); its `gate` went red. From 11-23 to 12-07,
+361 jobs on forge and ultra were cancelled at a timeout-shaped duration after a
+hold of 2 min or more, 91 of them on 12-07, 193 of them after their steps had
+started. The agents runners were online because agents is a light repo (above).
+
+So the hook gives each job its own bound, `FLEET_ADMIT_BUDGET` (`enforce` by
+default):
+
+    budget = timeout-minutes − p90 of the job's recent runs − FLEET_ADMIT_BUDGET_SLACK_S
+
+The daemon reads the job's `timeout-minutes` from its cached workflow files
+(`lib/job-timeout.js`: by `GITHUB_JOB` in the workflow `GITHUB_WORKFLOW_REF`
+names, following its `uses:` into reusable workflows, `${{ inputs.x }}`
+resolved from the caller's `with:` or the input's default; without the ref, the
+shortest of the repo's jobs of that id) and sends it with the
+job's class from [`/api/job-class`](api.md), beside the p90 of its runs. With
+fewer than 5 runs the hook plans for 1.5 × the median, with none for half the
+timeout.
+
+When a held job's budget is spent it decides under the mutex at once, whatever
+its place in line, and goes in **past the lane and host limits**: held any
+longer it is lost whatever happens next. It is logged as `timeout`, the bounded
+wait's own event, with `over: "budget"`, and its slot carries `over=budget`.
+Every log line of a job with a known timeout carries `job_timeout_s`,
+`budget_s` and `budget_run_s`.
+
+What the budget never overrides:
+
+- the disk floors, the memory hold and the Simulator limit;
+- `FLEET_ADMIT_BUDGET_OVER_MAX` (2): at most that many jobs run past the
+  limits this way at once.
+
+A job one of those still holds logs `budget-spent` once, with the reason, and
+waits as before. So does nothing for a job whose timeout is unknown, or whose
+budget comes out under `FLEET_ADMIT_BUDGET_MIN_S` (60): its own runs fill its
+timeout, and no hold is affordable (`budget_s: null`). `observe` logs
+`budget-spent` with `observe: would admit past: …` instead of admitting.
+
+**Replay.** Those two weeks' admission logs from both hosts, joined to forge's
+job rows, with each lost job's timeout from the workflow cache (210 of the 361)
+and its p90 from its own releases, slack 120 s:
+
+| `FLEET_ADMIT_BUDGET_OVER_MAX` | saved | lost (limit full) | most over at once |
+|---|---|---|---|
+| 1 | 99 | 76 | 1 |
+| 2 | 151 | 24 | 2 |
+| 3 | 170 | 5 | 3 |
+| unlimited | 175 | 0 | 4 |
+
+27 had no affordable budget and 7 too few runs to plan with. The 27 are
+homelake's Android `agent-shots`: `timeout-minutes: 30` for runs of 22 to 27
+min, so any hold over about 3 min loses it; only a longer timeout or a slot of
+its own saves it. (Its iOS twin, also `agent-shots`, has 60.) 2 is the default: three quarters
+of the saving for at most two jobs over the limit, with the memory hold still
+in front of them (forge's heavy-6 gate failed on swap, 2026-11-25). The replay
+assumes the rest of each day unchanged; a job let in early frees its waiter a
+little sooner, which only helps the jobs behind it.
 
 ### Lanes
 

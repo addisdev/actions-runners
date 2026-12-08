@@ -38,6 +38,8 @@ import { createPrSweep, SWEEP_ACTION, SWEEP_DRY_ACTION } from './lib/pr-sweep.js
 import { RunStatus } from './lib/run-status.js';
 import { JobPriority } from './lib/priority.js';
 import { createJobClass, admitLaneSettings, admitLaneOf } from './lib/job-class.js';
+import { createJobTimeouts } from './lib/job-timeout.js';
+import { parseYaml } from './lib/yaml.js';
 import { loadByBusy } from './lib/load-table.js';
 import { StepRecorder } from './lib/steps.js';
 import { speedMeasures } from './lib/speed.js';
@@ -86,7 +88,7 @@ import { createAdmission } from './lib/admission.js';
 import { ingestTestOutcomes, ingestShippedOutcomes } from './lib/test-results.js';
 import { annotateActiveFromDb } from './lib/long-running.js';
 import { renderPrometheusMetrics } from './lib/metrics.js';
-import { classifyAnnotations, classifyCancelled, heldSeconds, HOLD_BLAME_MIN_S } from './lib/failures.js';
+import { classifyAnnotations, classifyCancelled, heldSeconds, HOLD_BLAME_MIN_S, workPassedFromSteps, runFailureClass } from './lib/failures.js';
 import { HaCoordinator } from './lib/ha.js';
 import { collectHostReport } from './lib/host-report.js';
 import { createShmSampler, lowFreeFromEnv } from './lib/shm.js';
@@ -466,6 +468,10 @@ const jobClass = createJobClass({
   db,
   shortJobS: () => admissionSettings({ root: CONFIG.root }).shortJobS,
 });
+// ...and the job's own timeout-minutes, from the cached workflow files, so the
+// hook can stop holding a job before the hold costs it its timeout
+// (hooks/common.sh admit_budget_init). `stmt` is read at call time.
+const jobTimeouts = createJobTimeouts({ files: () => stmt.workflowFiles.all(), parseYaml });
 const sampleShm = createShmSampler({ logPath: CONFIG.shmLog, lowFree: lowFreeFromEnv() });
 // This host's Xcode, read once a day; agents report theirs in the heartbeat.
 // Compared with every runner's xcode-* labels below (lib/xcode-label.js).
@@ -742,11 +748,43 @@ async function githubChecksFor(target) {
   return value;
 }
 
+// A red run's class for a wait's answer (lib/checks.js holdAnswer): its
+// latest attempt's red jobs put through runFailureClass. `pending` while a
+// job the hook held for two minutes or more was cancelled and is not
+// classified yet: the fast tick asks GitHub for its annotation shortly.
+const redJobsOfRun = () => db.prepare(`
+  SELECT j.failure_class AS cls, j.conclusion, j.started_at AS startedAt, j.completed_at AS completedAt,
+         j.runner_name AS runner, j.hold_s AS heldS, j.work_passed AS workPassed
+  FROM jobs j
+  WHERE j.run_id = ? AND j.conclusion IN ('failure', 'timed_out', 'cancelled') AND j.completed_at >= ?`);
+function runFailure(repo, runId, sinceMs) {
+  let rows;
+  try {
+    rows = redJobsOfRun().all(runId, new Date(sinceMs || 0).toISOString());
+  } catch {
+    return null;
+  }
+  const red = rows
+    .filter((r) => r.conclusion !== 'cancelled' || r.cls === 'admission-hold')
+    .map((r) => ({ ...r, workPassed: r.workPassed == null ? null : Boolean(r.workPassed) }));
+  let pending = false;
+  const unclassified = rows.filter((r) => r.conclusion === 'cancelled' && r.cls == null);
+  if (unclassified.length) {
+    try {
+      const events = db.prepare('SELECT ts, event, runner, waited_s FROM admission_events WHERE run_id = ?').all(String(runId));
+      pending = unclassified.some((j) => heldSeconds(events, { runner_name: j.runner, started_at: j.startedAt, completed_at: j.completedAt }) >= HOLD_BLAME_MIN_S);
+    } catch { /* pre-migration db */ }
+  }
+  const c = runFailureClass(red);
+  return c ? { ...c, pending } : (pending ? { cls: null, heldS: null, workPassed: null, pending } : null);
+}
+
 const CHECKS_SOURCE = {
   glance: () => currentGlance(),
   orphans: (glance) => findOrphans(activeRunJobs, glance.runners),
   prChecks: githubChecksFor,
   run: async (repo, id) => compactRun(shapeRun(repo, await gh.run(repo, id)), Date.now()),
+  runFailure,
 };
 
 function actionInfo(id) {
@@ -2049,13 +2087,19 @@ async function classifyRecentFailures(runs, maxCalls = 4) {
   // A job that ran out of timeout-minutes while the admission hook held it
   // concludes `cancelled`, like a superseded one, so the pass above never sees
   // it, and the PR shows a red check nobody can explain from the log. Only
-  // cancelled runs the hook held are looked at, each job once.
+  // runs the hook held are looked at, each job once. The run itself is
+  // `failure`, not `cancelled`, as soon as a job that needs the held one
+  // fails for it (agents' `gate`, run 47752325867 on 2026-12-07), so both
+  // conclusions are read.
   const holds = db.prepare(`SELECT ts, event, runner, waited_s FROM admission_events WHERE run_id = ?`);
   const cancelledJobs = db.prepare(`
     SELECT id, repo, runner_name, started_at, completed_at FROM jobs
     WHERE run_id = ? AND conclusion = 'cancelled' AND failure_class IS NULL AND id > 0`);
+  const setHeld = db.prepare(
+    'UPDATE jobs SET failure_class = ?, failure_detail = ?, hold_s = ?, work_passed = ? WHERE id = ?'
+  );
   const cancelled = runs
-    .filter((run) => run.status === 'completed' && run.conclusion === 'cancelled'
+    .filter((run) => run.status === 'completed' && (run.conclusion === 'cancelled' || run.conclusion === 'failure')
       && Date.now() - (Date.parse(run.updatedAt) || 0) <= 2 * 60 * 60 * 1000)
     .sort((a, b) => new Date(b.updatedAt) - new Date(a.updatedAt));
   for (const run of cancelled) {
@@ -2086,7 +2130,22 @@ async function classifyRecentFailures(runs, maxCalls = 4) {
         calls++;
         heldChecked.add(job.id);
         const cls = classifyCancelled(messages, held);
-        if (cls) setClass.run(cls, `held ${Math.round(held / 60)} min by the admission hook; ${messages[0] ?? ''}`.slice(0, 2000), job.id);
+        if (!cls) continue;
+        // Its steps, as GitHub finished them: the row's own were saved while
+        // the job was still held. One call, for a job already blamed on the host.
+        let passed = null;
+        if (calls < maxCalls) {
+          try {
+            passed = workPassedFromSteps((await gh.job(job.repo, job.id))?.steps);
+            calls++;
+          } catch (err) {
+            warn(`fast held steps ${job.repo}#${job.id}:`, err.message);
+          }
+        }
+        const work = passed === true ? 'its work passed' : passed === false ? 'its work did not finish' : null;
+        setHeld.run(cls,
+          [`held ${Math.round(held / 60)} min by the admission hook`, work, messages[0] ?? ''].filter(Boolean).join('; ').slice(0, 2000),
+          held, passed == null ? null : passed ? 1 : 0, job.id);
       } catch (err) {
         warn(`fast held cause ${job.repo}#${job.id}:`, err.message);
       }
@@ -3841,15 +3900,22 @@ const server = http.createServer(async (req, res) => {
     }
   }
 
-  // The lane hooks/job-started.sh should put a job in: { class, p50Ms, n }.
+  // The lane hooks/job-started.sh should put a job in: { class, p50Ms, p90Ms,
+  // n, timeoutS }; timeoutS (the job's timeout-minutes in seconds, or null)
+  // and p90Ms set how long the hook may hold it.
   // Read-only, from this database's own history; cheap and cached.
   if (url.pathname === '/api/job-class') {
     try {
-      return json(res, jobClass.lookup({
+      const cls = jobClass.lookup({
         repo: url.searchParams.get('repo'),
         job: url.searchParams.get('job'),
         shortS: url.searchParams.get('short_s'),
-      }));
+      });
+      let timeoutS = null;
+      try {
+        timeoutS = jobTimeouts.lookup(cls.repo, cls.job, url.searchParams.get('workflow'));
+      } catch (err) { warn('job-class timeout:', err.message); }
+      return json(res, { ...cls, timeoutS });
     } catch (err) {
       if (!err.status) warn('job-class api:', err.message);
       return json(res, { error: err.message }, err.status ?? 500);
