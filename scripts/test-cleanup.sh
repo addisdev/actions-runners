@@ -592,11 +592,17 @@ cat > "$T/sims.json" <<EOF
     {"name": "agent-shots-RL-gone", "udid": "U-SHOTSGONE", "state": "Shutdown", "dataPathSize": 1048576, "dataPath": "$T/sim/OLD/data"},
     {"name": "ci-RL-android iOS 27.0", "udid": "U-OLD", "state": "Shutdown", "dataPathSize": 1048576, "dataPath": "$T/sim/OLD/data"},
     {"name": "ci-RL-web iOS 27.0", "udid": "U-NEW", "state": "Shutdown", "dataPathSize": 1048576, "dataPath": "$T/sim/NEW/data"},
-    {"name": "iPhone 17", "udid": "U-PERSON", "state": "Shutdown", "dataPathSize": 12884901888, "dataPath": "$T/sim/OLD/data"}
+    {"name": "iPhone 17", "udid": "U-PERSON", "state": "Shutdown", "dataPathSize": 12884901888, "dataPath": "$T/sim/OLD/data"},
+    {"name": "duo-RL-ios", "udid": "U-DUOBIG", "state": "Shutdown", "dataPathSize": 5368709120, "dataPath": "$T/sim/NEW/data"},
+    {"name": "duo-RL-android", "udid": "U-DUOOLD", "state": "Shutdown", "dataPathSize": 1048576, "dataPath": "$T/sim/OLD/data"},
+    {"name": "duo-nobody", "udid": "U-DUOX", "state": "Shutdown", "dataPathSize": 5368709120, "dataPath": "$T/sim/OLD/data"}
   ]}}
 EOF
 clean --apply > "$T/out"
 ok "erased an agent-shots device over 3 GB" "$(calls 'simctl erase U-SHOTS$')" "1"
+ok "erased a runner's Duo device over 3 GB, used today" "$(calls 'simctl erase U-DUOBIG$')" "1"
+ok "deleted a runner's Duo device not booted for days" "$(calls 'simctl delete U-DUOOLD$')" "1"
+ok "a Duo name with no runner here is not CI's" "$(calls 'U-DUOX')" "0"
 ok "deleted an agent-shots device whose runner is gone" "$(calls 'simctl delete U-SHOTSGONE')" "1"
 ok "deleted a CI device not booted for days" "$(calls 'simctl delete U-OLD')" "1"
 ok "kept a small CI device used today" "$(calls 'U-NEW')" "0"
@@ -807,8 +813,9 @@ cat > "$T/sims.json" <<EOF
 {"devices": {
   "com.apple.CoreSimulator.SimRuntime.iOS-27-0": [
     $(d "iPhone 17" U-DEF Shutdown DEF),
-    $(d "duo-RL-ios" U-DUO Shutdown DUO),
-    $(d "duo-RL-web" U-DUOBUSY Shutdown DUOBUSY),
+    $(d "duo-someone" U-DUO Shutdown DUO),
+    $(d "hinge-RL-web" U-DUOBUSY Shutdown DUOBUSY),
+    $(d "duo-RL-ios" U-DUOCI Shutdown CI),
     $(d "fleet-explore-ios" U-FLEET Shutdown FLEET),
     $(d "gf-duo-own" U-GF Shutdown GF),
     $(d "iPad (A16)" U-BOOTED Booted BOOTED),
@@ -829,9 +836,10 @@ ok "a dry run erases nothing" "$(calls 'simctl erase')" "0"
 ok "...and says what it would" "$(grep -c '\[dry-run\] xcrun simctl erase U-DEF' "$T/out")" "1"
 FLEET_CLEANUP_SIM_ERASE_MIN_MB=1 clean --apply > "$T/out"
 ok "erased a default device untouched 4 days" "$(calls 'simctl erase U-DEF')" "1"
-ok "erased an idle runner's Duo device" "$(calls 'simctl erase U-DUO$')" "1"
-ok "never deletes one" "$(grep -cE 'simctl delete U-(DEF|DUO)' "$T/calls")" "0"
-ok "kept a building runner's Duo device" "$(calls 'U-DUOBUSY')" "0"
+ok "erased a Duo device no runner here owns" "$(calls 'simctl erase U-DUO$')" "1"
+ok "never deletes one" "$(grep -cE 'simctl delete U-(DEF|DUO)$' "$T/calls")" "0"
+ok "kept a device named for a building runner" "$(calls 'U-DUOBUSY')" "0"
+ok "left a runner's own Duo device to the CI step" "$(calls 'simctl erase U-DUOCI')" "0"
 ok "kept the lab's devices by name" "$(grep -cE 'U-(FLEET|GF)' "$T/calls")" "0"
 ok "kept a booted device" "$(calls 'U-BOOTED')" "0"
 ok "kept one touched 2 days ago" "$(calls 'U-RECENT')" "0"

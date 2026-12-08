@@ -322,8 +322,9 @@ running.
 
 Per-runner steps, skipping only the runners that are building: each runner's
 own `ci-<runner> <platform> <version>` simulator (the kit's ios-ci creates one
-per runner, and recreates it if it is gone) is erased once it is shut down and
-past the size limit, and a `ci-` device whose runner no longer exists is
+per runner, and recreates it if it is gone) and its `duo-<runner>` (the kit's
+Duo lane, when that runner is registered here) is erased once it is shut down
+and past the size limit, and a `ci-` device whose runner no longer exists is
 deleted. Under pressure, idle runners' Playwright browsers in
 `_work/_tool/ms-playwright` are removed; the next job that needs them downloads
 them again.
@@ -344,8 +345,8 @@ building runner's AVD, one an emulator has open or that has a
 `hardware-qemu.ini.lock`, and one written in the last 30 minutes are never
 touched.
 
-Every other simulator (Xcode's default set, a session's own, a per-runner
-`duo-<runner>`), once shut down and untouched for
+Every other simulator (Xcode's default set, a session's own, a `duo-` device
+whose runner is not registered here), once shut down and untouched for
 `FLEET_CLEANUP_DEVICE_IDLE_DAYS`, is erased with `simctl erase`, never deleted,
 unless `FLEET_CLEANUP_DEVICE_KEEP` names it, Load Warden or the Fleet Runner
 registry lists it, a runner named in it is building, or it holds less than
@@ -369,8 +370,8 @@ What it refuses to do:
 - **Nothing host-wide while any runner is building.** Deleting DerivedData out
   from under a live `xcodebuild` produces a failure that looks like a code
   problem and is not reproducible afterwards.
-- **It never touches a simulator outside CI.** Only devices named `ci-…` or
-  `agent-shots-…` are erased or deleted, only while shut down, never one Load
+- **It never touches a simulator outside CI.** Only devices named `ci-…`,
+  `agent-shots-…` or `duo-<runner>` (a runner registered here) are deleted, only while shut down, never one Load
   Warden or the Fleet Runner registry lists (if either does not answer, none
   is), and never runs `simctl shutdown all` or kills `CoreSimulatorService`.
   The default device set (`iPhone 17`, `Apple TV`, …), the lab's `fleet-…`

@@ -21,6 +21,15 @@ version numbers (`v0.1.0`, `v0.1.1`, etc.).
 
 ### Fixed
 
+- **cleanup.sh bounds the kit's per-runner Duo simulators like CI's own.** A
+  `duo-<runner>` device (the launch kit's Duo lane keeps one per runner) whose
+  runner is registered here is now one of CI's: erased past
+  `FLEET_CLEANUP_SIM_MAX_GB` while its runner is idle, deleted once untouched
+  `FLEET_CLEANUP_SIM_STALE_HOURS`. Before, it counted as anyone's device and
+  was erased only after 3 idle days, which a device CI uses daily never
+  reaches: on ultra (2026-12-07) 15 of them held 87 GB, one 19 GB, while the
+  admission floor held jobs. A `duo-` name with no runner here keeps the old
+  rule.
 - **Admission: a hold no longer eats a job's `timeout-minutes`, and cockpit
   calls the cancels it still causes the host's.** On forge 2026-12-07 agents'
   `kit-library` waited 25.5 min at "Set up runner" for a heavy slot, passed
