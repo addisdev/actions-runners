@@ -479,9 +479,13 @@ for exe in launchd_sim xcodebuild Jerv; do
   chmod +x "$T/sim/$exe"
 done
 bg() { ( "$@" >/dev/null 2>&1 & ); }
-for u in U-STRAY U-USED U-APP; do
+for u in U-STRAY U-USED U-APP U-KEEP U-OLDKEEP; do
   bg "$T/sim/launchd_sim" "$D/$u/data/var/run/launchd_bootstrap.plist"
 done
+# A person signing in by hand marks the device; a mark two days old has lapsed.
+mkdir -p "$T/home/.fleet/sim-keep"
+touch "$T/home/.fleet/sim-keep/U-KEEP"
+touch -t "$(date -v-2d +%Y%m%d%H%M 2>/dev/null || date -d "-2 days" +%Y%m%d%H%M)" "$T/home/.fleet/sim-keep/U-OLDKEEP"
 bg "$T/sim/xcodebuild" test -destination "id=U-USED"
 bg "$T/sim/Jerv" "$D/U-APP/data/Containers/Bundle/Application/A/Jerv.app"
 sleep 1
@@ -505,6 +509,9 @@ ok "shut down the simulator nothing uses" "$(calls 'simctl shutdown U-STRAY')" "
 ok "an app inside a device does not keep it" "$(calls 'simctl shutdown U-APP')" "1"
 ok "kept the one xcodebuild is testing on" "$(calls 'U-USED')" "0"
 ok "and said so" "$(grep -c 'U-USED .*in use, kept' "$T/out")" "1"
+ok "kept the one with a keep mark" "$(calls 'simctl shutdown U-KEEP')" "0"
+ok "and said why" "$(grep -c 'U-KEEP .*keep mark, kept' "$T/out")" "1"
+ok "a lapsed keep mark keeps nothing" "$(calls 'simctl shutdown U-OLDKEEP')" "1"
 ok "never erased or deleted one" "$(grep -cE 'simctl (erase|delete) U-(STRAY|APP)' "$T/calls")" "0"
 pkill -f -- "$T/" 2>/dev/null
 
