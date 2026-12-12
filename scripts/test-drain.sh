@@ -261,6 +261,59 @@ else
 fi
 
 echo
+echo "stop-idle-runner.sh — a job the listener accepted but has not started"
+# The listener takes a job a second or two before its worker exists. A fake
+# listener plus the runner's own log lines stand in for that moment
+# (homelake-3 on ultra, 2026-12-12 15:45:53Z).
+stamp() { date -u -v"-${1}S" '+%Y-%m-%d %H:%M:%SZ'; }
+make_listener() {
+  make_runner "$1" "testowner/$1" "host-$1"
+  mkdir -p "$TMP/$1/_diag"
+  ( exec -a "$TMP/$1/bin/Runner.Listener run --startuptype service" sleep 60 ) &
+  LISTENER_PID=$!
+  sleep 0.5
+}
+DLOG=_diag/Runner_20261212-153316-utc.log
+proc_state() { ps -o state= -p "$1" | cut -c1; }
+end_listener() { kill "$LISTENER_PID" 2>/dev/null; wait "$LISTENER_PID" 2>/dev/null; }
+
+make_listener l-ack
+{
+  echo "[$(stamp 9) INFO JobDispatcher] finish job request for job aaa with result: Succeeded"
+  echo "[$(stamp 1) INFO BrokerMessageListener] Acknowledging runner request 'bbb'."
+} > "$TMP/l-ack/$DLOG"
+FLEET_ROOT="$TMP" "$ROOT/scripts/drain-runner.sh" l-ack --drain --by=tiers >/dev/null 2>&1
+check "an acknowledged job is not killed" "$(svc_log l-ack)" ""
+check "the runner is draining" "$(head -1 "$TMP/l-ack/.drain")" "draining"
+check "owned by who drained it" "$(sed -n 's/^by=//p' "$TMP/l-ack/.drain")" "tiers"
+check "with the flag for the completion hook" "$([ -f "$TMP/l-ack/.drain-stop" ] && echo yes || echo no)" "yes"
+check "and the listener is not left frozen" "$([ "$(proc_state "$LISTENER_PID")" = T ] && echo frozen || echo running)" "running"
+timeout 20 "$ROOT/scripts/drain-stop-when-idle.sh" "$TMP/l-ack" 3 >/dev/null 2>&1
+check "drain-stop-when-idle waits for it too" "$(svc_log l-ack)" ""
+end_listener
+
+make_listener l-recv
+echo "[$(stamp 1) INFO JobDispatcher] Job request 0 for plan ccc job ddd received." > "$TMP/l-recv/$DLOG"
+FLEET_ROOT="$TMP" "$ROOT/scripts/drain-runner.sh" l-recv --drain >/dev/null 2>&1
+check "a received job is not killed" "$(svc_log l-recv)" ""
+end_listener
+
+make_listener l-idle
+echo "[$(stamp 5) INFO JobDispatcher] finish job request for job aaa with result: Succeeded" > "$TMP/l-idle/$DLOG"
+FLEET_ROOT="$TMP" "$ROOT/scripts/drain-runner.sh" l-idle --drain >/dev/null 2>&1
+check "a listener whose last job finished is stopped" "$(svc_log l-idle)" "stop,"
+check "marked drained" "$(head -1 "$TMP/l-idle/.drain")" "drained"
+check "with no flag left" "$([ -f "$TMP/l-idle/.drain-stop" ] && echo yes || echo no)" "no"
+check "and is thawed so it can exit" "$([ "$(proc_state "$LISTENER_PID")" = T ] && echo frozen || echo running)" "running"
+end_listener
+
+make_listener l-old
+echo "[$(stamp 900) INFO BrokerMessageListener] Acknowledging runner request 'eee'." > "$TMP/l-old/$DLOG"
+FLEET_ROOT="$TMP" "$ROOT/scripts/drain-runner.sh" l-old --drain >/dev/null 2>&1
+check "a job acknowledged long ago that never started does not block a drain" "$(svc_log l-old)" "stop,"
+end_listener
+
+echo
 echo "host-drain.sh --off / --on — the whole host"
 HOST_TMP="$(mktemp -d)"
 make_host_runner() {

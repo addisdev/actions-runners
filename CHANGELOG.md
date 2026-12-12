@@ -21,6 +21,15 @@ version numbers (`v0.1.0`, `v0.1.1`, etc.).
 
 ### Fixed
 
+- **A drain no longer kills a job the runner has just accepted.** Both drain
+  paths looked for `Runner.Worker` and stopped the service if there was none,
+  but the listener accepts a job a second or two before it starts a worker, and
+  with a backlog the next job arrives as the last one ends. GitHub then failed
+  the job ten minutes later as "lost communication with the server": three
+  HomeLake jobs in an hour on 2026-12-12, while ultra's disk crossed its floor.
+  `scripts/stop-idle-runner.sh` freezes the listener, reads its log for a job in
+  hand, and stops it only if there is none.
+
 - **A simulator a person is using has a keep mark, and nothing shuts it down.**
   On ultra 2026-12-07 the stray pass shut down an iPhone Duo that had waited
   6 h on its sign-in screen for the owner's hand sign-in: it spared devices
