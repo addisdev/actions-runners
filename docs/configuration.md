@@ -363,6 +363,8 @@ judge the host by the limits the hooks actually enforce. After changing any of t
 | `FLEET_ADMIT_LIGHT_PATTERNS` | (none) | The same, always light. An exact entry (`repo:job` or `owner/repo:job`) beats a heavy wildcard. |
 | `FLEET_ADMIT_SHORT_JOB_S` | `90` | A job the patterns do not name is light when its recent median run (`/api/job-class`) is under this many seconds, with at least 5 runs; otherwise heavy. |
 | `FLEET_ADMIT_CLASS_CACHE_S` | `300` | How long the hook reuses the daemon's answer for one repo and job. |
+| `FLEET_ADMIT_CLASS_STALE_S` | `604800` | When the daemon does not answer, a cached answer up to this old stands in (`lane_source: "stale"`). |
+| `FLEET_ADMIT_CLASS_RETRY_S` | `30` | After an unanswered call the hook waits this long before asking again; a held job with no answer asks again at this interval. |
 | `FLEET_ADMIT_CLASS_URL` | `/api/job-class` beside `FLEET_ADMIT_STATUS_URL` | Where the hook asks a job's class. Empty, or an empty `FLEET_ADMIT_STATUS_URL`, skips it: unnamed jobs are then heavy. |
 
 ### Priority lane variables
