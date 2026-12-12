@@ -100,6 +100,9 @@ if [ -n "$BY" ] && [ "$MODE" != show ] && [ -f "$DRAIN_FILE" ]; then
   fi
 fi
 
+# shellcheck source=scripts/stop-idle-runner.sh
+. "$HERE/stop-idle-runner.sh"
+
 # ---- show -------------------------------------------------------------------
 if [ "$MODE" = show ]; then
   if [ -f "$DRAIN_FILE" ]; then
@@ -127,26 +130,20 @@ if [ "$MODE" = resume ]; then
 fi
 
 # ---- drain or stop ----------------------------------------------------------
-BUSY=0
-# -a: macOS pgrep skips its own ancestors otherwise, so run from inside a job
-# it would miss that job's worker (see drain-stop-when-idle.sh).
-if pgrep -a -f "$DIR/bin(\.[^/]+)?/Runner\.Worker" >/dev/null 2>&1; then
-  BUSY=1
-fi
-
 if [ "$MODE" = drain ]; then
-  if [ "$BUSY" = 1 ]; then
-    # Write the marker now so the dashboard reports "draining" immediately.
-    # Write the stop-flag so the completion hook calls svc.sh stop after the job.
-    write_marker draining
-    touch "$DRAIN_STOP_FILE"
+  # Write the marker and the stop flag first: if the runner turns out to hold a
+  # job, even one it accepted a moment ago, the completion hook must find them.
+  write_marker draining
+  touch "$DRAIN_STOP_FILE"
+  if stop_idle_runner "$DIR"; then
+    rm -f "$DRAIN_STOP_FILE"
+    write_marker drained
+    echo "==> service stopped"
+    echo "done: $NAME is drained"
+  else
     echo "$NAME is busy — marked as draining"
     echo "The service will stop automatically after the current job completes."
     echo "(Requires ACTIONS_RUNNER_HOOK_JOB_COMPLETED to be configured — see register.sh)"
-  else
-    write_marker drained
-    cd "$DIR" && ./svc.sh stop >/dev/null 2>&1 && echo "==> service stopped"
-    echo "done: $NAME is drained"
   fi
 elif [ "$MODE" = stop ]; then
   write_marker drained

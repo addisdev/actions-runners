@@ -46,6 +46,9 @@
 # see it was not carried out.
 set -uo pipefail
 
+# shellcheck source=scripts/stop-idle-runner.sh
+. "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/stop-idle-runner.sh"
+
 DIR="${1:?usage: drain-stop-when-idle.sh <runner-dir> [timeout-seconds]}"
 TIMEOUT="${2:-3600}"
 
@@ -60,14 +63,20 @@ TIMEOUT="${2:-3600}"
 # report a result, so this adds no meaningful delay.
 WAITED=0
 while [ "$WAITED" -lt "$TIMEOUT" ]; do
-  if ! pgrep -a -f "$DIR/bin(\.[^/]+)?/Runner\.Worker" >/dev/null 2>&1; then
+  if ! runner_has_worker "$DIR"; then
     # Re-checked after the wait for the same reason it was checked before it:
     # a resume during the wait must win.
     [ -f "$DIR/.drain-stop" ] || exit 0
 
-    cd "$DIR" || exit 0
     trap '' TERM INT HUP
-    ./svc.sh stop >/dev/null 2>&1
+    # No worker, but with jobs queued the listener may already hold the next
+    # one. Then this runner is busy again: keep waiting for that job.
+    if ! stop_idle_runner "$DIR"; then
+      trap - TERM INT HUP
+      sleep 2
+      WAITED=$((WAITED + 2))
+      continue
+    fi
     rm -f "$DIR/.drain-stop"
     # The marker moves from draining to drained, which is what the dashboard
     # reads to stop showing this as an operation still in progress. Its by=
