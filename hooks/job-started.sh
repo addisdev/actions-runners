@@ -200,12 +200,12 @@ LOGGED_HOLD=""
 admit_resolve_wait_owner
 admit_resolve_worker_log || true
 # What the job had used of its timeout-minutes before this hook ran ("Set up
-# job", the hooks above), which the budget leaves out. Capped: a worker
-# older than that is not this job's.
+# job", the hooks above), which the budget leaves out. A worker older than
+# FLEET_ADMIT_JOB_AGE_MAX_S is not taken for this job's.
 ADMIT_JOB_AGE_S=0
-if [ "$ADMIT_WAIT_OWNER_KIND" = worker ]; then
+if [ "$ADMIT_WAIT_OWNER_KIND" = worker ] && [ "$ADMIT_JOB_AGE_MAX" -gt 0 ]; then
   ADMIT_JOB_AGE_S="$(admit_job_age "$ADMIT_WAIT_OWNER_PID")"
-  [ "$ADMIT_JOB_AGE_S" -le 900 ] 2>/dev/null || ADMIT_JOB_AGE_S=0
+  [ "$ADMIT_JOB_AGE_S" -le "$ADMIT_JOB_AGE_MAX" ] 2>/dev/null || ADMIT_JOB_AGE_S=0
 fi
 while :; do
   WAITED=$(($(admit_now) - ADMIT_WAIT_START))

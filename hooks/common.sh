@@ -221,6 +221,11 @@ ADMIT_CLASS_STALE="$(admit_int "${FLEET_ADMIT_CLASS_STALE_S:-}" 604800)"
 # How often a held job asks again while it has no answer at all.
 ADMIT_CLASS_RETRY="$(admit_int "${FLEET_ADMIT_CLASS_RETRY_S:-}" 30)"
 [ "$ADMIT_CLASS_RETRY" -lt 1 ] && ADMIT_CLASS_RETRY=1
+# The budget leaves out what the job used before the hook ran, its
+# Runner.Worker's age (admit_job_age). A worker older than this is not taken
+# for the job's own: 0 turns it off.
+# shellcheck disable=SC2034  # used by job-started.sh after this file is sourced
+ADMIT_JOB_AGE_MAX="$(admit_int "${FLEET_ADMIT_JOB_AGE_MAX_S:-}" 600)"
 # Where the job's class is asked, next to /api/run-status by default: an empty
 # FLEET_ADMIT_STATUS_URL (a host whose daemon is elsewhere) skips this too.
 if [ -n "${FLEET_ADMIT_CLASS_URL+x}" ]; then

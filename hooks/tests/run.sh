@@ -4,6 +4,10 @@
 set -uo pipefail
 
 HOOKS="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+# CI runs this suite inside a real job: its workflow ref would change the
+# job-class cache key the cases write, and its own Runner.Worker would be
+# taken for each fake job's (FLEET_ADMIT_JOB_AGE_MAX_S is 0 below for that).
+unset GITHUB_WORKFLOW_REF
 BASE="${TMPDIR:-/tmp}/admit-test"
 ROOT=""
 LOG=""
@@ -43,6 +47,9 @@ setup() {
     # Off unless a case is about it: on a fresh root every job would first wait
     # 2 s for a swap-in baseline (admit_swap_prime).
     echo "FLEET_ADMIT_HEAVY_MAX_SWAPINS_PER_S=0"
+    # A real Runner.Worker above the suite (CI) is not the fake job's: its age
+    # would come off every budget. The case about the age turns it on.
+    echo "FLEET_ADMIT_JOB_AGE_MAX_S=0"
   } > "$ROOT/fleet.env"
   echo in_progress > "$RUN_STATUS"
   cat > "$BIN/gh" <<'EOF'
@@ -1918,6 +1925,7 @@ end_jobs
 
 echo "== budget: time the job used before the hook counts against it =="
 budget_setup 9 3000
+echo "FLEET_ADMIT_JOB_AGE_MAX_S=600" >> "$ROOT/fleet.env"
 LIVE=$(fake_slot h-busy)
 # A stand-in Runner.Worker that spends 2 s before it runs the hook, as "Set
 # up job" does.

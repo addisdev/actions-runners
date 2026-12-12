@@ -345,6 +345,7 @@ judge the host by the limits the hooks actually enforce. After changing any of t
 | `FLEET_ADMIT_BUDGET_SLACK_S` | `120` | Kept back from the budget for checkout, post steps and "Complete job". |
 | `FLEET_ADMIT_BUDGET_OVER_MAX` | `2` | At most this many jobs running past the limits on their budget at once. |
 | `FLEET_ADMIT_BUDGET_MIN_S` | `60` | A budget under this is none: the job's runs fill its timeout. |
+| `FLEET_ADMIT_JOB_AGE_MAX_S` | `600` | The budget leaves out the job's `Runner.Worker` age when the hook starts; a worker older than this is not taken for the job's own. `0` turns it off. |
 | `FLEET_ADMIT_CANCEL_POLL_S` | `30` | How often a held hook checks whether GitHub has completed or cancelled its run. |
 | `FLEET_ADMIT_STATUS_URL` | `http://127.0.0.1:${FLEET_PORT:-7878}/api/run-status` | Where a held hook asks for its run's status before trying `gh` and `curl`. Jobs run without the keychain, so the daemon's token is the one that works. Empty skips the daemon. |
 | `FLEET_ADMIT_MIN_FREE_DISK_GB` | `40` | Refuse job (then admit after max wait) below this much usable disk: plain free plus what macOS can purge, as macOS reports it for important use. |
