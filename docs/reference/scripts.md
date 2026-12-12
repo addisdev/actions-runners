@@ -36,6 +36,7 @@ without `--repair` — have no `--apply` because there is nothing to guard.
 | `scripts/restart-runner.sh` | Restart one runner service by directory name | no |
 | `scripts/host-drain.sh` | Switch a host off or on (`--off`/`--on`: every runner stops taking jobs, busy ones finish first), or pause new-runner placement (`--drain`/`--resume`) | no — reversible |
 | `scripts/drain-stop-when-idle.sh` | Stop a drained runner once its job ends | internal; called by the completion hook |
+| `scripts/stop-idle-runner.sh` | Stop a runner's service only if it holds no job, one it just accepted included | internal; sourced by the two drain scripts |
 | `scripts/ephemeral-runner.sh` | One job in a fresh directory, then delete it | **yes** |
 | `scripts/reap-ephemeral.sh` | Remove ephemeral directories a crash left behind | **yes** |
 | `scripts/install-hooks.sh` | Point every runner at the job hooks | **yes** |
@@ -703,6 +704,19 @@ enough heartbeats, because GitHub has no temporary-disable API. And draining a
 without the hook the intent is recorded and the dashboard shows it, but the
 service is not stopped until someone drains the runner again while it is idle.
 See [Operations](../operations.md#draining-a-runner-for-maintenance).
+
+### `scripts/stop-idle-runner.sh`
+
+The stop both drain scripts use. Sourced, not run.
+Source: [`scripts/stop-idle-runner.sh`](https://github.com/addisdev/actions-runners/blob/main/scripts/stop-idle-runner.sh).
+
+A runner with no `Runner.Worker` is not always idle: the listener accepts a job
+a second or two before it starts the worker. Stopping it then loses the job,
+and GitHub fails it ten minutes later as "lost communication with the server".
+So the listener is frozen (`SIGSTOP`), its newest `_diag/Runner_*.log` is read
+for a job accepted in the last two minutes and not finished, and the service is
+stopped only if there is none. Otherwise the runner keeps its `.drain-stop` flag
+and stops after that job. The listener is let go again in every case.
 
 ### `scripts/drain-stop-when-idle.sh`
 

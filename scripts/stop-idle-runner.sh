@@ -26,7 +26,7 @@
 
 # The seconds an accepted job may take to show a worker. Past this the log line
 # is about a job that died or was never acquired, not one about to start.
-: "${FLEET_ACCEPTED_JOB_S:=120}"
+ACCEPTED_JOB_S=120
 
 runner_has_worker() {
   # -a: macOS pgrep skips its own ancestors otherwise (drain-stop-when-idle.sh).
@@ -48,7 +48,7 @@ runner_accepted_job() {
   at="$(printf '%s\n' "$last" | sed -nE 's/^\[([0-9-]+ [0-9:]+)Z .*/\1/p')"
   at="$(date -j -u -f '%Y-%m-%d %H:%M:%S' "$at" +%s 2>/dev/null)" || return 1
   now="$(date -u +%s)"
-  [ $((now - at)) -lt "$FLEET_ACCEPTED_JOB_S" ]
+  [ $((now - at)) -lt "$ACCEPTED_JOB_S" ]
 }
 
 stop_idle_runner() {
