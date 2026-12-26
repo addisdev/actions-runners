@@ -44,6 +44,7 @@
 # whatever notes happened to be left in this directory.
 !LICENSE
 !CONTRIBUTING.md
+!CLAUDE.md
 !SECURITY.md
 !CODE_OF_CONDUCT.md
 !SUPPORT.md
