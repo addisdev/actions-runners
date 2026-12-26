@@ -1552,6 +1552,15 @@ it would be readable by any local user via `defaults read`.
 
 See [Federation](../federation.md) for the full multi-host setup guide.
 
+### `dashboard/hook-door.mjs`
+
+Takes GitHub's signed events for the dashboard, so the fast loop asks GitHub only what they do not say. It listens on `127.0.0.1:7879` behind a public address you set up, answers one path, checks the signature and hands the event to the dashboard. Every minute it calls its own public address; when that fails for 3 minutes the dashboard polls as before.
+
+- **Install as:** `dashboard/fleetctl.sh install`, which adds its LaunchAgent while `FLEET_HOOK_URL` and `FLEET_HOOK_SECRET_FILE` are set. See [GitHub App](../github-app.md#events-instead-of-polling).
+- **Tests:** `dashboard/test/hook-feed.test.js`
+
+Source: [`dashboard/hook-door.mjs`](https://github.com/addisdev/actions-runners/blob/main/dashboard/hook-door.mjs).
+
 ### `dashboard/host-token.mjs`
 
 Generates or rotates a host-scoped fleet-agent token and prints the plaintext
@@ -1653,6 +1662,28 @@ Source: [`dashboard/scripts/make-glance-fixtures.mjs`](https://github.com/addisd
 
 ```bash
 node dashboard/scripts/make-glance-fixtures.mjs
+```
+
+### `dashboard/scripts/github-app-setup.mjs`
+
+Makes the GitHub App the dashboard can read GitHub as, so its calls come out of the App's allowance and not the login's. It serves one page on `127.0.0.1:8899` with GitHub's form filled in; you press **Create GitHub App** and **Install**. It writes the private key and the webhook secret to `~/.config/fleet/github-app` (mode 600, never over an existing key), prints neither, and ends with the two lines for `fleet.env`.
+
+- **Install as:** run by hand on the coordinator, once. See [GitHub App](../github-app.md).
+- **Tests:** `dashboard/test/app-token.test.js`
+
+Source: [`dashboard/scripts/github-app-setup.mjs`](https://github.com/addisdev/actions-runners/blob/main/dashboard/scripts/github-app-setup.mjs).
+
+```bash
+node dashboard/scripts/github-app-setup.mjs --name "My CI dashboard" --hook-url https://hooks.example.com/github
+```
+
+### `dashboard/scripts/rehearse-growth.mjs`
+
+Says what the dashboard will cost in GitHub calls with more repositories or more CI, polling and with events. It plays one hour with the real client against a pretend GitHub, loses 1% of the events on the way, and sends nothing. It exits non-zero when the larger size, with events, passes half of an App's hourly limit or ends the hour with a wrong list of running jobs.
+Source: [`dashboard/scripts/rehearse-growth.mjs`](https://github.com/addisdev/actions-runners/blob/main/dashboard/scripts/rehearse-growth.mjs).
+
+```bash
+node dashboard/scripts/rehearse-growth.mjs --repos 60 --jobs 600 --times 4
 ```
 
 ### `dashboard/scripts/make-skill.mjs`

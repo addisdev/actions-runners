@@ -454,3 +454,28 @@ describe('GitHub ETag cache across a restart', () => {
   });
 });
 
+describe('a renamed repository', () => {
+  const reset = Math.floor(Date.now() / 1000) + 1800;
+  async function withRename(fn, { location = (u) => u.replace('/repos/o/old', '/repositories/77'), status = 301 } = {}) {
+    const real = globalThis.fetch; const asked = []; let used = 0; const logs = [];
+    globalThis.fetch = async (url, { headers }) => {
+      const u = String(url); asked.push({ u: u.replace('https://api.github.com', ''), auth: headers.Authorization });
+      const old = u.includes('/repos/o/old'); const same = !old && headers['If-None-Match'] === '"e"'; if (!same) used++;
+      const h = { 'x-ratelimit-limit': '5000', 'x-ratelimit-remaining': `${5000 - used}`, 'x-ratelimit-reset': `${reset}`, ...(old ? { location: location(u) } : { etag: '"e"' }) };
+      return new Response(old || same ? null : '{"workflow_runs":[]}', { status: old ? status : same ? 304 : 200, headers: h });
+    };
+    try { const gh = new GitHub({ log: (m) => logs.push(m) }); gh.token = 't'; await fn({ gh, asked, logs, used: () => used }); } finally { globalThis.fetch = real; }
+  }
+  test('its redirect is paid for once and counted, and unchanged answers are free again', () => withRename(async ({ gh, asked, logs, used }) => {
+    for (let i = 0; i < 5; i++) await gh.get('repos/o/old/actions/runs?per_page=12');
+    assert.deepEqual(asked.map((a) => a.u), ['/repos/o/old/actions/runs?per_page=12', ...Array(5).fill('/repositories/77/actions/runs?per_page=12')]);
+    assert.equal(used(), 2); assert.equal(gh.window.spent, 2, 'none of it is taken for somebody else\'s'); assert.equal(gh.usage.hour.spent, 2); assert.equal(gh.usage.hour.free, 4);
+    await gh.get('repos/O/Old/pulls'); assert.equal(asked.at(-1).u, '/repositories/77/pulls', 'every question about it, in any case'); assert.equal(logs.length, 1);
+  }));
+  test('the old name is tried again in time', () => withRename(async ({ gh, asked }) => {
+    await gh.get('repos/o/old/pulls'); gh.moved.get('o/old').until = 0; await gh.get('repos/o/old/pulls'); assert.equal(asked.filter((a) => a.u.startsWith('/repos/')).length, 2);
+  }));
+  test('a redirect to another site gets no login, and is not remembered', () => withRename(async ({ gh, asked }) => {
+    await gh.get('repos/o/old/logs'); assert.equal(asked[1].u, 'https://files.example.com/x'); assert.equal(asked[1].auth, undefined); assert.equal(gh.moved.size, 0);
+  }, { location: () => 'https://files.example.com/x', status: 302 }));
+});

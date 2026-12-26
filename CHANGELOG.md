@@ -18,15 +18,41 @@ version numbers (`v0.1.0`, `v0.1.1`, etc.).
   that long jobs do not ask for. The light lane's cap, the night rule and an
   operator's drain apply to it as to any runner. With no such runner registered,
   nothing changes.
+- **The dashboard can have a GitHub allowance of its own.** Set up a GitHub App
+  (`dashboard/scripts/github-app-setup.mjs`, two presses) and the daemon reads
+  GitHub as the App: 5,000 calls an hour plus 50 for each repository past 20, and
+  none of the login's. Billing stays on the login, and the login stands in when
+  the App has no permission, is not installed on a repository, is suspended or
+  its key fails. A token is new every hour, and
+  GitHub's ETags change with it; the daemon works out the new ones, so unchanged
+  answers stay free. Off until `FLEET_GITHUB_APP_ID` is set. See
+  `docs/github-app.md`.
+- **GitHub's events can replace most of the polling.** With a GitHub App and a
+  public address for its webhook (`FLEET_HOOK_URL`), a small separate process
+  takes the signed run and job events and the fast loop asks GitHub only what
+  they do not say. Every repository is still asked in full every 5 to 10 minutes,
+  and each answer is checked against the events: when the address stops working,
+  or changes show up that no event told of, the loop polls as before. In a
+  simulated hour of 56 repositories and 600 jobs this is 751 counted calls
+  instead of 2,971; at four times that size, 2,959 instead of 11,648
+  (`dashboard/scripts/rehearse-growth.mjs`).
 
 ### Fixed
 
+- **A short wait no longer cuts a long one short.** When GitHub says to wait 40
+  minutes and another answer, already on its way, says one minute, the daemon now
+  keeps the longer wait.
 - **One request can no longer stop the daemon.** A caller that hung up half way
   through a request body, or that asked for `//`, ended the whole process, on the
   dashboard's port and on the public listener (`FLEET_PUBLIC_PORT`) alike, and
   without a token. An agent host going to sleep during its heartbeat was enough.
   Such a request is now dropped or answered 400, and any other mistake in a
   handler is a logged 500.
+- **A renamed repository no longer costs a call for every unchanged answer.** Its
+  runner folders keep the old name, GitHub answers that with a redirect, and a
+  redirect is never free. The daemon followed it without counting it: about 400
+  calls an hour for one repository, shown as spent by others on the login. It now
+  takes the redirect once, counts it, and asks at the new address for six hours.
 - **A run GitHub will never start no longer heads the queue.** A run can be left
   "queued" on GitHub with no jobs at all, and cancel, force-cancel and delete are
   then all refused. Five made on 2026-12-07 were still there 18 days later: the

@@ -16,6 +16,7 @@ import { mkdtempSync, mkdirSync, writeFileSync } from 'node:fs';
 import { rmSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import { createHostToken } from '../lib/host-auth.js';
+import { sign } from '../lib/hook-feed.js';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const FLEETD = join(HERE, '..', 'fleetd.js');
@@ -1233,4 +1234,40 @@ describe('a request can not stop the daemon', () => {
     await new Promise((r) => { setTimeout(r, 200); });
     assert.equal(await status(d.port, '/api/state'), 200, 'still up'); assert.equal(await status(publicPort, '/.well-known/oauth-authorization-server'), 200);
   });
+});
+
+// ---------------------------------------------------------------------------
+// GitHub's events (hook-door.mjs hands them on)
+// ---------------------------------------------------------------------------
+test('POST /api/github-event does not exist without a secret', async () => {
+  assert.equal((await fetch(url('/api/github-event'), { method: 'POST', body: '{}' })).status, 404);
+});
+
+test('POST /api/github-event takes signed events once, and a fresh beat turns events on', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'fleet-hook-'));
+  const file = join(dir, 'secret');
+  writeFileSync(file, 'a-secret-only-for-this-test\n', { mode: 0o600 });
+  const d = await startDaemon({ FLEET_HOOK_SECRET_FILE: file });
+  const send = async (event, payload, { secret = 'a-secret-only-for-this-test', id = 'delivery-1' } = {}) => {
+    const body = JSON.stringify(payload);
+    const r = await fetch(`http://127.0.0.1:${d.port}/api/github-event`, {
+      method: 'POST', body,
+      headers: { 'x-github-event': event, 'x-github-delivery': id, 'x-hub-signature-256': sign(secret, body) },
+    });
+    return [r.status, (await r.json()).result];
+  };
+  const run = { repository: { full_name: 'o/r' }, workflow_run: { id: 5, status: 'queued', run_attempt: 1 } };
+  try {
+    assert.deepEqual(await send('workflow_run', run, { secret: 'not-the-right-secret' }), [401, undefined]);
+    assert.deepEqual(await send('workflow_run', run), [202, 'applied']);
+    assert.deepEqual(await send('workflow_run', run), [202, 'repeat']);
+    assert.deepEqual(await send('workflow_run', run, { id: 'another-delivery' }), [202, 'repeat'], 'the id is not signed, so it does not make a copy new');
+    assert.deepEqual(await send('push', { repository: { full_name: 'o/r' } }, { id: 'delivery-2' }), [202, 'ignored']);
+    assert.deepEqual(await send('door-beat', { id: 'x', at: Date.now() - 120_000 }), [400, undefined]);
+    assert.deepEqual(await send('door-beat', run), [400, undefined], 'an event of GitHub\'s is no beat');
+    assert.deepEqual(await send('door-beat', { id: 'x', at: Date.now() }), [200, 'beat']);
+  } finally {
+    d.kill();
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

@@ -162,6 +162,13 @@ that `fleetctl.sh install` writes. To change after install:
 | `FLEET_FAST_MS` | `15000` | Fast-loop interval while busy, ms. Each busy poll spends about two counted calls per repo from the login's shared 5,000 an hour; ultra runs `45000`. Carried into the plist from `fleet.env` by `fleetctl.sh install`. | No |
 | `FLEET_IDLE_MS` | `45000` | Fast-loop interval at rest, ms. Carried into the plist from `fleet.env` by `fleetctl.sh install`. | No |
 | `FLEET_GITHUB_SHARE` | `0.5` | The share of the login's hourly GitHub allowance (5,000 calls) the daemon keeps to. Every session, agent and hook on the login spends the same allowance; past this share of it in GitHub's current window the fast loop slows to 30, 60 or 120 s. GitHub keeps more than one allowance per login (Actions calls in one, pulls and labels in another), each with its own reset, and each is paced on its own: `collector.apiWindows` lists them with what this daemon (`spent`) and the rest of the login (`others`) used, `collector.apiWindow` is the tightest, and the log gets a line when one closes. `0` or `1` turns it off. Carried into the plist from `fleet.env` by `fleetctl.sh install`. | No |
+| `FLEET_GITHUB_APP_ID` | (empty) | The id of a GitHub App to read GitHub as, so the daemon spends the App's allowance and not the login's. Needs `FLEET_GITHUB_APP_KEY_FILE`; empty means the login, as before. See [GitHub App](github-app.md). Carried into the plist from `fleet.env` by `fleetctl.sh install`. | No |
+| `FLEET_GITHUB_APP_KEY_FILE` | (empty) | The App's private key, a file only this user can read (`chmod 600`; anything looser is refused). | No |
+| `FLEET_GITHUB_APP_INSTALLATION_ID` | (empty) | Which installation, when the App has more than one. | No |
+| `FLEET_GITHUB_APP_SHARE` | `0.8` | `FLEET_GITHUB_SHARE`, for the App's allowance. | No |
+| `FLEET_HOOK_URL` | (empty) | The public https address GitHub sends the App's events to. With it and `FLEET_HOOK_SECRET_FILE` set, `fleetctl.sh install` also starts the door (`hook-door.mjs`), and the fast loop asks GitHub only what the events did not say. Empty means polling. See [GitHub App](github-app.md#events-instead-of-polling). | No |
+| `FLEET_HOOK_SECRET_FILE` | (empty) | The App's webhook secret, a file only this user can read. Every event is checked against it, by the door and again by the daemon. | No |
+| `FLEET_HOOK_PORT` | `7879` | The loopback port the door listens on; the tunnel's target. | No |
 | `FLEET_SLOW_MS` | `900000` (15 min) | Slow-loop interval, ms. | No |
 | `FLEET_ALERTS` | `1` | Set to `0` to disable the alerts system. | No |
 | `FLEET_ALERT_CONFIG` | `dashboard/alerts.config.json` | Alert configuration file. | No |

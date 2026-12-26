@@ -15,6 +15,7 @@
 //    that comes back 304 does not count against the 5000/hr limit, so the ETag
 //    cache is what makes a 15-second cadence affordable at all. Without it the
 //    idle fleet alone would burn most of the hourly budget doing nothing.
+import { createHash } from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 
@@ -176,7 +177,7 @@ export function endpointClass(path) {
   if (/\/check-runs\/\d+\/annotations/.test(p)) return 'annotations';
   if (/\/(check-runs|status)(\?|$)|\/pulls\/|\/git\/ref\/|\/commits\//.test(p)) return 'checks';
   if (/\/actions\/workflows|\/contents\//.test(p)) return 'workflows';
-  if (/^user\/repos/.test(p)) return 'roster';
+  if (/^(user|installation)\/repos/.test(p)) return 'roster';
   if (/billing/.test(p)) return 'billing';
   return 'other';
 }
@@ -190,6 +191,42 @@ export function endpointClass(path) {
 // length" since 12-10), and held fleetd at a 2.8 GB footprint under memory
 // pressure, its garbage collector alone 7.6 s of every busy five minutes.
 export const ETAG_CACHE_MAX = 3000;
+
+// Two identities, two allowances (lib/app-token.js): `app` when a GitHub App is
+// set up, `login` for the person whose `gh` this is. Billing belongs to a person
+// and an App cannot read it, so those few calls a day stay on the login.
+const LOGIN_ONLY = /(^|\/)settings\/billing\//;
+// How long the login stands in after the App itself failed (no token, a refused
+// one, a suspended installation), and after it was refused one repository or one
+// kind of call there.
+const APP_RETRY_MS = 5 * 60_000;
+const APP_REFUSED_MS = 60 * 60_000;
+const APP_SUSPENDED = /installation has been suspended/i;
+
+/** One kind of call: method and path without the repository, ids or query. */
+const callKind = (method, path) => `${method} ${String(path).replace(/^https:\/\/api\.github\.com\//, '').replace(/^\//, '')
+  .split('?')[0].replace(/^repos\/[^/]+\/[^/]+/, 'repos/:repo').replace(/\/\d+/g, '/:n')}`;
+/** The repository a path is about, as one spelling; null for a path about none. */
+const repoIn = (path) => /(?:^|\/)repos\/([^/?]+\/[^/?]+)/.exec(path)?.[1].toLowerCase() ?? null;
+
+const ACCEPT = 'application/vnd.github+json';
+
+/**
+ * The ETag GitHub gives a body when this login header asks for it.
+ *
+ * GitHub mixes the Authorization header into the ETag, so a new token makes every
+ * remembered ETag wrong at once. An App's token is new every hour: about 3,000
+ * remembered answers would be paid for again each hour, close to half of what the
+ * App has. The formula is not documented (found by bored-engineer in
+ * github-conditional-http-transport), so it is never trusted: an answer's own ETag
+ * has to match it when the answer arrives, or that answer keeps the ETag it came
+ * with. Checked on 2026-12-25: it holds for runs, jobs, runners, check runs, pulls,
+ * refs and labels; `contents` has its own ETag, which no token changes.
+ */
+export function etagFor(authorization, body) {
+  return `"${createHash('sha256').update(`${ACCEPT}:${authorization}:`).update(body).digest('hex')}"`;
+}
+const sealOf = (authorization) => createHash('sha256').update(`seal:${authorization}`).digest('hex').slice(0, 16);
 
 const RATE_WINDOW_MS = 3_600_000;
 // One window's reset time can differ by a second between answers (2026-12-25:
@@ -206,8 +243,8 @@ const othersSpent = (w) => Math.max(0, w.limit - w.remaining - w.spent);
 
 /** One line for the log when a window ends, so who spent it can be read back later. */
 export function windowSummary(w) {
-  return `github: window to ${new Date(w.resetAt).toISOString()} closed, ${w.limit - w.remaining} of ${w.limit} used: `
-    + `${w.spent} by this daemon, ${othersSpent(w)} by the rest of the login`;
+  return `github: ${w.who ? `${w.who} ` : ''}window to ${new Date(w.resetAt).toISOString()} closed, ${w.limit - w.remaining} of ${w.limit} used: `
+    + `${w.spent} by this daemon, ${othersSpent(w)} by the rest of the ${w.who ?? 'login'}`;
 }
 
 /**
@@ -233,7 +270,7 @@ export class RateWindows {
   }
 
   /** One answer's headers. Returns its window, or null for an answer without any. */
-  seen(headers, { free = false, now = Date.now() } = {}) {
+  seen(headers, { free = false, who, now = Date.now() } = {}) {
     if (headers.get('x-ratelimit-remaining') == null) return null;
     const remaining = Number(headers.get('x-ratelimit-remaining'));
     const limit = Number(headers.get('x-ratelimit-limit'));
@@ -243,9 +280,9 @@ export class RateWindows {
     const closed = this.list.filter(over);
     this.list = this.list.filter((x) => !over(x));
     for (const c of closed) this.onClose?.(c);
-    let w = this.list.find((x) => Math.abs(x.resetAt - resetAt) <= SAME_RESET_MS);
+    let w = this.list.find((x) => x.who === who && Math.abs(x.resetAt - resetAt) <= SAME_RESET_MS);
     if (!w) {
-      w = { resetAt, limit, remaining, spent: 0 };
+      w = { resetAt, limit, remaining, spent: 0, ...(who && { who }) };
       // Later than that, the answer still gets its window, but the list does not.
       if (!over(w)) this.list.push(w);
     }
@@ -268,8 +305,8 @@ export class RateWindows {
   }
 
   /** The window with least left, the one a careful caller goes by; null when none is known. */
-  tightest(now = Date.now()) {
-    return this.live(now).reduce((a, b) => (a && a.remaining <= b.remaining ? a : b), null);
+  tightest(who, now = Date.now()) {
+    return this.live(now).filter((w) => w.who === who).reduce((a, b) => (a && a.remaining <= b.remaining ? a : b), null);
   }
 
   /** Windows kept from before a restart, so a restart does not forget the spend. */
@@ -278,28 +315,43 @@ export class RateWindows {
     for (const k of kept) {
       const ok = ['resetAt', 'limit', 'remaining', 'spent'].every((f) => Number.isFinite(k?.[f]));
       if (!ok || k.resetAt <= now || k.resetAt > now + RATE_WINDOW_MS + SAME_RESET_MS) continue;
-      if (this.list.some((w) => Math.abs(w.resetAt - k.resetAt) <= SAME_RESET_MS)) continue;
-      this.list.push({ resetAt: k.resetAt, limit: k.limit, remaining: k.remaining, spent: k.spent });
+      const who = k.who === 'app' ? 'app' : undefined;
+      if (this.list.some((w) => w.who === who && Math.abs(w.resetAt - k.resetAt) <= SAME_RESET_MS)) continue;
+      this.list.push({ resetAt: k.resetAt, limit: k.limit, remaining: k.remaining, spent: k.spent, ...(who && { who }) });
     }
   }
 }
 
+// How long a repository's new address is used before its old name is tried again:
+// somebody may have given the old name to another repository since.
+const MOVED_MS = 6 * 60 * 60_000;
+const REPO_PATH = /^https:\/\/api\.github\.com\/repos\/([^/?]+\/[^/?]+)/;
+
 export class GitHub {
-  constructor({ log, cacheMax = ETAG_CACHE_MAX }) {
-    this.token = null;
+  constructor({ log, cacheMax = ETAG_CACHE_MAX, app = null }) {
+    this.token = null; // the login's
     this.log = log;
+    this.app = app; // lib/app-token.js, or null
+    this.appFailedUntil = 0;
+    this.notForApp = new Map(); // a repository, or a kind of call in one -> when to try the App again
+    this.appSaw = new Set(); // repositories that have answered the App, so a 404 there is a real one
+    this.installedOn = null; // the repositories the App is installed on, lower case, once listed
     this.cacheMax = cacheMax;
     // Both in least-recently-used order: a hit or a store moves its URL to the
     // end, and the front is evicted past cacheMax.
     this.etags = new Map();
     this.cache = new Map();
-    this.backoffUntil = 0;
-    this.rateStrikes = 0;
+    // Which login header a remembered ETag was made for, when etagFor holds for it.
+    this.seals = new Map();
+    // Apart, or a login that others have emptied would stop the App as well.
+    this.backoff = { login: 0, app: 0 };
+    this.strikes = { login: 0, app: 0 };
     // Counter only. There is deliberately no shared `lastError` field: the fast
     // loop fans out across every repo at once, so a single mutable "last error"
     // is written by whichever request happened to finish last. Errors are thrown
     // and the caller aggregates them per tick.
     this.transientRetries = 0;
+    this.moved = new Map(); // a renamed repository's old name -> { to: its lasting address, until }
     // By hour of the clock, so "what did this daemon spend" needs no log. A 304
     // costs nothing, which is why it is counted apart from what does.
     this.usage = { hour: null, previous: null };
@@ -308,22 +360,31 @@ export class GitHub {
     this.windows = new RateWindows({ onClose: (w) => this.log?.(windowSummary(w)) });
   }
 
+  // The identity nearly every call goes out under.
+  get who() { return this.app && Date.now() >= this.appFailedUntil ? 'app' : 'login'; }
+  get backoffUntil() { return this.backoff[this.who]; }
+  set backoffUntil(t) { this.backoff[this.who] = t; }
+  get rateStrikes() { return this.strikes[this.who]; }
+
   // The allowance to go by before spending more: the tightest of the live windows.
   get rate() {
-    const { remaining = null, limit = null, resetAt = null } = this.windows.tightest() ?? {};
+    const { remaining = null, limit = null, resetAt = null } = this.windows.tightest(this.windowTag()) ?? {};
     return { remaining, limit, resetAt };
   }
 
   // The same window with this daemon's own spend, for /api/state.
   get window() {
-    const { resetAt = null, spent = 0 } = this.windows.tightest() ?? {};
+    const { resetAt = null, spent = 0 } = this.windows.tightest(this.windowTag()) ?? {};
     return { resetAt, spent };
   }
 
+  windowTag(who = this.who) { return who === 'app' ? 'app' : undefined; }
+
   /** How long the fast loop should wait: the slowest answer any live window gives. */
-  cadenceMs({ share, now = Date.now() } = {}) {
-    return Math.max(0, ...this.windows.live(now).map((w) =>
-      budgetCadenceMs({ ...w, now, ownSpent: w.spent, share })));
+  cadenceMs({ share, appShare = share, now = Date.now() } = {}) {
+    const tag = this.windowTag();
+    return Math.max(0, ...this.windows.live(now).filter((w) => w.who === tag).map((w) =>
+      budgetCadenceMs({ ...w, now, ownSpent: w.spent, share: tag ? appShare : share })));
   }
 
   count(path, status) {
@@ -343,29 +404,43 @@ export class GitHub {
   // afternoon (2026-11-24, the coordinator move) ran the login out on their own.
   // A kept entry can never be wrong: GitHub still checks the ETag, and a changed
   // resource comes back 200 with the new body.
-  remember(url, etag, data) {
+  remember(url, etag, data, seal = null) {
     this.etags.delete(url);
     this.cache.delete(url);
     this.etags.set(url, etag);
     this.cache.set(url, data);
+    if (seal) this.seals.set(url, seal); else this.seals.delete(url);
     while (this.etags.size > this.cacheMax) {
       const oldest = this.etags.keys().next().value;
       this.etags.delete(oldest);
       this.cache.delete(oldest);
+      this.seals.delete(oldest);
     }
+  }
+
+  // The ETag to ask with. Made again from the body when the token has changed
+  // since (etagFor); as it came when it can't be.
+  priorEtag(url, authorization) {
+    const seal = this.seals.get(url);
+    const now = seal && sealOf(authorization);
+    if (seal && seal !== now) {
+      this.etags.set(url, etagFor(authorization, JSON.stringify(this.cache.get(url))));
+      this.seals.set(url, now);
+    }
+    return this.etags.get(url);
   }
 
   // A 304 is a use: the entry moves to the back of the eviction order.
   touch(url) {
     const etag = this.etags.get(url);
     if (etag === undefined) return;
-    this.remember(url, etag, this.cache.get(url));
+    this.remember(url, etag, this.cache.get(url), this.seals.get(url));
   }
 
   exportCache() {
     const entries = [];
     for (const [url, etag] of this.etags) {
-      if (this.cache.has(url)) entries.push([url, etag, this.cache.get(url)]);
+      if (this.cache.has(url)) entries.push([url, etag, this.cache.get(url), ...(this.seals.has(url) ? [this.seals.get(url)] : [])]);
     }
     return { version: 1, savedAt: Date.now(), windows: this.windows.live().map((w) => ({ ...w })), entries };
   }
@@ -379,26 +454,82 @@ export class GitHub {
     const entries = saved.entries.slice(-this.cacheMax);
     // What this process fetched itself is newer than anything on disk, so the
     // file's entries go in front of it.
-    const fetched = [...this.etags].map(([url, etag]) => [url, etag, this.cache.get(url)]);
+    const fetched = [...this.etags].map(([url, etag]) => [url, etag, this.cache.get(url), this.seals.get(url)]);
     const fetchedUrls = new Set(this.etags.keys());
     this.etags.clear();
     this.cache.clear();
+    this.seals.clear();
     let n = 0;
     for (const e of entries) {
       if (!Array.isArray(e) || typeof e[0] !== 'string' || typeof e[1] !== 'string') continue;
       if (fetchedUrls.has(e[0])) continue;
-      this.remember(e[0], e[1], e[2]);
+      this.remember(e[0], e[1], e[2], typeof e[3] === 'string' ? e[3] : null);
       n++;
     }
-    for (const [url, etag, data] of fetched) this.remember(url, etag, data);
+    for (const e of fetched) this.remember(...e);
     return n;
+  }
+
+  // Who a call goes out as, and with what. The login stands in whenever the App
+  // can't: a wrong key or a missing permission must not blind the dashboard.
+  async authFor(path, method = 'GET', as = null) {
+    const now = Date.now(); const repo = repoIn(path);
+    const shut = (k) => this.notForApp.get(k) > now;
+    if (as !== 'login' && this.who === 'app' && !LOGIN_ONLY.test(path) && !shut(repo) && !shut(`${callKind(method, path)} ${repo}`)) {
+      try {
+        const token = await this.app.token();
+        this.tokenSource = 'app';
+        return { who: 'app', token };
+      } catch (err) {
+        this.appFailed(`no token from the GitHub App (${err.message})`);
+      }
+    }
+    if (!this.token) await this.resolveToken();
+    if (this.who === 'login') this.tokenSource = this.loginSource;
+    return { who: 'login', token: this.token };
+  }
+
+  appFailed(why) {
+    if (Date.now() >= this.appFailedUntil) this.log?.(`WARN github: ${why}; using the login for ${APP_RETRY_MS / 60_000} min`);
+    this.appFailedUntil = Date.now() + APP_RETRY_MS;
+  }
+
+  // The App was refused, for something other than its allowance. Who should ask
+  // again: 'app' with a new token, 'login', or null when the refusal stands. Every
+  // one of these answers means nothing was done, so a POST may be sent again too.
+  afterRefusal({ who, token, method, path, status, body = '', retried }) {
+    if (who !== 'app') return null;
+    const repo = repoIn(path); const kind = callKind(method, path);
+    if (status === 401) {
+      // One token GitHub no longer takes, or a key it no longer takes at all: a
+      // new token tells which.
+      this.app.drop(token);
+      if (!retried) return 'app';
+      this.appFailed('GitHub refuses a new token of the App (401)');
+      return 'login';
+    }
+    if (status === 403) {
+      if (APP_SUSPENDED.test(body)) { this.appFailed('the App is suspended'); return 'login'; }
+      if (![...this.notForApp.keys()].some((k) => k?.startsWith(`${kind} `))) this.log?.(`WARN github: the App may not ${kind}; using the login for it`);
+      this.notForApp.set(`${kind} ${repo}`, Date.now() + APP_REFUSED_MS);
+      return 'login';
+    }
+    // A private repository the App is not installed on answers 404 to everything.
+    return status === 404 && repo && !this.appSaw.has(repo) ? 'login' : null;
+  }
+
+  // The login got an answer where the App got 404: the App is not installed there.
+  outsideApp(path) {
+    const repo = repoIn(path);
+    if (!(this.notForApp.get(repo) > Date.now())) this.log?.(`WARN github: the App cannot see ${repo}; using the login for it`);
+    this.notForApp.set(repo, Date.now() + APP_REFUSED_MS);
   }
 
   async resolveToken() {
     const fromEnv = process.env.GH_TOKEN || process.env.GITHUB_TOKEN;
     if (fromEnv) {
       this.token = fromEnv.trim();
-      this.tokenSource = 'env';
+      this.tokenSource = this.loginSource = 'env';
       return this.token;
     }
     try {
@@ -406,7 +537,7 @@ export class GitHub {
       // and the message below is the one that actually helps.
       const { stdout } = await execFileAsync('gh', ['auth', 'token'], { timeout: 15000 });
       this.token = stdout.trim();
-      this.tokenSource = 'gh-keychain';
+      this.tokenSource = this.loginSource = 'gh-keychain';
       return this.token;
     } catch (err) {
       throw new Error(
@@ -416,6 +547,29 @@ export class GitHub {
           'Run under launchd (which has keychain access), or set GH_TOKEN.'
       );
     }
+  }
+
+  // A repository that was renamed answers its old name with a redirect, and a
+  // redirect is never a free 304: with the runner folders still named the old way,
+  // each unchanged answer cost a call, some 400 an hour for one repository, and
+  // fetch() followed it so quietly that nothing here counted it (2026-12-26). So the
+  // redirect is taken once, counted, and the new address asked from then on.
+  async follow(url, headers, path, who) {
+    const old = REPO_PATH.exec(url)?.[1].toLowerCase(); const known = this.moved.get(old);
+    const at = known?.until > Date.now() ? url.replace(REPO_PATH, known.to) : url;
+    const res = await fetch(at, { headers, redirect: 'manual', signal: AbortSignal.timeout(20000) });
+    const to = res.status >= 301 && res.status <= 308 && res.status !== 304 ? res.headers.get('location') : null;
+    if (!to) return res;
+    this.count(path, res.status);
+    this.windows.seen(res.headers, { who: this.windowTag(who) });
+    const next = new URL(to, at); const lasting = /^https:\/\/api\.github\.com\/repositories\/\d+/.exec(next.href)?.[0];
+    if (old && lasting && (res.status === 301 || res.status === 308)) {
+      if (!known) this.log?.(`github: ${old} has another name now; asking for it at ${lasting.replace(`${API}/`, '')}`);
+      this.moved.set(old, { to: lasting, until: Date.now() + MOVED_MS });
+    }
+    // The login goes to GitHub's API and nowhere else.
+    const { Authorization, ...rest } = headers;
+    return fetch(next, { headers: next.origin === API ? headers : rest, signal: AbortSignal.timeout(20000) });
   }
 
   // Returns { data, notModified, status }. `data` is the cached body on a 304,
@@ -430,24 +584,26 @@ export class GitHub {
   // 429 and rate-limit 403s are deliberately NOT retried: they need backoff on a
   // timescale of minutes (rateLimitBackoffUntil), and retrying immediately makes
   // it worse.
-  async get(path, { etag = true, attempts = 3 } = {}) {
-    if (Date.now() < this.backoffUntil) {
+  async get(path, { etag = true, attempts = 3, as = null, retried = false } = {}) {
+    const { who, token } = await this.authFor(path, 'GET', as);
+    const refused = (status, body) => this.afterRefusal({ who, token, method: 'GET', path, status, body, retried });
+    const askAgain = (next) => this.get(path, { etag, attempts, as: next === 'login' ? 'login' : null, retried: true });
+    if (Date.now() < this.backoff[who]) {
       throw Object.assign(
-        new Error(`${path}: GitHub rate-limit backoff until ${new Date(this.backoffUntil).toISOString()}`),
+        new Error(`${path}: GitHub rate-limit backoff until ${new Date(this.backoff[who]).toISOString()}`),
         { status: 429, rateLimited: true }
       );
     }
-    if (!this.token) await this.resolveToken();
 
     const url = path.startsWith('http') ? path : `${API}/${path.replace(/^\//, '')}`;
     const headers = {
-      Accept: 'application/vnd.github+json',
+      Accept: ACCEPT,
       'X-GitHub-Api-Version': '2022-11-28',
       'User-Agent': 'fleet-dashboard',
-      Authorization: `Bearer ${this.token}`,
+      Authorization: `Bearer ${token}`,
     };
-    const prior = this.etags.get(url);
-    if (etag && prior) headers['If-None-Match'] = prior;
+    const prior = etag ? this.priorEtag(url, headers.Authorization) : null;
+    if (prior) headers['If-None-Match'] = prior;
 
     let lastProblem = null;
     for (let attempt = 1; attempt <= attempts; attempt++) {
@@ -458,7 +614,7 @@ export class GitHub {
 
       let res;
       try {
-        res = await fetch(url, { headers, signal: AbortSignal.timeout(20000) });
+        res = await this.follow(url, headers, path, who);
       } catch (err) {
         // A timeout or a dropped connection is exactly as transient as a 503.
         lastProblem = new Error(`${path}: ${err.message}`);
@@ -468,10 +624,12 @@ export class GitHub {
       this.count(path, res.status);
       // This answer's own window. Not `this.rate`: by the time a refused call's
       // body is read, another answer may have changed that.
-      const window = this.windows.seen(res.headers, { free: res.status === 304 });
+      const window = this.windows.seen(res.headers, { free: res.status === 304, who: this.windowTag(who) });
+
+      if (who === 'app' && (res.ok || res.status === 304)) this.appSaw.add(repoIn(path));
 
       if (res.status === 304) {
-        this.rateStrikes = 0;
+        this.strikes[who] = 0;
         this.touch(url);
         return { data: this.cache.get(url), notModified: true, status: 304 };
       }
@@ -479,7 +637,9 @@ export class GitHub {
       if (res.status === 401) {
         // A rotated or expired token: drop it so the next call re-resolves rather
         // than every subsequent request failing identically until a restart.
-        this.token = null;
+        const next = refused(401);
+        if (next) return askAgain(next);
+        if (this.token === token) this.token = null;
         throw new Error(`${path}: 401 unauthorized (token dropped, will re-resolve)`);
       }
 
@@ -490,19 +650,23 @@ export class GitHub {
           || Number.isFinite(retryAfterS) && retryAfterS > 0
           || /secondary rate limit/i.test(body);
         if (!limited) {
+          const next = refused(res.status, body);
+          if (next) return askAgain(next);
           throw Object.assign(new Error(`${path}: ${res.status} ${body.slice(0, 200)}`), { status: res.status });
         }
-        this.backoffUntil = rateLimitBackoffUntil({
+        // Never sooner than what an earlier answer asked for: a minute's wait for a
+        // burst used to cut short the wait for an empty window.
+        const until = this.backoff[who] = Math.max(this.backoff[who], rateLimitBackoffUntil({
           now: Date.now(),
           retryAfterS,
           remaining: window?.remaining,
           resetAt: window?.resetAt ?? 0,
-          strikes: this.rateStrikes,
-        });
-        if (window?.remaining !== 0) this.rateStrikes++;
-        const message = `${path}: ${res.status} rate limited (${window?.remaining ?? '?'} of ${window?.limit ?? '?'} left); backing off until ${new Date(this.backoffUntil).toISOString()} ${body.slice(0, 120)}`;
+          strikes: this.strikes[who],
+        }));
+        if (window?.remaining !== 0) this.strikes[who]++;
+        const message = `${path}: ${res.status} rate limited (${window?.remaining ?? '?'} of ${window?.limit ?? '?'} left); backing off until ${new Date(until).toISOString()} ${body.slice(0, 120)}`;
         this.log?.(`WARN github: ${message}`);
-        throw Object.assign(new Error(message), { status: res.status, rateLimited: true, resetAt: this.backoffUntil });
+        throw Object.assign(new Error(message), { status: res.status, rateLimited: true, resetAt: until });
       }
 
       if (TRANSIENT_STATUS.has(res.status)) {
@@ -514,14 +678,17 @@ export class GitHub {
 
       if (!res.ok) {
         const body = await res.text().catch(() => '');
+        const next = refused(res.status, body);
+        if (next) { const got = await askAgain(next); this.outsideApp(path); return got; }
         throw Object.assign(new Error(`${path}: ${res.status} ${body.slice(0, 200)}`), { status: res.status });
       }
 
-      this.rateStrikes = 0;
+      this.strikes[who] = 0;
       const data = await res.json();
       const newEtag = res.headers.get('etag');
       if (etag && newEtag) {
-        this.remember(url, newEtag, data);
+        const own = etagFor(headers.Authorization, JSON.stringify(data));
+        this.remember(url, newEtag, data, newEtag.replace('W/', '') === own ? sealOf(headers.Authorization) : null);
       }
       return { data, notModified: false, status: res.status };
     }
@@ -532,8 +699,8 @@ export class GitHub {
 
   // Mutations. Separate from get() because these must never be retried blindly
   // and must never consult the ETag cache — a cached 304 on a POST is nonsense.
-  async post(path, body) {
-    if (!this.token) await this.resolveToken();
+  async post(path, body, { as = null, retried = false } = {}) {
+    const { who, token } = await this.authFor(path, 'POST', as);
     const url = `${API}/${path.replace(/^\//, '')}`;
     const res = await fetch(url, {
       method: 'POST',
@@ -541,15 +708,24 @@ export class GitHub {
         Accept: 'application/vnd.github+json',
         'X-GitHub-Api-Version': '2022-11-28',
         'User-Agent': 'fleet-dashboard',
-        Authorization: `Bearer ${this.token}`,
+        Authorization: `Bearer ${token}`,
         ...(body ? { 'Content-Type': 'application/json' } : {}),
       },
       body: body ? JSON.stringify(body) : undefined,
       signal: AbortSignal.timeout(20000),
     });
     this.count(path, res.status);
-    this.windows.seen(res.headers);
+    this.windows.seen(res.headers, { who: this.windowTag(who) });
     const text = await res.text().catch(() => '');
+    // Refused before anything was done: the one case where sending it again is
+    // safe. A 403 for going too fast is not one of them.
+    const tooFast = res.status === 403 && (/rate limit/i.test(text) || res.headers.get('retry-after') || res.headers.get('x-ratelimit-remaining') === '0');
+    const next = res.ok || tooFast ? null : this.afterRefusal({ who, token, method: 'POST', path, status: res.status, body: text, retried });
+    if (next) {
+      const got = await this.post(path, body, { as: next === 'login' ? 'login' : null, retried: true });
+      if (res.status === 404) this.outsideApp(path);
+      return got;
+    }
     if (!res.ok) {
       const err = new Error(`${res.status} ${text.slice(0, 300)}`);
       err.status = res.status;
@@ -666,6 +842,18 @@ export class GitHub {
 
   async ownedRepos() {
     const out = [];
+    if ((await this.authFor('installation/repositories')).who === 'app') {
+      // An App has no `user/repos`: it lists what it is installed on. Newest push first, as below.
+      for (let page = 1; page <= 4; page++) {
+        const { data } = await this.get(`installation/repositories?per_page=100&page=${page}`);
+        const list = data?.repositories ?? [];
+        out.push(...list);
+        if (list.length < 100) break;
+      }
+      // Where GitHub's events can be relied on (lib/hook-feed.js).
+      this.installedOn = new Set(out.map((r) => String(r.full_name).toLowerCase()));
+      if (out.length) return out.sort((a, b) => (Date.parse(b.pushed_at) || 0) - (Date.parse(a.pushed_at) || 0));
+    }
     for (let page = 1; page <= 4; page++) {
       const { data } = await this.get(
         `user/repos?affiliation=owner&sort=pushed&per_page=100&page=${page}`
