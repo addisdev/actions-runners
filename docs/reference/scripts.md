@@ -1655,6 +1655,19 @@ Source: [`dashboard/scripts/make-glance-fixtures.mjs`](https://github.com/addisd
 node dashboard/scripts/make-glance-fixtures.mjs
 ```
 
+### `dashboard/scripts/github-app-setup.mjs`
+
+Makes the GitHub App the dashboard can read GitHub as, so its calls come out of the App's allowance and not the login's. It serves one page on `127.0.0.1:8899` with GitHub's form filled in; you press **Create GitHub App** and **Install**. It writes the private key and the webhook secret to `~/.config/fleet/github-app` (mode 600, never over an existing key), prints neither, and ends with the two lines for `fleet.env`.
+
+- **Install as:** run by hand on the coordinator, once. See [GitHub App](../github-app.md).
+- **Tests:** `dashboard/test/app-token.test.js`
+
+Source: [`dashboard/scripts/github-app-setup.mjs`](https://github.com/addisdev/actions-runners/blob/main/dashboard/scripts/github-app-setup.mjs).
+
+```bash
+node dashboard/scripts/github-app-setup.mjs --name "My CI dashboard" --hook-url https://hooks.example.com/github
+```
+
 ### `dashboard/scripts/make-skill.mjs`
 
 Fills the generated blocks of `cockpit/skills/fleet-cockpit/SKILL.md` (the

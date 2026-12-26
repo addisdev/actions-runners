@@ -18,6 +18,14 @@ version numbers (`v0.1.0`, `v0.1.1`, etc.).
   that long jobs do not ask for. The light lane's cap, the night rule and an
   operator's drain apply to it as to any runner. With no such runner registered,
   nothing changes.
+- **The dashboard can have a GitHub allowance of its own.** Set up a GitHub App
+  (`dashboard/scripts/github-app-setup.mjs`, two presses) and the daemon reads
+  GitHub as the App: 5,000 calls an hour plus 50 for each repository past 20, and
+  none of the login's. Billing stays on the login, and the login stands in when
+  the App has no permission or its key fails. A token is new every hour, and
+  GitHub's ETags change with it; the daemon works out the new ones, so unchanged
+  answers stay free. Off until `FLEET_GITHUB_APP_ID` is set. See
+  `docs/github-app.md`.
 
 ### Fixed
 

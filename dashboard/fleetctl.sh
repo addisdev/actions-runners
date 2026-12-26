@@ -103,6 +103,11 @@ cmd_install() {
     <key>FLEET_FAST_MS</key><string>${FLEET_FAST_MS:-15000}</string>
     <key>FLEET_IDLE_MS</key><string>${FLEET_IDLE_MS:-45000}</string>
     <key>FLEET_GITHUB_SHARE</key><string>${FLEET_GITHUB_SHARE:-0.5}</string>
+    <!-- A GitHub App's own allowance (lib/app-token.js). Empty: not used. -->
+    <key>FLEET_GITHUB_APP_ID</key><string>${FLEET_GITHUB_APP_ID:-}</string>
+    <key>FLEET_GITHUB_APP_KEY_FILE</key><string>${FLEET_GITHUB_APP_KEY_FILE:-}</string>
+    <key>FLEET_GITHUB_APP_INSTALLATION_ID</key><string>${FLEET_GITHUB_APP_INSTALLATION_ID:-}</string>
+    <key>FLEET_GITHUB_APP_SHARE</key><string>${FLEET_GITHUB_APP_SHARE:-0.8}</string>
     <key>FLEET_ADMISSION_LOG</key><string>${FLEET_ADMISSION_LOG:-$HERE/logs/admission.ndjson}</string>
     <key>FLEET_SHM_LOG</key><string>${FLEET_SHM_LOG:-$HERE/logs/shm.ndjson}</string>
     <key>FLEET_SHM_LOW_FREE</key><string>${FLEET_SHM_LOW_FREE:-4}</string>

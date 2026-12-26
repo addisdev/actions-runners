@@ -15,6 +15,7 @@
 //    that comes back 304 does not count against the 5000/hr limit, so the ETag
 //    cache is what makes a 15-second cadence affordable at all. Without it the
 //    idle fleet alone would burn most of the hourly budget doing nothing.
+import { createHash } from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 
@@ -176,7 +177,7 @@ export function endpointClass(path) {
   if (/\/check-runs\/\d+\/annotations/.test(p)) return 'annotations';
   if (/\/(check-runs|status)(\?|$)|\/pulls\/|\/git\/ref\/|\/commits\//.test(p)) return 'checks';
   if (/\/actions\/workflows|\/contents\//.test(p)) return 'workflows';
-  if (/^user\/repos/.test(p)) return 'roster';
+  if (/^(user|installation)\/repos/.test(p)) return 'roster';
   if (/billing/.test(p)) return 'billing';
   return 'other';
 }
@@ -190,6 +191,39 @@ export function endpointClass(path) {
 // length" since 12-10), and held fleetd at a 2.8 GB footprint under memory
 // pressure, its garbage collector alone 7.6 s of every busy five minutes.
 export const ETAG_CACHE_MAX = 3000;
+
+// Two identities, two allowances (lib/app-token.js): `app` when a GitHub App is
+// set up, `login` for the person whose `gh` this is. Billing belongs to a person
+// and an App cannot read it, so those few calls a day stay on the login.
+const LOGIN_ONLY = /(^|\/)settings\/billing\//;
+// How long the login stands in after the App's token could not be had, and after
+// the App was refused one kind of call it has no permission for.
+const APP_RETRY_MS = 5 * 60_000;
+const APP_REFUSED_MS = 60 * 60_000;
+const NOT_FOR_APP = /not accessible by integration/i;
+
+/** One kind of call: method and path without the repository, ids or query. */
+const callKind = (method, path) => `${method} ${String(path).replace(/^https:\/\/api\.github\.com\//, '').replace(/^\//, '')
+  .split('?')[0].replace(/^repos\/[^/]+\/[^/]+/, 'repos/:repo').replace(/\/\d+/g, '/:n')}`;
+
+const ACCEPT = 'application/vnd.github+json';
+
+/**
+ * The ETag GitHub gives a body when this login header asks for it.
+ *
+ * GitHub mixes the Authorization header into the ETag, so a new token makes every
+ * remembered ETag wrong at once. An App's token is new every hour: about 3,000
+ * remembered answers would be paid for again each hour, close to half of what the
+ * App has. The formula is not documented (found by bored-engineer in
+ * github-conditional-http-transport), so it is never trusted: an answer's own ETag
+ * has to match it when the answer arrives, or that answer keeps the ETag it came
+ * with. Checked on 2026-12-25: it holds for runs, jobs, runners, check runs, pulls,
+ * refs and labels; `contents` has its own ETag, which no token changes.
+ */
+export function etagFor(authorization, body) {
+  return `"${createHash('sha256').update(`${ACCEPT}:${authorization}:`).update(body).digest('hex')}"`;
+}
+const sealOf = (authorization) => createHash('sha256').update(`seal:${authorization}`).digest('hex').slice(0, 16);
 
 const RATE_WINDOW_MS = 3_600_000;
 // One window's reset time can differ by a second between answers (2026-12-25:
@@ -206,8 +240,8 @@ const othersSpent = (w) => Math.max(0, w.limit - w.remaining - w.spent);
 
 /** One line for the log when a window ends, so who spent it can be read back later. */
 export function windowSummary(w) {
-  return `github: window to ${new Date(w.resetAt).toISOString()} closed, ${w.limit - w.remaining} of ${w.limit} used: `
-    + `${w.spent} by this daemon, ${othersSpent(w)} by the rest of the login`;
+  return `github: ${w.who ? `${w.who} ` : ''}window to ${new Date(w.resetAt).toISOString()} closed, ${w.limit - w.remaining} of ${w.limit} used: `
+    + `${w.spent} by this daemon, ${othersSpent(w)} by the rest of the ${w.who ?? 'login'}`;
 }
 
 /**
@@ -233,7 +267,7 @@ export class RateWindows {
   }
 
   /** One answer's headers. Returns its window, or null for an answer without any. */
-  seen(headers, { free = false, now = Date.now() } = {}) {
+  seen(headers, { free = false, who, now = Date.now() } = {}) {
     if (headers.get('x-ratelimit-remaining') == null) return null;
     const remaining = Number(headers.get('x-ratelimit-remaining'));
     const limit = Number(headers.get('x-ratelimit-limit'));
@@ -243,9 +277,9 @@ export class RateWindows {
     const closed = this.list.filter(over);
     this.list = this.list.filter((x) => !over(x));
     for (const c of closed) this.onClose?.(c);
-    let w = this.list.find((x) => Math.abs(x.resetAt - resetAt) <= SAME_RESET_MS);
+    let w = this.list.find((x) => x.who === who && Math.abs(x.resetAt - resetAt) <= SAME_RESET_MS);
     if (!w) {
-      w = { resetAt, limit, remaining, spent: 0 };
+      w = { resetAt, limit, remaining, spent: 0, ...(who && { who }) };
       // Later than that, the answer still gets its window, but the list does not.
       if (!over(w)) this.list.push(w);
     }
@@ -268,8 +302,8 @@ export class RateWindows {
   }
 
   /** The window with least left, the one a careful caller goes by; null when none is known. */
-  tightest(now = Date.now()) {
-    return this.live(now).reduce((a, b) => (a && a.remaining <= b.remaining ? a : b), null);
+  tightest(who, now = Date.now()) {
+    return this.live(now).filter((w) => w.who === who).reduce((a, b) => (a && a.remaining <= b.remaining ? a : b), null);
   }
 
   /** Windows kept from before a restart, so a restart does not forget the spend. */
@@ -278,23 +312,30 @@ export class RateWindows {
     for (const k of kept) {
       const ok = ['resetAt', 'limit', 'remaining', 'spent'].every((f) => Number.isFinite(k?.[f]));
       if (!ok || k.resetAt <= now || k.resetAt > now + RATE_WINDOW_MS + SAME_RESET_MS) continue;
-      if (this.list.some((w) => Math.abs(w.resetAt - k.resetAt) <= SAME_RESET_MS)) continue;
-      this.list.push({ resetAt: k.resetAt, limit: k.limit, remaining: k.remaining, spent: k.spent });
+      const who = k.who === 'app' ? 'app' : undefined;
+      if (this.list.some((w) => w.who === who && Math.abs(w.resetAt - k.resetAt) <= SAME_RESET_MS)) continue;
+      this.list.push({ resetAt: k.resetAt, limit: k.limit, remaining: k.remaining, spent: k.spent, ...(who && { who }) });
     }
   }
 }
 
 export class GitHub {
-  constructor({ log, cacheMax = ETAG_CACHE_MAX }) {
-    this.token = null;
+  constructor({ log, cacheMax = ETAG_CACHE_MAX, app = null }) {
+    this.token = null; // the login's
     this.log = log;
+    this.app = app; // lib/app-token.js, or null
+    this.appFailedUntil = 0;
+    this.notForApp = new Map(); // kind of call -> when to try the App again
     this.cacheMax = cacheMax;
     // Both in least-recently-used order: a hit or a store moves its URL to the
     // end, and the front is evicted past cacheMax.
     this.etags = new Map();
     this.cache = new Map();
-    this.backoffUntil = 0;
-    this.rateStrikes = 0;
+    // Which login header a remembered ETag was made for, when etagFor holds for it.
+    this.seals = new Map();
+    // Apart, or a login that others have emptied would stop the App as well.
+    this.backoff = { login: 0, app: 0 };
+    this.strikes = { login: 0, app: 0 };
     // Counter only. There is deliberately no shared `lastError` field: the fast
     // loop fans out across every repo at once, so a single mutable "last error"
     // is written by whichever request happened to finish last. Errors are thrown
@@ -308,22 +349,31 @@ export class GitHub {
     this.windows = new RateWindows({ onClose: (w) => this.log?.(windowSummary(w)) });
   }
 
+  // The identity nearly every call goes out under.
+  get who() { return this.app && Date.now() >= this.appFailedUntil ? 'app' : 'login'; }
+  get backoffUntil() { return this.backoff[this.who]; }
+  set backoffUntil(t) { this.backoff[this.who] = t; }
+  get rateStrikes() { return this.strikes[this.who]; }
+
   // The allowance to go by before spending more: the tightest of the live windows.
   get rate() {
-    const { remaining = null, limit = null, resetAt = null } = this.windows.tightest() ?? {};
+    const { remaining = null, limit = null, resetAt = null } = this.windows.tightest(this.windowTag()) ?? {};
     return { remaining, limit, resetAt };
   }
 
   // The same window with this daemon's own spend, for /api/state.
   get window() {
-    const { resetAt = null, spent = 0 } = this.windows.tightest() ?? {};
+    const { resetAt = null, spent = 0 } = this.windows.tightest(this.windowTag()) ?? {};
     return { resetAt, spent };
   }
 
+  windowTag(who = this.who) { return who === 'app' ? 'app' : undefined; }
+
   /** How long the fast loop should wait: the slowest answer any live window gives. */
-  cadenceMs({ share, now = Date.now() } = {}) {
-    return Math.max(0, ...this.windows.live(now).map((w) =>
-      budgetCadenceMs({ ...w, now, ownSpent: w.spent, share })));
+  cadenceMs({ share, appShare = share, now = Date.now() } = {}) {
+    const tag = this.windowTag();
+    return Math.max(0, ...this.windows.live(now).filter((w) => w.who === tag).map((w) =>
+      budgetCadenceMs({ ...w, now, ownSpent: w.spent, share: tag ? appShare : share })));
   }
 
   count(path, status) {
@@ -343,29 +393,43 @@ export class GitHub {
   // afternoon (2026-11-24, the coordinator move) ran the login out on their own.
   // A kept entry can never be wrong: GitHub still checks the ETag, and a changed
   // resource comes back 200 with the new body.
-  remember(url, etag, data) {
+  remember(url, etag, data, seal = null) {
     this.etags.delete(url);
     this.cache.delete(url);
     this.etags.set(url, etag);
     this.cache.set(url, data);
+    if (seal) this.seals.set(url, seal); else this.seals.delete(url);
     while (this.etags.size > this.cacheMax) {
       const oldest = this.etags.keys().next().value;
       this.etags.delete(oldest);
       this.cache.delete(oldest);
+      this.seals.delete(oldest);
     }
+  }
+
+  // The ETag to ask with. Made again from the body when the token has changed
+  // since (etagFor); as it came when it can't be.
+  priorEtag(url, authorization) {
+    const seal = this.seals.get(url);
+    const now = seal && sealOf(authorization);
+    if (seal && seal !== now) {
+      this.etags.set(url, etagFor(authorization, JSON.stringify(this.cache.get(url))));
+      this.seals.set(url, now);
+    }
+    return this.etags.get(url);
   }
 
   // A 304 is a use: the entry moves to the back of the eviction order.
   touch(url) {
     const etag = this.etags.get(url);
     if (etag === undefined) return;
-    this.remember(url, etag, this.cache.get(url));
+    this.remember(url, etag, this.cache.get(url), this.seals.get(url));
   }
 
   exportCache() {
     const entries = [];
     for (const [url, etag] of this.etags) {
-      if (this.cache.has(url)) entries.push([url, etag, this.cache.get(url)]);
+      if (this.cache.has(url)) entries.push([url, etag, this.cache.get(url), ...(this.seals.has(url) ? [this.seals.get(url)] : [])]);
     }
     return { version: 1, savedAt: Date.now(), windows: this.windows.live().map((w) => ({ ...w })), entries };
   }
@@ -379,26 +443,55 @@ export class GitHub {
     const entries = saved.entries.slice(-this.cacheMax);
     // What this process fetched itself is newer than anything on disk, so the
     // file's entries go in front of it.
-    const fetched = [...this.etags].map(([url, etag]) => [url, etag, this.cache.get(url)]);
+    const fetched = [...this.etags].map(([url, etag]) => [url, etag, this.cache.get(url), this.seals.get(url)]);
     const fetchedUrls = new Set(this.etags.keys());
     this.etags.clear();
     this.cache.clear();
+    this.seals.clear();
     let n = 0;
     for (const e of entries) {
       if (!Array.isArray(e) || typeof e[0] !== 'string' || typeof e[1] !== 'string') continue;
       if (fetchedUrls.has(e[0])) continue;
-      this.remember(e[0], e[1], e[2]);
+      this.remember(e[0], e[1], e[2], typeof e[3] === 'string' ? e[3] : null);
       n++;
     }
-    for (const [url, etag, data] of fetched) this.remember(url, etag, data);
+    for (const e of fetched) this.remember(...e);
     return n;
+  }
+
+  // Who a call goes out as, and with what. The login stands in whenever the App
+  // can't: a wrong key or a missing permission must not blind the dashboard.
+  async authFor(path, method = 'GET') {
+    const now = Date.now();
+    if (this.who === 'app' && !LOGIN_ONLY.test(path) && !(this.notForApp.get(callKind(method, path)) > now)) {
+      try {
+        const token = await this.app.token();
+        this.tokenSource = 'app';
+        return { who: 'app', token };
+      } catch (err) {
+        this.appFailedUntil = Date.now() + APP_RETRY_MS;
+        this.log?.(`WARN github: no token from the GitHub App (${err.message}); using the login for ${APP_RETRY_MS / 60_000} min`);
+      }
+    }
+    if (!this.token) await this.resolveToken();
+    if (this.who === 'login') this.tokenSource = this.loginSource;
+    return { who: 'login', token: this.token };
+  }
+
+  // The App has no permission for this kind of call. True when the login should try it.
+  refusedForApp(who, method, path, body) {
+    if (who !== 'app' || !NOT_FOR_APP.test(body)) return false;
+    const kind = callKind(method, path);
+    this.notForApp.set(kind, Date.now() + APP_REFUSED_MS);
+    this.log?.(`WARN github: the App may not ${kind}; using the login for it`);
+    return true;
   }
 
   async resolveToken() {
     const fromEnv = process.env.GH_TOKEN || process.env.GITHUB_TOKEN;
     if (fromEnv) {
       this.token = fromEnv.trim();
-      this.tokenSource = 'env';
+      this.tokenSource = this.loginSource = 'env';
       return this.token;
     }
     try {
@@ -406,7 +499,7 @@ export class GitHub {
       // and the message below is the one that actually helps.
       const { stdout } = await execFileAsync('gh', ['auth', 'token'], { timeout: 15000 });
       this.token = stdout.trim();
-      this.tokenSource = 'gh-keychain';
+      this.tokenSource = this.loginSource = 'gh-keychain';
       return this.token;
     } catch (err) {
       throw new Error(
@@ -431,23 +524,23 @@ export class GitHub {
   // timescale of minutes (rateLimitBackoffUntil), and retrying immediately makes
   // it worse.
   async get(path, { etag = true, attempts = 3 } = {}) {
-    if (Date.now() < this.backoffUntil) {
+    const { who, token } = await this.authFor(path);
+    if (Date.now() < this.backoff[who]) {
       throw Object.assign(
-        new Error(`${path}: GitHub rate-limit backoff until ${new Date(this.backoffUntil).toISOString()}`),
+        new Error(`${path}: GitHub rate-limit backoff until ${new Date(this.backoff[who]).toISOString()}`),
         { status: 429, rateLimited: true }
       );
     }
-    if (!this.token) await this.resolveToken();
 
     const url = path.startsWith('http') ? path : `${API}/${path.replace(/^\//, '')}`;
     const headers = {
-      Accept: 'application/vnd.github+json',
+      Accept: ACCEPT,
       'X-GitHub-Api-Version': '2022-11-28',
       'User-Agent': 'fleet-dashboard',
-      Authorization: `Bearer ${this.token}`,
+      Authorization: `Bearer ${token}`,
     };
-    const prior = this.etags.get(url);
-    if (etag && prior) headers['If-None-Match'] = prior;
+    const prior = etag ? this.priorEtag(url, headers.Authorization) : null;
+    if (prior) headers['If-None-Match'] = prior;
 
     let lastProblem = null;
     for (let attempt = 1; attempt <= attempts; attempt++) {
@@ -468,10 +561,10 @@ export class GitHub {
       this.count(path, res.status);
       // This answer's own window. Not `this.rate`: by the time a refused call's
       // body is read, another answer may have changed that.
-      const window = this.windows.seen(res.headers, { free: res.status === 304 });
+      const window = this.windows.seen(res.headers, { free: res.status === 304, who: this.windowTag(who) });
 
       if (res.status === 304) {
-        this.rateStrikes = 0;
+        this.strikes[who] = 0;
         this.touch(url);
         return { data: this.cache.get(url), notModified: true, status: 304 };
       }
@@ -479,12 +572,13 @@ export class GitHub {
       if (res.status === 401) {
         // A rotated or expired token: drop it so the next call re-resolves rather
         // than every subsequent request failing identically until a restart.
-        this.token = null;
+        if (who === 'app') this.app.drop(); else this.token = null;
         throw new Error(`${path}: 401 unauthorized (token dropped, will re-resolve)`);
       }
 
       if (res.status === 429 || res.status === 403) {
         const body = await res.text().catch(() => '');
+        if (this.refusedForApp(who, 'GET', path, body)) return this.get(path, { etag, attempts });
         const retryAfterS = Number(res.headers.get('retry-after'));
         const limited = res.status === 429 || window?.remaining === 0
           || Number.isFinite(retryAfterS) && retryAfterS > 0
@@ -492,17 +586,17 @@ export class GitHub {
         if (!limited) {
           throw Object.assign(new Error(`${path}: ${res.status} ${body.slice(0, 200)}`), { status: res.status });
         }
-        this.backoffUntil = rateLimitBackoffUntil({
+        const until = this.backoff[who] = rateLimitBackoffUntil({
           now: Date.now(),
           retryAfterS,
           remaining: window?.remaining,
           resetAt: window?.resetAt ?? 0,
-          strikes: this.rateStrikes,
+          strikes: this.strikes[who],
         });
-        if (window?.remaining !== 0) this.rateStrikes++;
-        const message = `${path}: ${res.status} rate limited (${window?.remaining ?? '?'} of ${window?.limit ?? '?'} left); backing off until ${new Date(this.backoffUntil).toISOString()} ${body.slice(0, 120)}`;
+        if (window?.remaining !== 0) this.strikes[who]++;
+        const message = `${path}: ${res.status} rate limited (${window?.remaining ?? '?'} of ${window?.limit ?? '?'} left); backing off until ${new Date(until).toISOString()} ${body.slice(0, 120)}`;
         this.log?.(`WARN github: ${message}`);
-        throw Object.assign(new Error(message), { status: res.status, rateLimited: true, resetAt: this.backoffUntil });
+        throw Object.assign(new Error(message), { status: res.status, rateLimited: true, resetAt: until });
       }
 
       if (TRANSIENT_STATUS.has(res.status)) {
@@ -517,11 +611,12 @@ export class GitHub {
         throw Object.assign(new Error(`${path}: ${res.status} ${body.slice(0, 200)}`), { status: res.status });
       }
 
-      this.rateStrikes = 0;
+      this.strikes[who] = 0;
       const data = await res.json();
       const newEtag = res.headers.get('etag');
       if (etag && newEtag) {
-        this.remember(url, newEtag, data);
+        const own = etagFor(headers.Authorization, JSON.stringify(data));
+        this.remember(url, newEtag, data, newEtag.replace('W/', '') === own ? sealOf(headers.Authorization) : null);
       }
       return { data, notModified: false, status: res.status };
     }
@@ -533,7 +628,7 @@ export class GitHub {
   // Mutations. Separate from get() because these must never be retried blindly
   // and must never consult the ETag cache — a cached 304 on a POST is nonsense.
   async post(path, body) {
-    if (!this.token) await this.resolveToken();
+    const { who, token } = await this.authFor(path, 'POST');
     const url = `${API}/${path.replace(/^\//, '')}`;
     const res = await fetch(url, {
       method: 'POST',
@@ -541,15 +636,18 @@ export class GitHub {
         Accept: 'application/vnd.github+json',
         'X-GitHub-Api-Version': '2022-11-28',
         'User-Agent': 'fleet-dashboard',
-        Authorization: `Bearer ${this.token}`,
+        Authorization: `Bearer ${token}`,
         ...(body ? { 'Content-Type': 'application/json' } : {}),
       },
       body: body ? JSON.stringify(body) : undefined,
       signal: AbortSignal.timeout(20000),
     });
     this.count(path, res.status);
-    this.windows.seen(res.headers);
+    this.windows.seen(res.headers, { who: this.windowTag(who) });
     const text = await res.text().catch(() => '');
+    // Refused for want of permission, so nothing happened: the one case where
+    // sending it again, as the login, is safe.
+    if (res.status === 403 && this.refusedForApp(who, 'POST', path, text)) return this.post(path, body);
     if (!res.ok) {
       const err = new Error(`${res.status} ${text.slice(0, 300)}`);
       err.status = res.status;
@@ -666,6 +764,16 @@ export class GitHub {
 
   async ownedRepos() {
     const out = [];
+    if ((await this.authFor('installation/repositories')).who === 'app') {
+      // An App has no `user/repos`: it lists what it is installed on. Newest push first, as below.
+      for (let page = 1; page <= 4; page++) {
+        const { data } = await this.get(`installation/repositories?per_page=100&page=${page}`);
+        const list = data?.repositories ?? [];
+        out.push(...list);
+        if (list.length < 100) break;
+      }
+      if (out.length) return out.sort((a, b) => (Date.parse(b.pushed_at) || 0) - (Date.parse(a.pushed_at) || 0));
+    }
     for (let page = 1; page <= 4; page++) {
       const { data } = await this.get(
         `user/repos?affiliation=owner&sort=pushed&per_page=100&page=${page}`

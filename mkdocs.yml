@@ -112,6 +112,7 @@ nav:
       - Uninstalling: uninstalling.md
   - Reference:
       - Configuration: configuration.md
+      - GitHub App: github-app.md
       - Scripts: reference/scripts.md
       - HTTP API: api.md
       - Glossary: glossary.md

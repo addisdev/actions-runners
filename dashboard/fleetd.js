@@ -18,6 +18,7 @@ import { openDb, setMeta, getMeta, UPSERT_JOB, UPSERT_REPO } from './lib/db.js';
 import { reposToPrune, repoIsGone, workflowFilesFor } from './lib/workflow-cache.js';
 import { GitHub, isActiveRunStatus, newerRun } from './lib/github.js';
 import { stuckQueuedRunMs, takeStuckQueuedRuns } from './lib/stuck-runs.js';
+import { AppToken } from './lib/app-token.js';
 import {
   discoverRunnerDirs,
   launchdJobs,
@@ -159,6 +160,8 @@ const CONFIG = {
   // allowance is shared with every session, agent and hook on the login; past its
   // share the fast loop slows (lib/github.js cadenceMs). 0 or 1 turns it off.
   githubShare: Number(process.env.FLEET_GITHUB_SHARE ?? 0.5),
+  // The same for a GitHub App's allowance (lib/app-token.js), which nobody's sessions spend.
+  githubAppShare: Number(process.env.FLEET_GITHUB_APP_SHARE ?? 0.8),
   slowMs: Number(process.env.FLEET_SLOW_MS ?? 15 * 60 * 1000),
   backfillMs: Number(process.env.FLEET_BACKFILL_MS ?? 10 * 60 * 1000),
   // Per pass. ~1,100 runs need ~1,100 job calls, so this deliberately takes
@@ -308,7 +311,7 @@ const ha = new HaCoordinator({
 });
 const db = openDb(CONFIG.db);
 const settings = createSettings(db);
-const gh = new GitHub({ log });
+const gh = new GitHub({ log, app: AppToken.fromEnv() });
 
 // The ETag cache outlives a restart (GitHub.exportCache says why). Saved from the
 // slow loop and on SIGTERM, read once here. A missing or broken file only means
@@ -2773,7 +2776,7 @@ async function fastTick(progress = null) {
       failedRepos: failedRepos.length,
       transientRetries: gh.transientRetries,
       apiUsage: gh.usage,
-      apiWindow: { ...gh.window, share: CONFIG.githubShare, limit: gh.rate.limit },
+      apiWindow: { ...gh.window, share: gh.who === 'app' ? CONFIG.githubAppShare : CONFIG.githubShare, limit: gh.rate.limit },
       // GitHub keeps more than one allowance per login (lib/github.js
       // RateWindows); apiWindow above is the tightest of these.
       apiWindows: gh.windows.report(),
@@ -3292,7 +3295,7 @@ function holdLocalDrains(runners, now) {
 // building" with no API call at all.
 function currentCadence(active, runners) {
   const busy = active.length > 0 || runners.some((r) => r.workingLocally || r.ghBusy);
-  return Math.max(busy ? CONFIG.fastMs : CONFIG.idleMs, gh.cadenceMs({ share: CONFIG.githubShare }));
+  return Math.max(busy ? CONFIG.fastMs : CONFIG.idleMs, gh.cadenceMs({ share: CONFIG.githubShare, appShare: CONFIG.githubAppShare }));
 }
 
 // Records what an autoscaler WOULD do for each queued repo — purely for
@@ -4979,7 +4982,7 @@ async function main() {
     }
   }
   try {
-    await gh.resolveToken();
+    await gh.authFor('rate_limit');
     log(`github token resolved from ${gh.tokenSource}`);
   } catch (err) {
     warn(err.message);
@@ -5148,7 +5151,7 @@ async function main() {
       try {
         // History can wait: behind its share of the allowance the daemon keeps
         // what is left for the live view.
-        const behind = gh.cadenceMs({ share: CONFIG.githubShare }) >= 60_000;
+        const behind = gh.cadenceMs({ share: CONFIG.githubShare, appShare: CONFIG.githubAppShare }) >= 60_000;
         if (ha.isLeader && !behind && backfill.hasWork()) {
           await backfill.pass(reposToPoll(), {
             persistRun, persistJob,
