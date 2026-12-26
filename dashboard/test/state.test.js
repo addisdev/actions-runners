@@ -20,6 +20,11 @@ describe('roleLabel', () => {
     assert.equal(roleLabel(['xcode-27']), null);
   });
 
+  test('a short-job runner is its own role; a ci runner that also carries `light` stays ci', () => {
+    assert.equal(roleLabel(extraLabels(['self-hosted', 'macOS', 'light', 'light-only', 'handoff'])), 'light');
+    assert.equal(roleLabel(extraLabels(['self-hosted', 'macOS', 'light', 'ci'])), 'ci');
+  });
+
   test('returns null for a runner with no role label', () => {
     assert.equal(roleLabel([]), null);
     assert.equal(roleLabel(['playwright']), null);

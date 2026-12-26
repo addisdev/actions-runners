@@ -1376,6 +1376,36 @@ describe('12-05: lanes checked against the hook and GitHub, and light repos kept
     }
   });
 
+  test('a runner registered for short jobs only stays online while the heavy lane sheds', () => {
+    const short = (host, extra = {}) => ({ ...runner(host, 'o/app-web', 1, extra), name: `${host}-app-web-light`, dirName: 'app-web-light', labels: [...BASE, 'light', 'light-only'] });
+    const r = step({ runners: [...fleet5(), short('laptop')] });
+    assert.deepEqual(r.decision.lightOnly, ['laptop-app-web-light']);
+    assert.deepEqual(primaryActs(r, 'drain'), ['laptop-app-web', 'laptop-app-web-2'], 'its siblings are parked, it is not');
+    // Drained by the controller before it knew: it comes back with nothing queued for it.
+    const back = step({ runners: [...fleet5(), short('laptop', owned())] });
+    assert.deepEqual(primaryActs(back, 'resume'), ['laptop-app-web-light']);
+    // GitHub did not answer, so its labels are unknown: the last reading stands.
+    const blind = step({ state: r.state, runners: [...fleet5(), { ...short('laptop'), labels: [] }] });
+    assert.ok(!primaryActs(blind, 'drain').includes('laptop-app-web-light'));
+    // An operator's drain is left alone.
+    const operators = step({ runners: [...fleet5(), short('laptop', operator())] });
+    assert.ok(!primaryActs(operators, 'resume').includes('laptop-app-web-light'));
+    // Off: a runner like any other.
+    const off = step({ config: { ...LANES, lightOnlyLabel: '' }, runners: [...fleet5(), short('laptop')] });
+    assert.deepEqual(off.decision.lightOnly, []);
+    assert.ok(primaryActs(off, 'drain').includes('laptop-app-web-light'));
+  });
+
+  test('a busy short-job runner is not stopped for a run the heavy lane is reserved for', () => {
+    const starvedRun = { id: 9, repo: 'o/solo', labels: [...BASE, 'ci'], queuedSinceMs: 60 * MIN, cause: 'repo-capacity', lanes: ['heavy'] };
+    const solo = runner('laptop', 'o/solo', 1, { labels: ['ci'], ...owned() });
+    const busyShort = { ...runner('laptop', 'o/app-web', 1, { workingLocally: true, ghBusy: true, lane: 'light' }), name: 'laptop-app-web-light', dirName: 'app-web-light', labels: [...BASE, 'light', 'light-only'] };
+    const r = step({ runners: [...fleet5(), solo, busyShort], queue: [starvedRun] });
+    assert.deepEqual(r.decision.release.starving.map((x) => x.run), [9]);
+    assert.ok(primaryActs(r, 'drain').includes('laptop-app-heavy'), 'the heavy runners stop after their job');
+    assert.ok(!primaryActs(r, 'drain').includes('laptop-app-web-light'));
+  });
+
   test('the light lane takes a queued run on the primary even when the repo has a standby twin', () => {
     const r = step({ queue: [queuedFor(7, 'o/app-web', ['heavy', 'light'])] });
     assert.deepEqual(Object.entries(r.decision.release.runners), [['laptop-app-web', 7]]);
@@ -1473,6 +1503,9 @@ describe('12-05: lanes checked against the hook and GitHub, and light repos kept
     assert.deepEqual([c.lightRepoShare, c.lightRepoMinJobs, c.phantomGraceMs, c.hookGraceMs, c.shedNoEvidenceMs], [0.95, 50, 240_000, 120_000, 900_000]);
     const d = tiersConfigFromEnv({});
     assert.deepEqual([d.lightRepoShare, d.lightRepoMinJobs, d.shedNoEvidenceMs], [0.9, 20, 1_800_000]);
+    assert.equal(d.lightOnlyLabel, 'light-only');
+    assert.equal(tiersConfigFromEnv({ FLEET_TIERS_LIGHT_ONLY_LABEL: 'Quick ' }).lightOnlyLabel, 'quick');
+    assert.equal(tiersConfigFromEnv({ FLEET_TIERS_LIGHT_ONLY_LABEL: '' }).lightOnlyLabel, '');
   });
 });
 

@@ -127,6 +127,13 @@ export const TIERS_DEFAULTS = {
   // the standby twin.
   lightRepoShare: 0.9,
   lightRepoMinJobs: 20,
+  // A runner that carries this label is registered for short jobs only: it is
+  // no member of the heavy lane either, whatever its repo's share. No workflow
+  // asks for the label; it only says what the runner is for. Its jobs ask for
+  // another one (`light`) that heavy jobs do not. Without this, a repo whose
+  // work is mixed had its short-job runners parked with the rest every time the
+  // heavy lane filled, which is when its short jobs need them. '' turns it off.
+  lightOnlyLabel: 'light-only',
   // A Worker on a runner GitHub has reported online and idle for this long is a
   // phantom (a leftover process, a job GitHub already finished): it is left out
   // of the lane counts and reported.
@@ -217,6 +224,7 @@ export function tiersConfigFromEnv(env = {}, { localHostId = null } = {}) {
     admitResumeAfterMs: s('FLEET_TIERS_ADMIT_RESUME_AFTER_S', TIERS_DEFAULTS.admitResumeAfterMs),
     lightRepoShare: Math.min(100, int(env.FLEET_TIERS_LIGHT_REPO_PCT, TIERS_DEFAULTS.lightRepoShare * 100)) / 100,
     lightRepoMinJobs: int(env.FLEET_TIERS_LIGHT_REPO_MIN_JOBS, TIERS_DEFAULTS.lightRepoMinJobs),
+    lightOnlyLabel: String(env.FLEET_TIERS_LIGHT_ONLY_LABEL ?? TIERS_DEFAULTS.lightOnlyLabel).trim().toLowerCase(),
     phantomGraceMs: s('FLEET_TIERS_PHANTOM_GRACE_S', TIERS_DEFAULTS.phantomGraceMs),
     hookGraceMs: s('FLEET_TIERS_HOOK_GRACE_S', TIERS_DEFAULTS.hookGraceMs),
     shedNoEvidenceMs: s('FLEET_TIERS_SHED_NO_EVIDENCE_S', TIERS_DEFAULTS.shedNoEvidenceMs),
@@ -571,7 +579,8 @@ export function decideTiers({ config, now, state = null, primary, standby = [], 
   // Simulator runner, the light lane only for any other, the rest for all.
   // With two lanes, a runner of a repo whose jobs are nearly all light
   // (lightRepoShare of the hook's admissions lately) is no member of the heavy
-  // lane: a full heavy lane leaves it online for the light lane.
+  // lane: a full heavy lane leaves it online for the light lane. Nor is one
+  // registered for short jobs only (lightOnlyLabel).
   const lightRepos = new Set();
   if (split) {
     for (const [repo, c] of Object.entries(repoLanes ?? {})) {
@@ -580,9 +589,16 @@ export function decideTiers({ config, now, state = null, primary, standby = [], 
     }
   }
   const lightRepo = (r) => !isSim(r) && lightRepos.has(r.repo);
+  // Runners registered for short jobs only (lightOnlyLabel). One whose labels
+  // are unknown (GitHub did not answer) keeps its last reading, like `sole`.
+  const lightOnlyNames = new Set(!split || !cfg.lightOnlyLabel ? [] : runners
+    .filter((r) => !r.ephemeral && !isSim(r) && ((r.labels ?? []).length
+      ? lower(r.labels).includes(cfg.lightOnlyLabel)
+      : (prev.lightOnly ?? []).includes(r.name)))
+    .map((r) => r.name));
   const memberOf = (r, lane) => (lane === 'simulator' ? isSim(r)
     : lane === 'light' ? !isSim(r)
-      : lane === 'heavy' ? !lightRepo(r)
+      : lane === 'heavy' ? !lightRepo(r) && !lightOnlyNames.has(r.name)
         : true);
   const shed = {};
   // At start, with two lanes, the controller's drains are put down to the
@@ -1088,7 +1104,7 @@ export function decideTiers({ config, now, state = null, primary, standby = [], 
 
   const nextState = {
     overflow, since, reason, entryReason, atCapSince, freeSince, quietSince, shed, admit, pending, sole: [...soleNames].sort(),
-    phantomSince, disagreeSince, evidenceAt, slotAt,
+    phantomSince, disagreeSince, evidenceAt, slotAt, lightOnly: [...lightOnlyNames].sort(),
   };
   return {
     state: nextState,
@@ -1105,6 +1121,7 @@ export function decideTiers({ config, now, state = null, primary, standby = [], 
       violations,
       healed,
       lightRepos: [...lightRepos].sort(),
+      lightOnly: [...lightOnlyNames].sort(),
       phantoms,
       quietForMs,
       drainInMs: overflow === 'active' && quiet ? Math.max(0, cfg.drainAfterQuietMs - quietForMs) : null,
