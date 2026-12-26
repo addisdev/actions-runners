@@ -240,6 +240,14 @@ describe('clearing and coming back', () => {
     assert.equal(rows().length, 1);
   });
 
+  test('a runner that comes back closes its alert at once, and dying again opens a new one', () => {
+    const run = queued(WEB, T0);
+    tick(T0 + 6 * MIN, [run], [dead(WEB)]);
+    const back = tick(T0 + 7 * MIN, [run], [busy(WEB)]);
+    assert.deepEqual([back.opened.length, back.closed.length], [0, 1], 'and the young queue behind it still waits its turn');
+    assert.equal(tick(T0 + 9 * MIN, [run], [dead(WEB)]).opened.length, 1);
+  });
+
   test('a queue that gets stuck again later is a new alert', () => {
     tick(T0 + 16 * MIN, [queued(WEB, T0)], [busy(WEB)]);
     for (let m = 17; m <= 33; m++) tick(T0 + m * MIN, [], [busy(WEB)]);
