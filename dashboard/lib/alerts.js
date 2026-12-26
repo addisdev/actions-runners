@@ -656,12 +656,6 @@ export class Alerts {
   stuckQueueFindings(items, found) {
     const afterMs = this.config.stuckQueueAfterMs ?? DEFAULTS.stuckQueueAfterMs;
     const superseded = new Set();
-    // Alerts opened before the rule went per repository were keyed by workflow
-    // ("<repo> · <workflow>"), which no repository name can contain.
-    for (const [key, a] of this.open) {
-      if (a.rule === 'stuck-queue' && key.includes(' · ')) superseded.add(key);
-    }
-
     const byRepo = new Map();
     for (const d of items) {
       const spec = QUEUE_CAUSE_ALERTS[d.cause] ?? DRIFT_ALERTS['stuck-queue'];
@@ -691,6 +685,14 @@ export class Alerts {
       if (lasting.length && !this.open.has(key)) continue;
       put(key, waiting);
       if (loud) superseded.add(quietKey);
+    }
+
+    // Only a waiting queue is held open after it clears. A runner that is back is
+    // not down: most of those alerts last under five minutes, and holding one
+    // would keep a critical and its Repair button up for a runner that works.
+    // Alerts from before the rule went per repository close here too.
+    for (const [key, a] of this.open) {
+      if (a.rule === 'stuck-queue' && !key.startsWith('drift:stuck-queue:waiting') && !found.has(key)) superseded.add(key);
     }
     return superseded;
   }

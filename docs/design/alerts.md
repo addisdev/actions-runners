@@ -62,9 +62,10 @@ one fleet this rule opened 13,350 alerts and 73% of them closed within 15 minute
   repository or the role, labels no runner carries) raises its alert as soon as
   drift lists it, one per repository and cause.
 
-The alert closes when the repository's last stuck run clears. It is held for another
-15 minutes first (`stuckQueueDebounceMs`), so the next run getting stuck carries on
-the same alert; the recorded end is the moment the queue cleared.
+The alert closes when the repository's last stuck run clears. For a queue that clears
+by itself it is held for another 15 minutes first (`stuckQueueDebounceMs`), so the
+next run getting stuck carries on the same alert; the recorded end is the moment the
+queue cleared. The other kind closes at once: a runner that is back is not down.
 
 ## Nothing acts on an alert unattended
 
