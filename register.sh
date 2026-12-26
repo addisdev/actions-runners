@@ -73,8 +73,8 @@ while [ $# -gt 0 ]; do
   shift
 done
 INSTANCE="${RUNNER_INSTANCE:-1}"
-VERSION="2.337.0"
-SHA="5a2cd92908a93d7276a194e1de6008099f3e7946f3f8e14aa7a1a7b4a31fdec2"
+VERSION="2.339.1"
+SHA="7858ee3f0b31047857e4d2a5ab1858ac57dc585152033cc3c806434376826962"
 # Where the fleet lives. Defaults to this script's own directory rather than a
 # hardcoded ~/actions-runners, so a clone somewhere else registers into itself
 # instead of silently building a second fleet in a directory nobody is watching.

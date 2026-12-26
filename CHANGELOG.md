@@ -44,6 +44,8 @@ version numbers (`v0.1.0`, `v0.1.1`, etc.).
 
 ### Changed
 
+- **A new runner starts on version 2.339.1.** `register.sh` still installed 2.337.0, which GitHub stops giving jobs on
+  2026-12-25, so a runner registered after that could sit idle. Runners already registered update themselves.
 - **`cleanup.sh` asks GitHub for busy runners eight repositories at a time, 30 s
   each at most.** It asked one after another: ultra's 35 repositories at 6-9 s a
   call (2026-12-19, a slow router) took over five minutes of every pass and ran
