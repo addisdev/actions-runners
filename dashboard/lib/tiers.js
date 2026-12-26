@@ -26,6 +26,10 @@
 //             for hours and never free a slot for a parked runner. Once a run
 //             only parked runners fit has waited starveAfterMs, the lane's busy
 //             runners stop after their current job until that run has a slot.
+//   priority  a queued run of a PR with the priority label (input.queue
+//             `priority`) goes first for a slot and reserves its lane at once.
+//             It and the runs over starveAfterMs take turns, and a busy runner
+//             it needs is not stopped for another run's reservation.
 //
 // A host that CANNOT ADMIT (its hook would hold every job: the disk floor,
 // lib/admit-gate.js) gets no runner online at all, floor runners included,
@@ -282,7 +286,9 @@ const secs = (ms) => (ms >= 120_000 ? `${Math.round(ms / 60_000)}m` : `${Math.ro
  * @returns {object[]} decideTiers() queue entries; `key` tells a run's apart
  */
 export function queueEntries(q, jobs, { laneOf = null, causeOf = null } = {}) {
-  const base = { id: q.id, repo: q.repo, queuedSinceMs: q.queuedSinceMs ?? 0 };
+  const base = {
+    id: q.id, repo: q.repo, queuedSinceMs: q.queuedSinceMs ?? 0, ...(q.priority ? { priority: true, pr: q.pr ?? null } : {}),
+  };
   const lanesOf = (js) => {
     const lanes = laneOf ? [...new Set(js.filter((j) => j.name).map((j) => laneOf(q.repo, j.name)))] : [];
     return lanes.length ? lanes : null;
@@ -365,6 +371,7 @@ export function primaryRungs(verdict, runnerStates, { primaryId, primaryIsLocal,
  *   { id, key, repo, labels, queuedSinceMs, cause, lanes }
  *   `lanes`: the lanes of its queued jobs ('heavy', 'light'); missing is heavy.
  *   `key`: tells two entries of one run apart; missing is the run id.
+ *   `priority`: its PR (`pr`) carries the priority label (lib/priority.js).
  * @param {object|null} [input.hook] - the primary's admission hook as its log
  *   says now: { runners: { [name]: { lane, waiting } } }, each runner whose
  *   newest line admitted or is holding a job. Null: not known (the lane counts
@@ -786,6 +793,69 @@ export function decideTiers({ config, now, state = null, primary, standby = [], 
 
   const off = cfg.mode === 'off';
 
+  // ---- who is next for a slot ----------------------------------------------------
+  // Oldest first, runs with no job known last. A run of a PR with the priority
+  // label goes ahead of that, but not of everybody forever: whenever a labeled
+  // run uses a slot while a run over the starvation wait is queued for the same
+  // lane, the lane's next slot is owed to the oldest such run. So the two take
+  // turns, and however many PRs carry the label, a starved run is passed over
+  // at most once for each turn of its line. `given` is what the last step gave
+  // slots to; a slot is used once its runner is busy or its run left the queue.
+  // GitHub may have handed that runner an older job of the repo: that is a turn
+  // used too, and the labeled run may then reserve its lane again at once.
+  const jobKnown = (q) => (q.labels ?? []).length > 0;
+  const labeled = (q) => Boolean(q.priority) && jobKnown(q);
+  const longWaitMs = cfg.starveAfterMs > 0 ? cfg.starveAfterMs : TIERS_DEFAULTS.starveAfterMs;
+  const longWaiting = (q) => !labeled(q) && jobKnown(q) && (q.queuedSinceMs ?? 0) >= longWaitMs;
+  const laneKeys = (q) => (split ? (q.lanes?.length ? q.lanes : ['heavy']) : ['build']);
+  const nightKey = (hostId) => `night:${hostId}`;
+  const slotAt = {};
+  for (const q of queue) if (prev.slotAt?.[keyOf(q)] != null) slotAt[keyOf(q)] = clock(prev.slotAt[keyOf(q)]);
+  const given = {};
+  const give = (r, q, ks) => {
+    if (labeled(q) || longWaiting(q)) given[r.name] = { key: keyOf(q), label: labeled(q), lanes: ks };
+  };
+  const owed = { ...(prev.owed ?? {}) };
+  const queuedKeys = new Set(queue.map(keyOf));
+  const used = Object.entries(prev.given ?? {})
+    .filter(([name, g]) => !queuedKeys.has(g.key) || runners.some((r) => r.name === name && busy(r)))
+    .map(([, g]) => g)
+    // Labels first: one of each in the same step leaves nothing owed.
+    .sort((a, b) => Number(b.label) - Number(a.label));
+  for (const g of used) {
+    for (const k of g.lanes) {
+      if (g.label) owed[k] = true;
+      else delete owed[k];
+    }
+    if (g.label) delete slotAt[g.key];
+  }
+  for (const k of Object.keys(owed)) {
+    const waits = servable.some((q) => longWaiting(q) && (k.startsWith('night:')
+      ? standbyRunners.some((r) => nightKey(r.hostId) === k && jobFits(q, r))
+      : k === 'total' || (k === 'simulator' ? primaryRunners.some((r) => isSim(r) && jobFits(q, r)) : laneKeys(q).includes(k))));
+    if (!waits) delete owed[k];
+  }
+  // `keysOf`: the lines an entry stands in, one per lane it can take a slot of.
+  // In each, labeled and long-waiting runs alternate, starting with whichever
+  // the lane owes; everyone else follows by age. `tie`: the key that decides
+  // between the heads of two lanes.
+  const lineUp = (qs, keysOf, tie) => {
+    const sorted = [...qs].sort((a, b) => (Number(jobKnown(b)) - Number(jobKnown(a)))
+      || ((b.queuedSinceMs ?? 0) - (a.queuedSinceMs ?? 0)));
+    if (!sorted.some(labeled)) return sorted;
+    const seen = {};
+    const rank = new Map(sorted.map((q) => {
+      if (!labeled(q) && !longWaiting(q)) return [q, Number.MAX_SAFE_INTEGER];
+      return [q, Math.min(...keysOf(q).map((k) => {
+        const line = `${labeled(q)}:${k}`;
+        seen[line] = (seen[line] ?? 0) + 1;
+        return 2 * seen[line] + (Boolean(owed[k]) === labeled(q) ? 1 : 0);
+      }))];
+    }));
+    const late = (q) => Number(Boolean(owed[tie]) === labeled(q));
+    return sorted.sort((a, b) => (rank.get(a) - rank.get(b)) || (late(a) - late(b)));
+  };
+
   // ---- the night rule for standby hosts (header, "THE NIGHT RULE") --------------
   const nightMode = TIER_MODES.includes(night?.mode) ? night.mode : 'off';
   const nightOn = !off && nightMode !== 'off' && Boolean(night?.active);
@@ -806,11 +876,10 @@ export function decideTiers({ config, now, state = null, primary, standby = [], 
         && !operatorDrained(o) && ((online(o) && !o.drainState) || own(o)));
       // Runs only this host can take come first; the rest only while the
       // overflow tier is active, as they would without the rule.
-      const wanted = servable
-        .filter((q) => mine.some((r) => jobFits(q, r)))
+      const wanted = lineUp(servable.filter((q) => mine.some((r) => jobFits(q, r))), () => [nightKey(h.id)], nightKey(h.id))
         .map((q) => ({ q, only: !elsewhere(q) }))
         .filter(({ q, only }) => only || (overflow === 'active' && overflowRunners.some((r) => r.hostId === h.id && jobFits(q, r))))
-        .sort((a, b) => (Number(b.only) - Number(a.only)) || ((b.q.queuedSinceMs ?? 0) - (a.q.queuedSinceMs ?? 0)));
+        .sort((a, b) => Number(b.only) - Number(a.only));
       const waitingRuns = new Set();
       const onlyRuns = new Set();
       for (const { q, only } of wanted) {
@@ -826,6 +895,7 @@ export function decideTiers({ config, now, state = null, primary, standby = [], 
           continue;
         }
         nightSlot.set(r.name, q.id);
+        give(r, q, [nightKey(h.id)]);
         left -= 1;
       }
       nightHosts[h.id] = { id: h.id, name: h.name ?? h.id, busy: busyN, maxBusy: nightMax, slots, waiting: waitingRuns.size, onlyWaiting: onlyRuns.size };
@@ -966,16 +1036,43 @@ export function decideTiers({ config, now, state = null, primary, standby = [], 
   //  - one GitHub holds itself (a concurrency group), which reads as waiting for
   //    a host while its runners are parked: its wait counts from the last step it
   //    had a slot, so it reserves again only after another starveAfterMs.
+  //
+  // A run of a PR with the priority label (labeled()) differs in four ways:
+  //  - it goes first for a slot (lineUp above, which also keeps the starved
+  //    runs moving), also on a twinned runner for a heavy job, unless a
+  //    standby runner that fits is idle and will take it now;
+  //  - it reserves a full lane at once, not after starveAfterMs, and also when
+  //    a busy runner of its repo is awake. The one thing that makes it wait is
+  //    having been offered an awake, idle runner without starting: GitHub is
+  //    holding it;
+  //  - in a lane whose hook already holds jobs no slot ever frees here: the
+  //    held jobs take each one. Its runner is brought back over the cap then,
+  //    and the hook, which reads the same label, starts its job next. Only
+  //    when nothing older of the repo is queued for that runner: GitHub would
+  //    hand it that job, which has no label and would sit in the hook's line
+  //    spending its own timeout. And not while the lane owes a starved run;
+  //  - GitHub, not this controller, picks which of a repo's queued jobs a
+  //    runner takes, normally the oldest. With one runner, the labeled run
+  //    starts only after its repo's older jobs, so waking the runner once is
+  //    not enough: a busy runner it needs is `kept`, i.e. left out of the
+  //    reservations below (and called back if one had already stopped it),
+  //    until the run has started. While a starved run waits for the lane,
+  //    kept runners leave it at least one slot (so in a lane of one, none is
+  //    kept, and the turns above decide), so one repo's backlog cannot hold
+  //    the lane either.
   const slotted = new Map();
   const slots = {};
   const reserved = new Map();
   const starving = [];
-  const slotAt = {};
-  for (const q of queue) if (prev.slotAt?.[keyOf(q)] != null) slotAt[keyOf(q)] = clock(prev.slotAt[keyOf(q)]);
-  const jobKnown = (q) => (q.labels ?? []).length > 0;
+  const kept = new Map();
   const starved = (q) => cfg.starveAfterMs > 0 && jobKnown(q)
     && Math.min(q.queuedSinceMs ?? 0, now - (slotAt[keyOf(q)] ?? -Infinity)) >= cfg.starveAfterMs
     && !primaryBlocked && !awakeFor(q);
+  const idleTwin = (q) => standbyRunners.some((r) => jobFits(q, r) && online(r) && !r.drainState && !busy(r));
+  // A labeled run GitHub is not itself holding, as far as can be told.
+  const pressing = (q) => labeled(q) && !primaryBlocked && now - (slotAt[keyOf(q)] ?? -Infinity) >= longWaitMs;
+  const firstAtGitHub = (q, r) => !servable.some((o) => o.id !== q.id && jobKnown(o) && jobFits(o, r)
+    && (o.queuedSinceMs ?? 0) > (q.queuedSinceMs ?? 0));
   const awakeFor = (q) => [...primaryRunners, ...standbyRunners].some((r) => jobFits(q, r) && online(r) && !r.drainState);
   if (park) {
     for (const [k, l] of Object.entries(lanes)) slots[k] = primaryBlocked ? 0 : Math.max(0, l.cap - l.busy);
@@ -997,8 +1094,8 @@ export function decideTiers({ config, now, state = null, primary, standby = [], 
     // `servable` leaves out runs GitHub itself is holding (concurrency-block,
     // which lib/queue-cause.js now reports only while a runner that fits is
     // idle and online): a slot kept for one would sit unused.
-    const waiting = [...servable].sort((a, b) => (Number(jobKnown(b)) - Number(jobKnown(a)))
-      || ((b.queuedSinceMs ?? 0) - (a.queuedSinceMs ?? 0)));
+    const waiting = lineUp(servable, laneKeys, 'total');
+    const joined = new Set();
     for (const q of waiting) {
       const fit = primaryRunners.filter((r) => jobFits(q, r) && parkable(r) && !slotted.has(r.name));
       const order = (xs) => xs.find((x) => !x.drainState)
@@ -1007,21 +1104,46 @@ export function decideTiers({ config, now, state = null, primary, standby = [], 
       // Twinless runners first: a twinned one has somewhere else to go.
       const r = order(fit.filter((x) => !twinOf(x))) ?? order(fit);
       if (!r) continue;
-      const ks = (q.lanes?.length ? q.lanes : ['heavy'])
+      const options = (q.lanes?.length ? q.lanes : ['heavy'])
         .map((lane) => meter(r, lane))
-        .filter((x) => !twinOf(r) || x.includes('light'))
-        .find((x) => x.every((k) => slots[k] > 0));
+        .filter((x) => !twinOf(r) || x.includes('light') || (labeled(q) && !idleTwin(q)));
+      const ks = options.find((x) => x.every((k) => slots[k] > 0));
       if (!ks) {
-        if (starved(q)) {
-          const full = [...new Set((q.lanes?.length ? q.lanes : ['heavy']).flatMap((lane) => meter(r, lane)))].filter((k) => slots[k] <= 0);
+        const full = [...new Set((labeled(q) ? options : (q.lanes?.length ? q.lanes : ['heavy']).map((lane) => meter(r, lane))).flat())]
+          .filter((k) => slots[k] <= 0);
+        if (full.length && pressing(q) && full.some((k) => lanes[k].held > 0)
+          && !full.some((k) => owed[k] || joined.has(k)) && firstAtGitHub(q, r)) {
+          for (const k of full) joined.add(k);
+          slotted.set(r.name, q.id);
+          give(r, q, options[0]);
+        } else if (labeled(q) ? full.length && cfg.starveAfterMs > 0 && pressing(q) : starved(q)) {
           for (const k of full) if (!reserved.has(k)) reserved.set(k, q);
-          starving.push({ run: q.id, repo: q.repo, queuedForMs: q.queuedSinceMs, lanes: full });
+          starving.push({
+            run: q.id, repo: q.repo, queuedForMs: q.queuedSinceMs, lanes: full, ...(labeled(q) ? { priority: true, pr: q.pr ?? null } : {}),
+          });
         }
-        continue;
+      } else {
+        spend(ks);
+        slotted.set(r.name, q.id);
+        give(r, q, ks);
       }
-      spend(ks);
-      slotted.set(r.name, q.id);
-      slotAt[keyOf(q)] = now;
+      // A labeled run's wait counts from an idle runner it did not take, not
+      // from a resume still on its way.
+      if (slotted.has(r.name) && (!labeled(q) || (online(r) && !r.drainState))) slotAt[keyOf(q)] = now;
+    }
+
+    const starvedIn = (k) => servable.some((q) => !labeled(q) && starved(q) && (k === 'total'
+      || (k === 'simulator' ? primaryRunners.some((r) => isSim(r) && jobFits(q, r)) : laneKeys(q).includes(k))));
+    const keptIn = {};
+    for (const q of primaryBlocked ? [] : waiting.filter(labeled)) {
+      if (Object.values(given).some((g) => g.key === keyOf(q))) continue;
+      const mine = primaryRunners.filter((r) => jobFits(q, r) && busy(r) && !operatorDrained(r) && !kept.has(r.name));
+      const r = mine.find((x) => !x.drainState) ?? mine[0];
+      if (!r) continue;
+      const ks = lanesOf(r);
+      if (ks.some((k) => starvedIn(k) && (keptIn[k] ?? 0) >= lanes[k].cap - 1)) continue;
+      for (const k of ks) keptIn[k] = (keptIn[k] ?? 0) + 1;
+      kept.set(r.name, q.id);
     }
   }
 
@@ -1037,7 +1159,11 @@ export function decideTiers({ config, now, state = null, primary, standby = [], 
         const freeFor = Math.min(...lanesOf(p).map((k) => lanes[k].freeForMs));
         want(p, 'resume', 'primary', Number.isFinite(freeFor) ? `lane below cap for ${secs(freeFor)}` : 'no lane to shed');
       } else if (slotted.has(p.name)) {
-        want(p, 'resume', 'primary', `a host slot is free for queued run ${slotted.get(p.name)}`);
+        want(p, 'resume', 'primary', given[p.name]?.label
+          ? `next in its lane: queued priority run ${slotted.get(p.name)}`
+          : `a host slot is free for queued run ${slotted.get(p.name)}`);
+      } else if (kept.has(p.name)) {
+        want(p, 'resume', 'primary', `stays awake after its job: queued priority run ${kept.get(p.name)} needs it`);
       }
       // Otherwise it stays drained: onto its twin, or parked with its jobs
       // queued at GitHub.
@@ -1056,10 +1182,11 @@ export function decideTiers({ config, now, state = null, primary, standby = [], 
     // So is one in a lane a starved run has reserved.
     if (!online(p)) continue;
     if (busy(p) && lane !== 'admission') {
+      if (kept.has(p.name)) continue;
       const k = lanesOf(p).find((x) => reserved.has(x) && shed[x].on && lanes[x].atCap);
       if (k) {
         const q = reserved.get(k);
-        want(p, 'drain', 'primary', `${k} lane reserved for run ${q.id} (${String(q.repo).split('/').pop()}), queued ${secs(q.queuedSinceMs)} behind parked runners: stops after its current job`);
+        want(p, 'drain', 'primary', `${k} lane reserved for ${labeled(q) ? 'priority ' : ''}run ${q.id} (${String(q.repo).split('/').pop()}), queued ${secs(q.queuedSinceMs)} behind parked runners: stops after its current job`);
       }
       continue;
     }
@@ -1104,7 +1231,7 @@ export function decideTiers({ config, now, state = null, primary, standby = [], 
 
   const nextState = {
     overflow, since, reason, entryReason, atCapSince, freeSince, quietSince, shed, admit, pending, sole: [...soleNames].sort(),
-    phantomSince, disagreeSince, evidenceAt, slotAt, lightOnly: [...lightOnlyNames].sort(),
+    phantomSince, disagreeSince, evidenceAt, slotAt, given, owed, lightOnly: [...lightOnlyNames].sort(),
   };
   return {
     state: nextState,
@@ -1136,8 +1263,9 @@ export function decideTiers({ config, now, state = null, primary, standby = [], 
       },
       // Parked runners kept or brought online this step, by the queued run
       // each one's slot is for, and the lane slots left over.
-      // `starving`: the runs a lane is reserved for, oldest first.
-      release: park ? { slots, runners: Object.fromEntries(slotted), starving } : null,
+      // `starving`: the runs a lane is reserved for, in the order they are next
+      // (`priority`: for its label). `kept`: busy runners a labeled run needs.
+      release: park ? { slots, runners: Object.fromEntries(slotted), starving, kept: Object.fromEntries(kept) } : null,
       // Standby runners no runner outside the overflow tier can stand in for,
       // kept online like the floor.
       sole: [...soleNames].sort(),

@@ -395,5 +395,6 @@ struct PriorityLabelTests {
         let t = PriorityLabel.text(repo: "acme/app", pr: 12, on: true)
         #expect(t.contains("cockpit priority app 12 --off"))
         #expect(t.contains("not GitHub's queue"))
+        #expect(t.contains("only after this repo's older jobs"))
     }
 }

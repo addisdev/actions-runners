@@ -543,6 +543,16 @@ with its own token, as `/api/run-status` does, cached 30 s per PR. A removed
 label sends the job back to its place by arrival. No daemon, no priority: the
 job waits in arrival order.
 
+**When the repo's runner is parked.** The hook sees a job only once it is on a
+runner. With [standby tiers](design/tiers.md) on, a repository's runners can be
+parked while the lane is full, and its jobs wait in GitHub's queue. The tiers
+controller reads the label for those: a queued run of a labeled PR gets the next
+slot in its lane, and a parked runner is woken for it. Runs that have waited
+over 30 minutes (`FLEET_TIERS_STARVE_AFTER_S`) take turns with labeled ones, one
+slot each, so labels cannot hold them back forever. A label counts within a few
+minutes. `FLEET_ADMIT_PRIORITY=off` turns this off too. The rules:
+[a run with the priority label](design/tiers.md#a-run-with-the-priority-label).
+
 **Starvation guard.** A job without the label that has waited
 `FLEET_ADMIT_PRIORITY_STARVE_MIN` minutes (45) while a priority job was ahead
 of it stops yielding: it joins the priority line in its arrival order, so,
@@ -559,11 +569,15 @@ began logs `hold-reason`, so the dashboard shows why a job waits now, and
 every line of a priority job carries `priority` (`label` or `starved`) and
 `pr`.
 
-**What it cannot do.** It orders the host's admission slots, not GitHub's
-queue. A job still queued at GitHub for a runner of its repository (every
-runner of that repo busy) is handed the next free runner in GitHub's order,
-and only then reaches the hook and goes first. When the owner's PR is in a
-repo whose runners are all taken, it still waits for one of them to finish.
+**What it cannot do.** It orders the host's slots, not GitHub's queue. GitHub
+picks which of a repository's queued jobs a runner takes, normally the oldest it
+fits. In a repository with one runner, a labeled PR therefore starts only after
+that repository's older queued jobs, and those have no label of their own: each
+waits for its slot in the hook by arrival. The controller keeps the runner awake
+until the labeled run has started, so it does not wait for a new slot between
+two of them, unless that would leave a run that has waited too long no slot in
+the lane. To get past the older jobs, cancel the runs you no longer need or
+register a second runner for the repository.
 
 ## Night cap
 

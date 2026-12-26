@@ -389,7 +389,7 @@ judge the host by the limits the hooks actually enforce. After changing any of t
 
 ### Priority lane variables
 
-[Priority lane](admission-and-scaling.md#priority-lane): a PR carrying the label takes the next free slot in its lane.
+[Priority lane](admission-and-scaling.md#priority-lane): a PR carrying the label takes the next free slot in its lane. The [standby tiers](design/tiers.md#a-run-with-the-priority-label) read the first two as well, for runs still queued at GitHub.
 
 | Variable | Default | What it does |
 |---|---|---|

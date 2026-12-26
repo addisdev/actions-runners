@@ -82,3 +82,54 @@ test('prOfRun takes this repo\'s PR, not one whose base is another repo', () => 
   assert.equal(prOfRun({}, 'acme/app'), null);
   assert.equal(prOfRun(null, 'acme/app'), null);
 });
+
+// Lets the background reads that queued() starts finish.
+const settle = () => new Promise((resolve) => { setImmediate(resolve); });
+
+test('queued(): answers from the last reading, one label read per PR and window, and no run read', async () => {
+  let names = ['Priority'];
+  const { jp, calls, advance } = harness({ labels: () => names });
+  const runs = [1, 2, 3].map((id) => ({ id, repo: 'acme/app', prNumber: 12 }));
+  const ask = (over) => jp.queued(runs, { everyMs: 60_000, ...over });
+  assert.equal(ask().size, 0, 'nothing read yet, and the caller does not wait for it');
+  await settle();
+  assert.deepEqual([...ask()], [[1, 12], [2, 12], [3, 12]]);
+  for (let i = 0; i < 10; i++) { advance(5_000); ask(); await settle(); }
+  assert.deepEqual(calls, { run: 0, labels: 1 });
+  names = [];
+  advance(20_000);
+  ask();
+  await settle();
+  assert.equal(ask().size, 0, 'a removed label is seen after the window');
+  assert.deepEqual(calls, { run: 0, labels: 2 });
+});
+
+test('queued(): skips runs of no PR and repos not served, and starts at most maxReads', async () => {
+  const { jp, calls } = harness({ labels: ['priority'] });
+  jp.queued([{ id: 1, repo: 'acme/app', prNumber: null }, { id: 2, repo: 'other/secret', prNumber: 3 }]);
+  await settle();
+  assert.equal(calls.labels, 0);
+  const many = [1, 2, 3, 4, 5].map((n) => ({ id: n, repo: 'acme/app', prNumber: n }));
+  jp.queued(many, { maxReads: 2 });
+  await settle();
+  assert.equal(calls.labels, 2);
+  assert.equal(jp.queued(many, { maxReads: 2 }).size, 2, 'the ones not read yet come next');
+  await settle();
+  assert.equal(calls.labels, 4);
+});
+
+test('queued(): while GitHub does not answer the last reading stands, for a while', async () => {
+  let names = ['priority'];
+  const { jp, calls, advance } = harness({ labels: () => { if (!names) throw new Error('boom'); return names; } });
+  const ask = () => jp.queued([{ id: 1, repo: 'acme/app', prNumber: 12 }], { everyMs: 60_000, keepMs: 600_000 });
+  ask();
+  await settle();
+  names = null;
+  advance(300_000);
+  assert.equal(ask().size, 1);
+  await settle();
+  assert.equal(ask().size, 1);
+  assert.equal(calls.labels, 2, 'a failure is not asked again before the window');
+  advance(300_000);
+  assert.equal(ask().size, 0);
+});

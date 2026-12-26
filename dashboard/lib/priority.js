@@ -13,6 +13,13 @@
 // cached: a run's PR never changes (cached for good, up to MAX_ENTRIES), and a
 // PR's labels are read at most once per ttlMs however many of its jobs ask.
 // Only repos this fleet serves are looked up, as in run-status.js.
+//
+// The tiers controller (lib/tiers.js) asks the same about runs still queued at
+// GitHub, whose runner may be parked: queued(). It never waits for GitHub: it
+// answers from the last reading and refreshes in the background, so a new label
+// counts a step or two later. The run's PR is already in the snapshot, so a PR
+// costs one label read per everyMs however many of its runs are queued, and an
+// unchanged answer is a 304, which does not count against the allowance.
 
 const REPO = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 const RUN = /^\d{1,20}$/;
@@ -38,6 +45,44 @@ export class JobPriority {
     this.now = now;
     this.prOfRun = new Map();
     this.labels = new Map();
+    this.waiting = new Map();
+  }
+
+  /**
+   * Which queued runs belong to a PR with the label, as last read.
+   * @param {{id: (string|number), repo: string, prNumber: number|null}[]} runs
+   * @param {object} [opts]
+   * @param {string} [opts.label]
+   * @param {number} [opts.everyMs] - how old a PR's reading may get
+   * @param {number} [opts.maxReads] - reads started per call, the longest unread first
+   * @param {number} [opts.keepMs] - how long a reading stands while GitHub does not answer
+   * @returns {Map<(string|number), number>} run id to PR number
+   */
+  queued(runs, { label = DEFAULT_PRIORITY_LABEL, everyMs = 60_000, maxReads = 20, keepMs = 600_000 } = {}) {
+    const want = (LABEL.test(label ?? '') ? label : DEFAULT_PRIORITY_LABEL).toLowerCase();
+    const at = this.now();
+    const out = new Map();
+    const prs = new Map();
+    for (const run of runs) {
+      if (!Number.isInteger(run.prNumber) || !REPO.test(run.repo ?? '') || !this.knownRepo(run.repo)) continue;
+      const key = `${run.repo}#${run.prNumber}`;
+      const seen = this.waiting.get(key) ?? { askedAt: -Infinity, readAt: -Infinity, names: [] };
+      prs.set(key, { seen, repo: run.repo, pr: run.prNumber });
+      this.waiting.set(key, seen);
+      if (at - seen.readAt < keepMs && seen.names.some((n) => String(n).toLowerCase() === want)) out.set(run.id, run.prNumber);
+    }
+    // A PR with nothing queued any more is forgotten.
+    for (const key of this.waiting.keys()) if (!prs.has(key)) this.waiting.delete(key);
+    const due = [...prs.values()].filter(({ seen }) => at - seen.askedAt >= everyMs)
+      .sort((a, b) => (a.seen.askedAt === b.seen.askedAt ? 0 : a.seen.askedAt - b.seen.askedAt));
+    for (const { seen, repo, pr } of due.slice(0, maxReads)) {
+      seen.askedAt = at;
+      this.labelsFor(repo, pr).then((names) => {
+        seen.names = names;
+        seen.readAt = this.now();
+      }, () => { /* the last reading stands for keepMs; asked again after everyMs */ });
+    }
+    return out;
   }
 
   /**
