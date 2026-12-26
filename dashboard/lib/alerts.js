@@ -65,6 +65,13 @@ export const DEFAULTS = {
   // most within a minute, 199 of them within 5 minutes of the runner coming back
   // from a drain. Every one notified.
   offlineSettleMs: 5 * 60 * 1000,
+  // How long a queued job must have waited before a queue that clears by itself
+  // raises an alert, and how long that alert outlives its last stuck run. In the
+  // 28 days to 2026-12-26 this rule opened 13,350 of about 16,300 alerts, and 73%
+  // of them closed within 15 minutes. Replaying those days' jobs with
+  // both windows, once per repository, gives 880. See stuckQueueFindings().
+  stuckQueueAfterMs: 15 * 60 * 1000,
+  stuckQueueDebounceMs: 15 * 60 * 1000,
   // How long a runner must have run zero jobs before the unused-runner alert fires.
   unusedRunnerWindowMs: 7 * 24 * 60 * 60 * 1000,
   // A runner_state row the collector has not refreshed for this long is a runner
@@ -110,9 +117,13 @@ const DRIFT_ALERTS = {
 };
 
 // The one alert a host-wide offline condition raises, and the rules whose
-// alerts wait out offlineDebounceMs before closing.
+// alerts wait out a window (the config key named here) before closing.
 const OFFLINE_HOST_KEY = 'host:offline';
-const DEBOUNCED_RULES = new Set(['offline', 'offline-host']);
+const DEBOUNCED_RULES = new Map([
+  ['offline', 'offlineDebounceMs'],
+  ['offline-host', 'offlineDebounceMs'],
+  ['stuck-queue', 'stuckQueueDebounceMs'],
+]);
 
 // One entry per queue cause, because the severity of a stuck job depends
 // entirely on why it is stuck.
@@ -122,12 +133,15 @@ const DEBOUNCED_RULES = new Set(['offline', 'offline-host']);
 // until a person intervenes. A capacity shortage is a warning because the
 // autoscaler may well clear it without help, and a probable dispatch delay is
 // informational because the usual outcome is that it resolves in seconds.
+//
+// `lasting` marks the causes no amount of waiting fixes: they speak as soon as
+// they are seen. Every other cause has to outlast stuckQueueAfterMs.
 const QUEUE_CAUSE_ALERTS = {
   'telemetry-unavailable': { severity: 'info', title: 'Queue diagnosis unavailable' },
-  unserved: { severity: 'critical', title: 'No runner exists for this repo' },
-  'role-unserved': { severity: 'warning', title: 'No runner exists for this job role' },
-  'label-mismatch': { severity: 'critical', title: 'Job labels match no runner' },
-  'runner-down': { severity: 'critical', title: 'Runner is down and work is queued' },
+  unserved: { lasting: true, severity: 'critical', title: 'No runner exists for this repo' },
+  'role-unserved': { lasting: true, severity: 'warning', title: 'No runner exists for this job role' },
+  'label-mismatch': { lasting: true, severity: 'critical', title: 'Job labels match no runner' },
+  'runner-down': { lasting: true, severity: 'critical', title: 'Runner is down and work is queued' },
   'concurrency-block': { severity: 'warning', title: 'Run held before GitHub dispatch' },
   'host-saturation': { severity: 'warning', title: 'Host is saturated and work is queued' },
   'repo-capacity': { severity: 'warning', title: 'Every runner for this repo is busy' },
@@ -135,6 +149,33 @@ const QUEUE_CAUSE_ALERTS = {
   // Held on purpose (lib/night-cap.js); it starts as slots free or at the end.
   'night-cap': { severity: 'info', title: 'Held by the night cap' },
 };
+
+const SEVERITY_ORDER = { critical: 0, warning: 1, info: 2 };
+
+// One finding for a repository's stuck runs. The loudest and then longest-waiting
+// run gives it its title, evidence and advice; the rest are listed.
+function stuckQueueAlert(key, repo, runs) {
+  const sorted = [...runs].sort((a, b) =>
+    SEVERITY_ORDER[a.severity] - SEVERITY_ORDER[b.severity] || (b.waitedMs ?? 0) - (a.waitedMs ?? 0));
+  const [lead] = sorted;
+  // Its own wait, not drift's `detail`, which counts from the start of the run.
+  const line = (d) => (d.waitedMs == null ? d.detail
+    : `waiting ${Math.round(d.waitedMs / 60000)}m${d.cause ? ` — ${d.cause}` : ''}`);
+  const shown = sorted.slice(0, 5).map((d) => `  · ${d.subject.split(' · ').pop()}: ${line(d)}`);
+  if (sorted.length > shown.length) shown.push(`  · and ${sorted.length - shown.length} more`);
+  return {
+    key,
+    rule: 'stuck-queue',
+    severity: lead.severity,
+    title: `${lead.spec.title}: ${repo.split('/').pop()}`,
+    body: [
+      `${sorted.length} run${sorted.length === 1 ? '' : 's'} stuck in the queue:\n${shown.join('\n')}`,
+      lead.evidence?.length ? `\nEvidence:\n${lead.evidence.map((e) => `  · ${e}`).join('\n')}` : null,
+      lead.hint ? `\n${lead.hint}` : null,
+      lead.confidence ? `\n(${lead.confidence} confidence)` : null,
+    ].filter(Boolean).join(''),
+  };
+}
 
 // The condition, not the instance it was noticed on.
 //
@@ -255,6 +296,7 @@ export class Alerts {
     const found = new Map();
     const add = (key, rule, severity, title, body) => found.set(key, { key, rule, severity, title, body });
     const offline = [];
+    const stuck = [];
 
     for (const d of snapshot.drift ?? []) {
       const meta = DRIFT_ALERTS[d.kind];
@@ -264,30 +306,8 @@ export class Alerts {
         continue;
       }
 
-      // A stuck queue is not one condition, it is seven, and they do not all
-      // deserve the same words or the same severity. Before the classifier every
-      // one of them arrived as "Run is stuck in the queue", which told whoever
-      // was woken up nothing about whether to add a runner, fix a label, or go
-      // back to sleep.
-      //
-      // The cause is part of the KEY, deliberately. A run whose diagnosis changes
-      // from a capacity shortage to a downed runner is new information and gets a
-      // new alert, while the same diagnosis holding for an hour stays one open
-      // interval rather than re-announcing itself every tick.
-      if (d.kind === 'stuck-queue' && d.cause) {
-        const spec = QUEUE_CAUSE_ALERTS[d.cause] ?? { severity: meta.severity, title: meta.title };
-        // Low confidence means the evidence was circumstantial. Waking someone
-        // for a guess is how a channel gets muted, so those stay informational
-        // and are visible on the dashboard without being pushed anywhere.
-        const severity = d.confidence === 'low' ? 'info' : spec.severity;
-        add(`drift:stuck-queue:${d.cause}:${d.subject}`, 'stuck-queue', severity,
-          `${spec.title}: ${d.subject}`,
-          [
-            d.detail,
-            d.evidence?.length ? `\nEvidence:\n${d.evidence.map((e) => `  · ${e}`).join('\n')}` : null,
-            d.hint ? `\n${d.hint}` : null,
-            d.confidence ? `\n(${d.confidence} confidence)` : null,
-          ].filter(Boolean).join(''));
+      if (d.kind === 'stuck-queue') {
+        stuck.push(d);
         continue;
       }
 
@@ -297,6 +317,7 @@ export class Alerts {
 
     const host = snapshot.host ?? {};
     const superseded = this.offlineFindings(offline, host, add, now);
+    for (const key of this.stuckQueueFindings(stuck, found)) superseded.add(key);
 
     if (host.diskFreeGb != null) {
       const critical = host.diskFreeGb < c.diskCriticalGb;
@@ -612,6 +633,68 @@ export class Alerts {
     return superseded;
   }
 
+  // Stuck runs, one alert per repository instead of one per workflow and cause.
+  //
+  // A stuck queue is not one condition, it is ten, and they do not all deserve
+  // the same words, severity or patience. They fall in two groups:
+  //
+  //   LASTING  no runner, no matching label, a runner that is down. Nobody but a
+  //            person fixes these, so each speaks as soon as drift reports it.
+  //            The cause stays in the key: the fix depends on it, and Cockpit's
+  //            repair button and the timeline read it there.
+  //   WAITING  everything else clears by itself, usually within minutes. It
+  //            speaks once a job has waited stuckQueueAfterMs, and the cause is
+  //            not in the key: "busy" and "saturated" trade places all day, and
+  //            each trade used to be a new alert.
+  //
+  // Waiting has two keys because an open alert never gets louder: Cockpit
+  // announces a key once. Low-confidence causes open the quiet one, a louder
+  // cause replaces it, and the loud one then stays until the repository's last
+  // stuck run clears.
+  //
+  // Returns the keys that close at once instead of waiting out the debounce.
+  stuckQueueFindings(items, found) {
+    const afterMs = this.config.stuckQueueAfterMs ?? DEFAULTS.stuckQueueAfterMs;
+    const superseded = new Set();
+    // Alerts opened before the rule went per repository were keyed by workflow
+    // ("<repo> · <workflow>"), which no repository name can contain.
+    for (const [key, a] of this.open) {
+      if (a.rule === 'stuck-queue' && key.includes(' · ')) superseded.add(key);
+    }
+
+    const byRepo = new Map();
+    for (const d of items) {
+      const spec = QUEUE_CAUSE_ALERTS[d.cause] ?? DRIFT_ALERTS['stuck-queue'];
+      const repo = d.repo ?? d.subject;
+      if (!byRepo.has(repo)) byRepo.set(repo, []);
+      // Low confidence means the evidence was circumstantial. Waking someone for
+      // a guess is how a channel gets muted, so those stay informational.
+      byRepo.get(repo).push({ ...d, spec, severity: d.confidence === 'low' ? 'info' : spec.severity });
+    }
+
+    for (const [repo, runs] of byRepo) {
+      const put = (key, group) => found.set(key, stuckQueueAlert(key, repo, group));
+
+      const lasting = runs.filter((d) => d.spec.lasting);
+      for (const cause of new Set(lasting.map((d) => d.cause))) {
+        put(`drift:stuck-queue:${cause}:${repo}`, lasting.filter((d) => d.cause === cause));
+      }
+
+      const waiting = runs.filter((d) => !d.spec.lasting && (d.waitedMs ?? Infinity) >= afterMs);
+      if (!waiting.length) continue;
+      const loudKey = `drift:stuck-queue:waiting:${repo}`;
+      const quietKey = `drift:stuck-queue:waiting-info:${repo}`;
+      const loud = this.open.has(loudKey) || waiting.some((d) => d.severity !== 'info');
+      const key = loud ? loudKey : quietKey;
+      // The repository already has an alert that needs a person; a second one
+      // about its queue would only repeat it.
+      if (lasting.length && !this.open.has(key)) continue;
+      put(key, waiting);
+      if (loud) superseded.add(quietKey);
+    }
+    return superseded;
+  }
+
   // The cause worth putting in an alert title, or null.
   //
   // 'job-failed' returns null on purpose. "Started failing" already means a step
@@ -684,13 +767,15 @@ export class Alerts {
   reconcile(found, now, superseded = new Set()) {
     const opened = [];
     const closed = [];
-    const debounceMs = this.config.offlineDebounceMs ?? DEFAULTS.offlineDebounceMs;
 
     for (const [key, a] of found) {
       const existing = this.open.get(key);
       if (existing) {
         // Back inside the debounce: the same alert carries on.
         if (this.clearing.delete(key)) delete existing.clearing_since;
+        // One alert stands for whichever runs are stuck now, so its words follow
+        // them. The stored row keeps the words it opened with.
+        if (a.rule === 'stuck-queue') Object.assign(existing, { title: a.title, body: a.body });
         continue;
       }
       this.insert.run(key, a.rule, a.severity, a.title, a.body, now, null, 0);
@@ -707,7 +792,9 @@ export class Alerts {
       // moment it actually cleared, so the recorded duration stays the outage
       // and not the outage plus the wait.
       const since = this.clearing.get(key) ?? now;
-      if (DEBOUNCED_RULES.has(alert.rule) && !superseded.has(key) && now - since < debounceMs) {
+      const window = DEBOUNCED_RULES.get(alert.rule);
+      const debounceMs = window ? this.config[window] ?? DEFAULTS[window] : 0;
+      if (!superseded.has(key) && now - since < debounceMs) {
         this.clearing.set(key, since);
         alert.clearing_since = since;
         continue;

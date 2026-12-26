@@ -278,6 +278,19 @@ export function gitHubDisagreement(r, hasJob = false) {
   return r?.ghDisagrees ?? ownLifeEvidence(r, hasJob);
 }
 
+// How long a queued run has really waited, for deciding whether to interrupt
+// someone (lib/alerts.js). GitHub puts a run back to `queued` whenever none of its
+// jobs is running, so a run forty minutes old whose last job was created seconds
+// ago reads "queued 40m". The oldest job still queued is the one waiting; a run
+// with no job list is as old as the run.
+function longestQueuedJobMs(run, queuedSince, now) {
+  const since = (run.jobs ?? [])
+    .filter((j) => j.status === 'queued')
+    .map((j) => new Date(j.createdAt).getTime())
+    .filter(Number.isFinite);
+  return now - (since.length ? Math.max(queuedSince, Math.min(...since)) : queuedSince);
+}
+
 export function deriveDrift({ runners, elsewhere, active, repos, now = Date.now(), classify = null }) {
   const drift = [];
   const add = (severity, kind, subject, detail, hint, extra = null) =>
@@ -375,7 +388,10 @@ export function deriveDrift({ runners, elsewhere, active, repos, now = Date.now(
       new Date(run.startedAt ?? run.createdAt).getTime()
     );
     const waited = now - queuedSince;
+    // Five minutes puts a run on the page. The alert waits longer, by its own
+    // clock (`waitedMs`): see stuckQueueFindings in lib/alerts.js.
     if (waited < 5 * 60 * 1000) continue;
+    const waitedMs = longestQueuedJobMs(run, queuedSince, now);
 
     // The classifier, when supplied, replaces what used to be a single question
     // — is a runner idle? — with a diagnosis. That question separated only two
@@ -396,6 +412,7 @@ export function deriveDrift({ runners, elsewhere, active, repos, now = Date.now(
         c.recommended,
         {
           repo: run.repo,
+          waitedMs,
           cause: c.cause,
           confidence: c.confidence,
           evidence: c.evidence,
@@ -417,7 +434,7 @@ export function deriveDrift({ runners, elsewhere, active, repos, now = Date.now(
       idle
         ? 'an idle runner is not picking this up — check that runs-on: matches its labels'
         : 'every runner for this repo is busy',
-      { repo: run.repo, capacityShortage: !idle });
+      { repo: run.repo, waitedMs, capacityShortage: !idle });
   }
 
   // Repos with workflows and no runner are deliberately NOT drift. Drift means

@@ -97,7 +97,7 @@ silent from whichever side you happen to be looking at.
 | `offline` | listener alive locally, GitHub says offline |
 | `orphan` | running here, deregistered on GitHub — it will never receive a job |
 | `label-mismatch` | sibling runners with different extra labels; the odd one out never matches `runs-on:` |
-| `stuck-queue` | queued 5+ min while a runner for that repo sits idle |
+| `stuck-queue` | queued 5+ min, with the reason it is waiting; [the alert waits longer](design/alerts.md#a-stuck-queue-speaks-once-per-repository) |
 
 Two things are deliberately **not** drift, because each has its own section and
 listing them twice buries the rows that need acting on: repos with workflows

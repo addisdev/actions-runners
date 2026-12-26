@@ -48,6 +48,24 @@ a runner attached to a repo that has gone quiet — there is an `×` on the row.
 See [Dismissing alerts](dismissing.md), which suppresses the noise without
 closing the interval.
 
+## A stuck queue speaks once per repository
+
+The dashboard, `cockpit why` and `cockpit wait` show a queued run and its cause from
+the start. The alert waits, because most queues move by themselves: over 28 days on
+one fleet this rule opened 13,350 alerts and 73% of them closed within 15 minutes.
+
+- **A queue that clears by itself** (busy runners, a saturated host, a night cap, a
+  slow dispatch) raises one alert per repository once a job has waited 15 minutes
+  (`stuckQueueAfterMs`), however many runs are stuck and however often the cause
+  changes. The wait is the queued job's own, not the age of its run.
+- **A queue that never clears by itself** (a runner that is down, no runner for the
+  repository or the role, labels no runner carries) raises its alert as soon as
+  drift lists it, one per repository and cause.
+
+The alert closes when the repository's last stuck run clears. It is held for another
+15 minutes first (`stuckQueueDebounceMs`), so the next run getting stuck carries on
+the same alert; the recorded end is the moment the queue cleared.
+
 ## Nothing acts on an alert unattended
 
 An alert notifies; it does not repair. The response to `launchd-dead`,

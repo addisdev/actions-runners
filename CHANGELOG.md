@@ -42,6 +42,16 @@ version numbers (`v0.1.0`, `v0.1.1`, etc.).
   instead of 2,971; at four times that size, 2,959 instead of 11,648
   (`dashboard/scripts/rehearse-growth.mjs`).
 
+### Changed
+
+- **The stuck-queue alert means a stuck queue.** It opened after five minutes, once per
+  workflow and cause, so an ordinary busy hour was dozens of alerts that closed by
+  themselves. A queue that clears by itself now raises one alert per repository, after
+  a job has waited 15 minutes, and a change of cause or a short gap keeps the same
+  alert. A runner that is down, a missing runner and labels nothing carries still
+  speak as before. The dashboard and Cockpit show a young queue as they did. New alert
+  settings: `stuckQueueAfterMs` and `stuckQueueDebounceMs`. See `docs/design/alerts.md`.
+
 ### Fixed
 
 - **The `priority` label now counts for a PR whose runner is parked.** Only the

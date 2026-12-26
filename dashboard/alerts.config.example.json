@@ -33,6 +33,8 @@
   "offlineHostThreshold": 3,
   "offlineDebounceMs": 900000,
   "offlineSettleMs": 300000,
+  "stuckQueueAfterMs": 900000,
+  "stuckQueueDebounceMs": 900000,
 
   "macos": true,
   "webhook": null
