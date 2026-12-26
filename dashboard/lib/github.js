@@ -284,6 +284,11 @@ export class RateWindows {
   }
 }
 
+// How long a repository's new address is used before its old name is tried again:
+// somebody may have given the old name to another repository since.
+const MOVED_MS = 6 * 60 * 60_000;
+const REPO_PATH = /^https:\/\/api\.github\.com\/repos\/([^/?]+\/[^/?]+)/;
+
 export class GitHub {
   constructor({ log, cacheMax = ETAG_CACHE_MAX }) {
     this.token = null;
@@ -300,6 +305,7 @@ export class GitHub {
     // is written by whichever request happened to finish last. Errors are thrown
     // and the caller aggregates them per tick.
     this.transientRetries = 0;
+    this.moved = new Map(); // a renamed repository's old name -> { to: its lasting address, until }
     // By hour of the clock, so "what did this daemon spend" needs no log. A 304
     // costs nothing, which is why it is counted apart from what does.
     this.usage = { hour: null, previous: null };
@@ -418,6 +424,29 @@ export class GitHub {
     }
   }
 
+  // A repository that was renamed answers its old name with a redirect, and a
+  // redirect is never a free 304: with the runner folders still named the old way,
+  // each unchanged answer cost a call, some 400 an hour for one repository, and
+  // fetch() followed it so quietly that nothing here counted it (2026-12-26). So the
+  // redirect is taken once, counted, and the new address asked from then on.
+  async follow(url, headers, path) {
+    const old = REPO_PATH.exec(url)?.[1].toLowerCase(); const known = this.moved.get(old);
+    const at = known?.until > Date.now() ? url.replace(REPO_PATH, known.to) : url;
+    const res = await fetch(at, { headers, redirect: 'manual', signal: AbortSignal.timeout(20000) });
+    const to = res.status >= 301 && res.status <= 308 && res.status !== 304 ? res.headers.get('location') : null;
+    if (!to) return res;
+    this.count(path, res.status);
+    this.windows.seen(res.headers, {});
+    const next = new URL(to, at); const lasting = /^https:\/\/api\.github\.com\/repositories\/\d+/.exec(next.href)?.[0];
+    if (old && lasting && (res.status === 301 || res.status === 308)) {
+      if (!known) this.log?.(`github: ${old} has another name now; asking for it at ${lasting.replace(`${API}/`, '')}`);
+      this.moved.set(old, { to: lasting, until: Date.now() + MOVED_MS });
+    }
+    // The login goes to GitHub's API and nowhere else.
+    const { Authorization, ...rest } = headers;
+    return fetch(next, { headers: next.origin === API ? headers : rest, signal: AbortSignal.timeout(20000) });
+  }
+
   // Returns { data, notModified, status }. `data` is the cached body on a 304,
   // so callers never have to care which one they got.
   //
@@ -458,7 +487,7 @@ export class GitHub {
 
       let res;
       try {
-        res = await fetch(url, { headers, signal: AbortSignal.timeout(20000) });
+        res = await this.follow(url, headers, path);
       } catch (err) {
         // A timeout or a dropped connection is exactly as transient as a 503.
         lastProblem = new Error(`${path}: ${err.message}`);

@@ -21,6 +21,11 @@ version numbers (`v0.1.0`, `v0.1.1`, etc.).
 
 ### Fixed
 
+- **A renamed repository no longer costs a call for every unchanged answer.** Its
+  runner folders keep the old name, GitHub answers that with a redirect, and a
+  redirect is never free. The daemon followed it without counting it: about 400
+  calls an hour for one repository, shown as spent by others on the login. It now
+  takes the redirect once, counts it, and asks at the new address for six hours.
 - **A run GitHub will never start no longer heads the queue.** A run can be left
   "queued" on GitHub with no jobs at all, and cancel, force-cancel and delete are
   then all refused. Five made on 2026-12-07 were still there 18 days later: the
