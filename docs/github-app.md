@@ -40,6 +40,15 @@ A repository the App is not installed on is always polled. So is one whose runne
 
 To see what more repositories or more CI would cost, with and without events, run `node dashboard/scripts/rehearse-growth.mjs --repos 60 --jobs 600 --times 4`. It plays an hour against a pretend GitHub and sends nothing.
 
+## How many more repositories fit
+
+Each repository the dashboard follows costs calls, so the allowance limits how many there can be. The dashboard keeps
+how full each hour of the last day got (`state/github-hours.json`) and writes the answer to `state/checks.json` every
+ten minutes, as the `github-room` check: how many more repositories fit at today's calls for each before the busiest
+hour would reach 60%. It counts the 50 calls an hour GitHub adds for each new repository, up to 12,500. The check turns to a
+warning when fewer than 20 fit, and to a failure when an hour ran out. It is an estimate from the average repository
+(`dashboard/lib/room.js`); one with a lot of CI costs more.
+
 ## What the App may do
 
 Read code, checks, statuses, pull requests and runner lists; re-run, cancel and start Actions runs. It cannot push, merge, or register a runner.
