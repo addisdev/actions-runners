@@ -29,8 +29,11 @@ Read code, checks, statuses, pull requests and runner lists; re-run, cancel and 
 ## What stays on the login
 
 - Billing: GitHub shows it to a person, not to an App.
-- Anything the App is refused for want of permission, such as a runner's registration token. The log names it once an hour.
-- Everything, for five minutes at a time, while the App's token cannot be had. The log says why.
+- One kind of call on one repository, for an hour, after the App is refused it for want of permission, such as a runner's registration token.
+- A private repository the App is not installed on, for an hour at a time.
+- Everything, for five minutes at a time, while the App cannot be used: no token can be had, GitHub refuses a new one, or the installation is suspended.
+
+The log says each of these once. A call the App made too fast is not one of them: it waits, as the login would.
 
 ## Take it away
 

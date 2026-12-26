@@ -44,6 +44,7 @@ export function setupServer({ name, hookUrl, port, out, fetch: f = fetch, done =
   const server = http.createServer(async (req, res) => {
     // Only the page itself, by its own name: another site open in the same browser gets nothing here.
     if (req.method !== 'GET' || !/^(127\.0\.0\.1|localhost):\d+$/.test(req.headers.host ?? '')) return send(res, 403, page('Not here', ''));
+    if (!URL.canParse(req.url, `http://127.0.0.1:${port}`)) return send(res, 400, page('Not an address', ''));
     const url = new URL(req.url, `http://127.0.0.1:${port}`);
     try {
       if (url.pathname === '/') {

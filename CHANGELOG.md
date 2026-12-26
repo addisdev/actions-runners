@@ -22,13 +22,17 @@ version numbers (`v0.1.0`, `v0.1.1`, etc.).
   (`dashboard/scripts/github-app-setup.mjs`, two presses) and the daemon reads
   GitHub as the App: 5,000 calls an hour plus 50 for each repository past 20, and
   none of the login's. Billing stays on the login, and the login stands in when
-  the App has no permission or its key fails. A token is new every hour, and
+  the App has no permission, is not installed on a repository, is suspended or
+  its key fails. A token is new every hour, and
   GitHub's ETags change with it; the daemon works out the new ones, so unchanged
   answers stay free. Off until `FLEET_GITHUB_APP_ID` is set. See
   `docs/github-app.md`.
 
 ### Fixed
 
+- **A short wait no longer cuts a long one short.** When GitHub says to wait 40
+  minutes and another answer, already on its way, says one minute, the daemon now
+  keeps the longer wait.
 - **A run GitHub will never start no longer heads the queue.** A run can be left
   "queued" on GitHub with no jobs at all, and cancel, force-cancel and delete are
   then all refused. Five made on 2026-12-07 were still there 18 days later: the

@@ -196,15 +196,18 @@ export const ETAG_CACHE_MAX = 3000;
 // set up, `login` for the person whose `gh` this is. Billing belongs to a person
 // and an App cannot read it, so those few calls a day stay on the login.
 const LOGIN_ONLY = /(^|\/)settings\/billing\//;
-// How long the login stands in after the App's token could not be had, and after
-// the App was refused one kind of call it has no permission for.
+// How long the login stands in after the App itself failed (no token, a refused
+// one, a suspended installation), and after it was refused one repository or one
+// kind of call there.
 const APP_RETRY_MS = 5 * 60_000;
 const APP_REFUSED_MS = 60 * 60_000;
-const NOT_FOR_APP = /not accessible by integration/i;
+const APP_SUSPENDED = /installation has been suspended/i;
 
 /** One kind of call: method and path without the repository, ids or query. */
 const callKind = (method, path) => `${method} ${String(path).replace(/^https:\/\/api\.github\.com\//, '').replace(/^\//, '')
   .split('?')[0].replace(/^repos\/[^/]+\/[^/]+/, 'repos/:repo').replace(/\/\d+/g, '/:n')}`;
+/** The repository a path is about, as one spelling; null for a path about none. */
+const repoIn = (path) => /(?:^|\/)repos\/([^/?]+\/[^/?]+)/.exec(path)?.[1].toLowerCase() ?? null;
 
 const ACCEPT = 'application/vnd.github+json';
 
@@ -325,7 +328,8 @@ export class GitHub {
     this.log = log;
     this.app = app; // lib/app-token.js, or null
     this.appFailedUntil = 0;
-    this.notForApp = new Map(); // kind of call -> when to try the App again
+    this.notForApp = new Map(); // a repository, or a kind of call in one -> when to try the App again
+    this.appSaw = new Set(); // repositories that have answered the App, so a 404 there is a real one
     this.cacheMax = cacheMax;
     // Both in least-recently-used order: a hit or a store moves its URL to the
     // end, and the front is evicted past cacheMax.
@@ -461,16 +465,16 @@ export class GitHub {
 
   // Who a call goes out as, and with what. The login stands in whenever the App
   // can't: a wrong key or a missing permission must not blind the dashboard.
-  async authFor(path, method = 'GET') {
-    const now = Date.now();
-    if (this.who === 'app' && !LOGIN_ONLY.test(path) && !(this.notForApp.get(callKind(method, path)) > now)) {
+  async authFor(path, method = 'GET', as = null) {
+    const now = Date.now(); const repo = repoIn(path);
+    const shut = (k) => this.notForApp.get(k) > now;
+    if (as !== 'login' && this.who === 'app' && !LOGIN_ONLY.test(path) && !shut(repo) && !shut(`${callKind(method, path)} ${repo}`)) {
       try {
         const token = await this.app.token();
         this.tokenSource = 'app';
         return { who: 'app', token };
       } catch (err) {
-        this.appFailedUntil = Date.now() + APP_RETRY_MS;
-        this.log?.(`WARN github: no token from the GitHub App (${err.message}); using the login for ${APP_RETRY_MS / 60_000} min`);
+        this.appFailed(`no token from the GitHub App (${err.message})`);
       }
     }
     if (!this.token) await this.resolveToken();
@@ -478,13 +482,40 @@ export class GitHub {
     return { who: 'login', token: this.token };
   }
 
-  // The App has no permission for this kind of call. True when the login should try it.
-  refusedForApp(who, method, path, body) {
-    if (who !== 'app' || !NOT_FOR_APP.test(body)) return false;
-    const kind = callKind(method, path);
-    this.notForApp.set(kind, Date.now() + APP_REFUSED_MS);
-    this.log?.(`WARN github: the App may not ${kind}; using the login for it`);
-    return true;
+  appFailed(why) {
+    if (Date.now() >= this.appFailedUntil) this.log?.(`WARN github: ${why}; using the login for ${APP_RETRY_MS / 60_000} min`);
+    this.appFailedUntil = Date.now() + APP_RETRY_MS;
+  }
+
+  // The App was refused, for something other than its allowance. Who should ask
+  // again: 'app' with a new token, 'login', or null when the refusal stands. Every
+  // one of these answers means nothing was done, so a POST may be sent again too.
+  afterRefusal({ who, token, method, path, status, body = '', retried }) {
+    if (who !== 'app') return null;
+    const repo = repoIn(path); const kind = callKind(method, path);
+    if (status === 401) {
+      // One token GitHub no longer takes, or a key it no longer takes at all: a
+      // new token tells which.
+      this.app.drop(token);
+      if (!retried) return 'app';
+      this.appFailed('GitHub refuses a new token of the App (401)');
+      return 'login';
+    }
+    if (status === 403) {
+      if (APP_SUSPENDED.test(body)) { this.appFailed('the App is suspended'); return 'login'; }
+      if (![...this.notForApp.keys()].some((k) => k?.startsWith(`${kind} `))) this.log?.(`WARN github: the App may not ${kind}; using the login for it`);
+      this.notForApp.set(`${kind} ${repo}`, Date.now() + APP_REFUSED_MS);
+      return 'login';
+    }
+    // A private repository the App is not installed on answers 404 to everything.
+    return status === 404 && repo && !this.appSaw.has(repo) ? 'login' : null;
+  }
+
+  // The login got an answer where the App got 404: the App is not installed there.
+  outsideApp(path) {
+    const repo = repoIn(path);
+    if (!(this.notForApp.get(repo) > Date.now())) this.log?.(`WARN github: the App cannot see ${repo}; using the login for it`);
+    this.notForApp.set(repo, Date.now() + APP_REFUSED_MS);
   }
 
   async resolveToken() {
@@ -523,8 +554,10 @@ export class GitHub {
   // 429 and rate-limit 403s are deliberately NOT retried: they need backoff on a
   // timescale of minutes (rateLimitBackoffUntil), and retrying immediately makes
   // it worse.
-  async get(path, { etag = true, attempts = 3 } = {}) {
-    const { who, token } = await this.authFor(path);
+  async get(path, { etag = true, attempts = 3, as = null, retried = false } = {}) {
+    const { who, token } = await this.authFor(path, 'GET', as);
+    const refused = (status, body) => this.afterRefusal({ who, token, method: 'GET', path, status, body, retried });
+    const askAgain = (next) => this.get(path, { etag, attempts, as: next === 'login' ? 'login' : null, retried: true });
     if (Date.now() < this.backoff[who]) {
       throw Object.assign(
         new Error(`${path}: GitHub rate-limit backoff until ${new Date(this.backoff[who]).toISOString()}`),
@@ -563,6 +596,8 @@ export class GitHub {
       // body is read, another answer may have changed that.
       const window = this.windows.seen(res.headers, { free: res.status === 304, who: this.windowTag(who) });
 
+      if (who === 'app' && (res.ok || res.status === 304)) this.appSaw.add(repoIn(path));
+
       if (res.status === 304) {
         this.strikes[who] = 0;
         this.touch(url);
@@ -572,27 +607,32 @@ export class GitHub {
       if (res.status === 401) {
         // A rotated or expired token: drop it so the next call re-resolves rather
         // than every subsequent request failing identically until a restart.
-        if (who === 'app') this.app.drop(); else this.token = null;
+        const next = refused(401);
+        if (next) return askAgain(next);
+        if (this.token === token) this.token = null;
         throw new Error(`${path}: 401 unauthorized (token dropped, will re-resolve)`);
       }
 
       if (res.status === 429 || res.status === 403) {
         const body = await res.text().catch(() => '');
-        if (this.refusedForApp(who, 'GET', path, body)) return this.get(path, { etag, attempts });
         const retryAfterS = Number(res.headers.get('retry-after'));
         const limited = res.status === 429 || window?.remaining === 0
           || Number.isFinite(retryAfterS) && retryAfterS > 0
           || /secondary rate limit/i.test(body);
         if (!limited) {
+          const next = refused(res.status, body);
+          if (next) return askAgain(next);
           throw Object.assign(new Error(`${path}: ${res.status} ${body.slice(0, 200)}`), { status: res.status });
         }
-        const until = this.backoff[who] = rateLimitBackoffUntil({
+        // Never sooner than what an earlier answer asked for: a minute's wait for a
+        // burst used to cut short the wait for an empty window.
+        const until = this.backoff[who] = Math.max(this.backoff[who], rateLimitBackoffUntil({
           now: Date.now(),
           retryAfterS,
           remaining: window?.remaining,
           resetAt: window?.resetAt ?? 0,
           strikes: this.strikes[who],
-        });
+        }));
         if (window?.remaining !== 0) this.strikes[who]++;
         const message = `${path}: ${res.status} rate limited (${window?.remaining ?? '?'} of ${window?.limit ?? '?'} left); backing off until ${new Date(until).toISOString()} ${body.slice(0, 120)}`;
         this.log?.(`WARN github: ${message}`);
@@ -608,6 +648,8 @@ export class GitHub {
 
       if (!res.ok) {
         const body = await res.text().catch(() => '');
+        const next = refused(res.status, body);
+        if (next) { const got = await askAgain(next); this.outsideApp(path); return got; }
         throw Object.assign(new Error(`${path}: ${res.status} ${body.slice(0, 200)}`), { status: res.status });
       }
 
@@ -627,8 +669,8 @@ export class GitHub {
 
   // Mutations. Separate from get() because these must never be retried blindly
   // and must never consult the ETag cache — a cached 304 on a POST is nonsense.
-  async post(path, body) {
-    const { who, token } = await this.authFor(path, 'POST');
+  async post(path, body, { as = null, retried = false } = {}) {
+    const { who, token } = await this.authFor(path, 'POST', as);
     const url = `${API}/${path.replace(/^\//, '')}`;
     const res = await fetch(url, {
       method: 'POST',
@@ -645,9 +687,15 @@ export class GitHub {
     this.count(path, res.status);
     this.windows.seen(res.headers, { who: this.windowTag(who) });
     const text = await res.text().catch(() => '');
-    // Refused for want of permission, so nothing happened: the one case where
-    // sending it again, as the login, is safe.
-    if (res.status === 403 && this.refusedForApp(who, 'POST', path, text)) return this.post(path, body);
+    // Refused before anything was done: the one case where sending it again is
+    // safe. A 403 for going too fast is not one of them.
+    const tooFast = res.status === 403 && (/rate limit/i.test(text) || res.headers.get('retry-after') || res.headers.get('x-ratelimit-remaining') === '0');
+    const next = res.ok || tooFast ? null : this.afterRefusal({ who, token, method: 'POST', path, status: res.status, body: text, retried });
+    if (next) {
+      const got = await this.post(path, body, { as: next === 'login' ? 'login' : null, retried: true });
+      if (res.status === 404) this.outsideApp(path);
+      return got;
+    }
     if (!res.ok) {
       const err = new Error(`${res.status} ${text.slice(0, 300)}`);
       err.status = res.status;

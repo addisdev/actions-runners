@@ -1,6 +1,7 @@
 import { test, describe, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { createVerify, generateKeyPairSync } from 'node:crypto';
+import http from 'node:http';
 import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -18,7 +19,7 @@ const reset = Math.floor(Date.now() / 1000) + 1800;
 const rate = (limit, left) => ({ 'x-ratelimit-limit': `${limit}`, 'x-ratelimit-remaining': `${left}`, 'x-ratelimit-reset': `${reset}` });
 
 /** GitHub, as far as these tests need it: tokens app-1, app-2, ... for the App, `me` for the login. */
-function fakeGitHub({ answer = () => ({ v: 1 }), refuse = () => false, etag = (auth, body) => etagFor(auth, body) } = {}) {
+function fakeGitHub({ answer = () => ({ v: 1 }), refuse = () => false, fail = () => null, etag = (auth, body) => etagFor(auth, body) } = {}) {
   const calls = []; let minted = 0;
   const f = async (url, { method = 'GET', headers = {}, body } = {}) => {
     const path = url.replace('https://api.github.com', ''); const auth = headers.Authorization;
@@ -27,11 +28,13 @@ function fakeGitHub({ answer = () => ({ v: 1 }), refuse = () => false, etag = (a
     if (path === '/app/installations/7/access_tokens') return reply(201, { token: `app-${++minted}`, expires_at: new Date(Date.now() + 3_600_000).toISOString() });
     const isApp = auth.startsWith('Bearer app-'); const h = isApp ? rate(7100, 7000) : rate(5000, 10);
     if (isApp && refuse(method, path)) return reply(403, { message: 'Resource not accessible by integration' }, h);
+    const [bad, message, extra] = fail(auth.slice(7), path) ?? []; if (bad) return reply(bad, { message }, { ...h, ...extra });
     const data = answer(path); const tag = etag(auth, JSON.stringify(data));
     return headers['If-None-Match'] === tag ? reply(304, null, h) : reply(200, data, { ...h, etag: tag });
   };
   return { f, calls, api: () => calls.filter((c) => !c.path.startsWith('/app/')) };
 }
+const who = (calls) => calls.map((c) => c.auth.slice('Bearer '.length));
 async function withGitHub(opts, fn) {
   const real = globalThis.fetch; const fake = fakeGitHub(opts); globalThis.fetch = fake.f; const logs = [];
   try {
@@ -87,11 +90,37 @@ describe('GitHub with an App', () => {
     await gh.get('repos/o/r/contents/a'); app.drop(); assert.equal((await gh.get('repos/o/r/contents/a')).status, 304); assert.equal(api()[1].prior, '"blob"');
   }));
   test('no permission: the login does it, once told, and the POST happens once', () => withGitHub({ refuse: (m, p) => p.endsWith('/registration-token') }, async ({ gh, api, logs }) => {
-    await gh.post('repos/o/r/actions/runners/registration-token'); await gh.post('repos/o/s/actions/runners/registration-token'); await gh.post('repos/o/r/actions/runs/5/rerun');
-    assert.deepEqual(api().map((c) => c.auth), ['Bearer app-1', 'Bearer me', 'Bearer me', 'Bearer app-1']); assert.equal(logs.filter((l) => /may not POST/.test(l)).length, 1);
+    for (const r of ['r', 'r', 's']) await gh.post(`repos/o/${r}/actions/runners/registration-token`); await gh.post('repos/o/r/actions/runs/5/rerun');
+    assert.deepEqual(who(api()), ['app-1', 'me', 'me', 'app-1', 'me', 'app-1'], 'one refusal speaks for one repository'); assert.equal(logs.filter((l) => /may not POST/.test(l)).length, 1);
   }));
   test('a broken key falls back to the login and says so', () => withGitHub({}, async ({ gh, app, api, logs }) => {
     app.keyFile = join(dir, 'gone.pem'); await gh.get('repos/o/r/actions/runs'); assert.equal(api()[0].auth, 'Bearer me'); assert.equal(gh.tokenSource, 'gh-keychain'); assert.match(logs[0], /using the login/);
+  }));
+  test('a token GitHub refuses is replaced once; when the new one is refused too, the login stands in', () => {
+    let dead = (t) => t === 'app-1';
+    return withGitHub({ fail: (t) => (dead(t) ? [401, 'Bad credentials'] : null) }, async ({ gh, api, calls, logs }) => {
+      await gh.get('repos/o/r/actions/runs'); assert.deepEqual(who(api()), ['app-1', 'app-2']); assert.equal(gh.tokenSource, 'app');
+      dead = (t) => t.startsWith('app-'); await Promise.all(Array.from({ length: 30 }, (_, i) => gh.get(`repos/o/r${i}/actions/runs`)));
+      assert.equal(calls.filter((c) => c.path.endsWith('access_tokens')).length, 3, 'thirty refusals, one new token'); assert.equal(gh.tokenSource, 'gh-keychain');
+      const n = api().length; await gh.get('repos/o/z'); assert.deepEqual(who(api().slice(n)), ['me']); assert.equal(logs.filter((l) => /refuses a new token/.test(l)).length, 1);
+    });
+  });
+  test('a suspended App: the login answers, for every repository', () => withGitHub({ fail: (t) => (t === 'me' ? null : [403, 'This installation has been suspended']) }, async ({ gh, api, logs }) => {
+    await gh.get('repos/o/r/actions/runs'); await gh.get('repos/o/s/actions/runs'); assert.deepEqual(who(api()), ['app-1', 'me', 'me']); assert.match(logs[0], /suspended/);
+  }));
+  test('a repository the App is not installed on is read as the login; a real 404 stays one', () => {
+    const fail = (t, p) => (p.includes('/gone') || t !== 'me' && p.includes('/o/out/') ? [404, 'Not Found'] : null);
+    return withGitHub({ fail }, async ({ gh, api, logs }) => {
+      await gh.get('repos/o/out/actions/runs'); await gh.get('repos/O/Out/pulls'); assert.deepEqual(who(api()), ['app-1', 'me', 'me']); assert.equal(logs.length, 1);
+      await gh.get('repos/o/in/actions/runs'); const n = api().length; await assert.rejects(gh.get('repos/o/in/gone'), { status: 404 }); assert.deepEqual(who(api().slice(n)), ['app-1'], 'the App has read this one before');
+      await assert.rejects(gh.get('repos/o/new/gone'), { status: 404 }); await gh.get('repos/o/new/pulls'); assert.equal(who(api()).at(-1), 'app-1', 'neither could read it, so nothing was learned');
+    });
+  });
+  test('a POST the App is refused for going too fast is not sent again', () => withGitHub({ fail: () => [403, 'You have exceeded a secondary rate limit', { 'retry-after': '60' }] }, async ({ gh, api }) => {
+    await assert.rejects(gh.post('repos/o/r/actions/runs/5/rerun'), { status: 403 }); assert.equal(api().length, 1);
+  }));
+  test('a short wait never cuts a long one short', () => withGitHub({ fail: (t, p) => [403, 'secondary rate limit', { 'retry-after': p.endsWith('/long') ? '2400' : '60' }] }, async ({ gh, api }) => {
+    await Promise.allSettled([gh.get('repos/o/r/long'), gh.get('repos/o/r/short')]); assert.equal(api().length, 2); assert.ok(gh.backoffUntil > Date.now() + 2_300_000);
   }));
   test('lists what the App is installed on, newest push first', () => withGitHub({ answer: () => ({ repositories: [{ name: 'a', pushed_at: '2026-01-01T00:00:00Z' }, { name: 'b', pushed_at: '2026-02-01T00:00:00Z' }] }) }, async ({ gh, api }) => {
     assert.deepEqual((await gh.ownedRepos()).map((r) => r.name), ['b', 'a']); assert.match(api()[0].path, /^\/installation\/repositories/);
@@ -109,6 +138,7 @@ describe('the setup page', () => {
     const { server, state, files } = setupServer({ name: 'CI', hookUrl: 'https://h/x', port: 0, out, fetch: f, done: (a) => { finished = a; }, log: (m) => logs.push(m) });
     await new Promise((r) => server.listen(0, '127.0.0.1', r)); const at = (p, h) => fetch(`http://127.0.0.1:${server.address().port}${p}`, { headers: h });
     try {
+      const odd = await new Promise((ok, no) => http.get({ port: server.address().port, host: '127.0.0.1', path: '//' }, (r) => { r.resume(); ok(r.statusCode); }).on('error', no)); assert.equal(odd, 400, 'and it is still up');
       const first = await (await at('/')).text(); assert.ok(first.includes(`state=${state}`)); assert.ok(!first.includes('<script'));
       assert.equal((await at('/created?code=c&state=wrong')).status, 400); assert.ok(!existsSync(files.key));
       const made = await (await at(`/created?code=c&state=${state}`)).text(); assert.ok(made.includes('/apps/ci/installations/new'));

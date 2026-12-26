@@ -87,6 +87,6 @@ export class AppToken {
     return this.asking;
   }
 
-  /** GitHub refused the token: get a new one next time. */
-  drop() { this.current = null; }
+  /** GitHub refused this token: get a new one next time. A late refusal of an older one leaves the new one alone. */
+  drop(token = this.current?.token) { if (this.current?.token === token) this.current = null; }
 }
