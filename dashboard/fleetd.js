@@ -3044,11 +3044,22 @@ async function runTiers(snap, localRunners, now, causeFor) {
     if (hook && (!gh || !hook.run || String(hook.run) === String(gh.runId))) return hook.lane === 'light' ? 'light' : 'heavy';
     return gh?.name ? laneOf(gh.repo, gh.name) : null;
   };
+  // Queued runs of a PR with the priority label (docs/admission-and-scaling.md
+  // "Priority lane"), under the hook's own switch and label name. Read in the
+  // background: this step uses what the last reads said.
+  const priorityOn = TIERS.mode !== 'off' && !['off', '0', 'no', 'false'].includes(String(laneEnv.FLEET_ADMIT_PRIORITY ?? '').trim());
+  const fleetRepos = new Set((snap.fleetRunners ?? []).map((r) => r.repo));
+  const priorityPrs = priorityOn
+    ? jobPriority.queued((snap.queue ?? []).filter((q) => fleetRepos.has(q.repo))
+      .map((q) => ({ id: q.id, repo: q.repo, prNumber: runsById.get(q.id)?.prNumber ?? null })),
+    { label: laneEnv.FLEET_ADMIT_PRIORITY_LABEL || undefined })
+    : new Map();
   // A queued run's entries: one per label set of its queued self-hosted jobs,
   // each with its own lanes and cause.
   const entriesOf = (q) => {
     const run = runsById.get(q.id);
-    return queueEntries(q, run?.jobs, {
+    const pr = priorityPrs.get(q.id);
+    return queueEntries(pr == null ? q : { ...q, priority: true, pr }, run?.jobs, {
       laneOf: laneCaps ? laneOf : null,
       causeOf: run && causeFor ? (labels) => causeFor(run, labels) : null,
     });
@@ -3159,7 +3170,7 @@ async function runTiers(snap, localRunners, now, causeFor) {
     const released = decision.release ? Object.keys(decision.release.runners).length : 0;
     const starved = decision.release?.starving?.[0];
     const reservedFor = starved
-      ? `, ${starved.lanes.join('+')} reserved for ${String(starved.repo).split('/').pop()} run ${starved.run} (queued ${Math.round(starved.queuedForMs / 60_000)}m)`
+      ? `, ${starved.lanes.join('+')} reserved for ${starved.priority ? 'priority ' : ''}${String(starved.repo).split('/').pop()} run ${starved.run} (queued ${Math.round(starved.queuedForMs / 60_000)}m)`
       : '';
     log(`tiers[${decision.mode}${act || !decision.actions.length ? '' : ', not applied'}]: overflow ${decision.overflow} — ${decision.reason}; lanes ${laneLine || 'none'}; ${released} slotted${reservedFor}; ${what}`);
     tiersSignature = signature;

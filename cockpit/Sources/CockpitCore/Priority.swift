@@ -3,8 +3,10 @@ import Foundation
 /// `cockpit priority <repo> <pr> [--off]`: puts the priority label on a PR, or
 /// takes it off. The fleet's admission hooks give a job of a PR carrying it the
 /// next free slot in its lane on the host, ahead of jobs without it
-/// (hooks/common.sh, PRIORITY LANE; docs/admission-and-scaling.md). The label
-/// is created in the repo the first time it is needed.
+/// (hooks/common.sh, PRIORITY LANE; docs/admission-and-scaling.md), and the
+/// standby tiers wake its repo's parked runner for the next one
+/// (dashboard/lib/tiers.js). The label is created in the repo the first time it
+/// is needed.
 public enum PriorityLabel {
     public static let defaultName = "priority"
     static let color = "B60205"
@@ -37,8 +39,12 @@ public enum PriorityLabel {
             ✔ \(repo)#\(pr) has the \(label) label.
               Its jobs take the next free slot in their admission lane on the host; jobs without it
               wait while one of its jobs is waiting. A job held over the starvation guard (45 min by
-              default) still goes ahead by arrival. A job still queued at GitHub for a runner of
-              this repo waits for one first: the label orders the host's slots, not GitHub's queue.
+              default) still goes ahead by arrival.
+              If this repo's runners are parked, one is woken for the next slot within a few
+              minutes, taking turns with runs that have waited over 30 min. The label orders the
+              host's slots, not GitHub's queue: GitHub hands a runner the repo's oldest queued job
+              that fits it, so with one runner this PR starts only after this repo's older jobs.
+              The runner stays awake for them where it can.
               Off again: cockpit priority \(short) \(pr) --off
             """
         }

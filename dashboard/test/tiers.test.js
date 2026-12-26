@@ -1736,3 +1736,236 @@ describe('a run whose queued jobs ask for different labels', () => {
     assert.deepEqual(again.decision.release.starving.map((x) => x.run), [5], 'the light entry had a slot, the heavy one still waits');
   });
 });
+
+// 2026-12-26: a PR's run labeled `priority` waited behind a parked runner while
+// slots went to the oldest runs first: only the admission hook read the label,
+// and a job reaches the hook on a runner.
+describe('a queued run of a PR with the priority label', () => {
+  const LANES = { ...CONFIG, park: true, caps: { build: 8, simulator: 0, heavy: 4, light: 12, total: 14 } };
+  const shedding = (over = {}) => ({
+    overflow: 'active', since: NOW - 3 * 60 * MIN, reason: 'busy', pending: {},
+    atCapSince: { heavy: NOW - 60 * MIN }, freeSince: { light: NOW - 60 * MIN, total: NOW - 60 * MIN },
+    shed: { heavy: { on: true, since: NOW - 59 * MIN }, light: { on: false, since: null }, total: { on: false, since: null } },
+    evidenceAt: { heavy: NOW - MIN },
+    ...over,
+  });
+  const heavy = { workingLocally: true, lane: 'heavy' };
+  const web = (n, extra = {}) => runner('laptop', 'o/app-web', n, extra);
+  const db = (n, extra = {}) => runner('laptop', 'o/app-db', n, extra);
+  const api = (n, extra = {}) => runner('laptop', 'o/app-api', n, extra);
+  const run = (id, repo, ageMin, over = {}) => ({ id, repo: `o/${repo}`, labels: BASE, queuedSinceMs: ageMin * MIN, cause: 'host-saturation', lanes: ['heavy'], ...over });
+  const label = { priority: true, pr: 12 };
+  const busyWeb = (n) => Array.from({ length: n }, (_, i) => web(i + 1, heavy));
+  const step = (over) => decideTiers(input({ config: LANES, state: shedding(), ...over }));
+  const act = (r, action) => names(r.decision.actions.filter((a) => a.tier === 'primary'), action);
+
+  test('gets the free slot ahead of older runs, a starved one included', () => {
+    const runners = [...busyWeb(3), db(1, owned()), api(1, owned())];
+    const queue = (over) => [run(1, 'app-db', 14 * 60), run(2, 'app-api', 5, over)];
+    assert.deepEqual(step({ runners, queue: queue() }).decision.release.runners, { 'laptop-app-db': 1 });
+    const r = step({ runners, queue: queue(label) });
+    assert.deepEqual(r.decision.release.runners, { 'laptop-app-api': 2 });
+    assert.deepEqual(act(r, 'resume'), ['laptop-app-api']);
+    assert.match(r.decision.actions.find((a) => a.name === 'laptop-app-api').reason, /queued priority run 2/);
+  });
+
+  test('its slot used, the next one is owed to the starved run, then it is a labeled run\'s turn again', () => {
+    const queue = [run(1, 'app-db', 90), run(2, 'app-api', 5, label), run(3, 'app-api', 4, label)];
+    const parked = [db(1, owned()), api(1, owned()), api(2, owned())];
+    const a = step({ runners: [...busyWeb(3), ...parked], queue });
+    assert.deepEqual(a.decision.release.runners, { 'laptop-app-api': 2 });
+    // Not used yet: nothing changes hands while its runner starts.
+    const waiting = step({ state: { ...shedding(), given: a.state.given, owed: a.state.owed }, runners: [...busyWeb(3), db(1, owned()), api(1), api(2, owned())], queue });
+    assert.deepEqual(waiting.decision.release.runners, { 'laptop-app-api': 2 });
+    // Used: run 2 left the queue. One slot is free again.
+    const b = step({ state: { ...shedding(), given: a.state.given }, runners: [...busyWeb(2), db(1, owned()), api(1, heavy), api(2, owned())], queue: [queue[0], queue[2]] });
+    assert.equal(b.state.owed.heavy, true);
+    assert.deepEqual(b.decision.release.runners, { 'laptop-app-db': 1 });
+    const c = step({ state: { ...shedding(), given: b.state.given, owed: b.state.owed }, runners: [...busyWeb(1), db(1, heavy), api(1, heavy), api(2, owned())], queue: [run(4, 'app-db', 80), queue[2]] });
+    assert.equal(c.state.owed.heavy, undefined);
+    assert.deepEqual(c.decision.release.runners, { 'laptop-app-api-2': 3 });
+    // Two free slots: one each.
+    const two = step({ state: shedding(), runners: [...busyWeb(2), ...parked], queue });
+    assert.deepEqual(two.decision.release.runners, { 'laptop-app-api': 2, 'laptop-app-db': 1 });
+  });
+
+  test('a label in one lane owes nothing in another', () => {
+    const state = shedding({ given: { 'laptop-app-api': { key: 9, label: true, lanes: ['light', 'total'] } } });
+    const r = step({ state, runners: [...busyWeb(3), db(1, owned()), api(1, owned())], queue: [run(1, 'app-db', 90), run(2, 'app-api', 5, label)] });
+    assert.equal(r.state.owed.light, undefined, 'nobody starved waits for the light lane');
+    assert.deepEqual(r.decision.release.runners, { 'laptop-app-api': 2 });
+  });
+
+  test('in a full lane it reserves the next slot at once, not after the starvation wait', () => {
+    const runners = [...busyWeb(4), api(1, owned())];
+    const plain = step({ runners, queue: [run(2, 'app-api', 1)] });
+    assert.deepEqual(act(plain, 'drain'), []);
+    const r = step({ runners, queue: [run(2, 'app-api', 1, label)] });
+    assert.deepEqual(act(r, 'drain'), busyWeb(4).map((x) => x.name).sort());
+    assert.deepEqual(act(r, 'resume'), [], 'nothing is held in the hook: the next slot frees here');
+    assert.deepEqual(r.decision.release.starving, [{ run: 2, repo: 'o/app-api', queuedForMs: MIN, lanes: ['heavy'], priority: true, pr: 12 }]);
+    assert.match(r.decision.actions[0].reason, /reserved for priority run 2 \(app-api\)/);
+    const off = step({ config: { ...LANES, starveAfterMs: 0 }, runners, queue: [run(2, 'app-api', 1, label)] });
+    assert.deepEqual(act(off, 'drain'), [], 'FLEET_TIERS_STARVE_AFTER_S=0 turns reservations off');
+  });
+
+  test('with jobs held in the hook its runner comes back over the cap, where the hook starts its job next', () => {
+    const runners = [...busyWeb(6), api(1, owned()), db(1, owned())];
+    const over = (queue, state = shedding()) => step({ state, runners, queue }).decision.release.runners;
+    assert.deepEqual(over([run(2, 'app-api', 1, label)]), { 'laptop-app-api': 2 });
+    assert.deepEqual(over([run(2, 'app-api', 1)]), {});
+    assert.deepEqual(over([run(1, 'app-api', 9), run(2, 'app-api', 1, label)]), {},
+      'GitHub would hand the runner the older job, which has no label in the hook');
+    assert.deepEqual(over([run(2, 'app-api', 2, label), run(3, 'app-db', 1, label)]), { 'laptop-app-api': 2 }, 'one at a time');
+    assert.deepEqual(over([run(1, 'app-db', 90), run(2, 'app-api', 1, label)], shedding({ owed: { heavy: true } })), {}, 'not while a starved run is owed the slot');
+  });
+
+  test('a busy runner it needs is kept awake through a reservation, and called back if already stopping', () => {
+    const queue = [run(1, 'app-db', 90), run(5, 'app-api', 30), run(2, 'app-api', 5, label)];
+    const r = step({ runners: [...busyWeb(3), api(1, heavy), db(1, owned())], queue });
+    assert.deepEqual(act(r, 'drain'), busyWeb(3).map((x) => x.name).sort());
+    assert.deepEqual(r.decision.release.kept, { 'laptop-app-api': 2 });
+    const plain = step({ runners: [...busyWeb(3), api(1, heavy), db(1, owned())], queue: queue.slice(0, 2) });
+    assert.ok(act(plain, 'drain').includes('laptop-app-api'));
+    const back = step({ runners: [...busyWeb(3), api(1, { ...heavy, drainState: 'draining', drainBy: DRAIN_OWNER }), db(1, owned())], queue });
+    assert.deepEqual(act(back, 'resume'), ['laptop-app-api']);
+    const theirs = step({ runners: [...busyWeb(3), api(1, { ...heavy, drainState: 'draining', drainBy: null }), db(1, owned())], queue });
+    assert.deepEqual(act(theirs, 'resume'), [], 'an operator\'s drain is left alone');
+  });
+
+  test('kept runners leave a starved run\'s lane one slot', () => {
+    const repos = ['app-a', 'app-b', 'app-c', 'app-d'];
+    const runners = [...repos.map((x) => runner('laptop', `o/${x}`, 1, heavy)), db(1, owned())];
+    const labeled = repos.map((x, i) => run(10 + i, x, 5, label));
+    const r = step({ runners, queue: [run(1, 'app-db', 90), ...labeled] });
+    assert.equal(Object.keys(r.decision.release.kept).length, 3);
+    assert.equal(act(r, 'drain').length, 1);
+    assert.equal(Object.keys(step({ runners, queue: labeled }).decision.release.kept).length, 4, 'nobody starved: all of them');
+  });
+
+  test('one GitHub holds itself does not keep the lane reserved', () => {
+    // Its runner was brought back, idle and online, and the run did not start.
+    const a = step({ runners: [...busyWeb(3), api(1)], queue: [run(2, 'app-api', 5, label)] });
+    assert.deepEqual(a.state.slotAt, { 2: NOW });
+    const later = (over) => step({ state: shedding({ slotAt: a.state.slotAt, ...over }), runners: [...busyWeb(4), api(1, owned())], queue: [run(2, 'app-api', 6, label)] });
+    assert.deepEqual(later().decision.release.starving, []);
+    // But a runner that took an older job of the repo was no offer to it.
+    const took = step({ state: shedding({ slotAt: a.state.slotAt, given: a.state.given }), runners: [...busyWeb(3), api(1, heavy)], queue: [run(2, 'app-api', 6, label)] });
+    assert.deepEqual(took.state.slotAt, {});
+    // A resume still on its way is no offer either.
+    assert.deepEqual(step({ runners: [...busyWeb(3), api(1, owned())], queue: [run(2, 'app-api', 5, label)] }).state.slotAt, {});
+  });
+
+  test('a heavy one uses the primary too when its standby twin is busy, not when it is idle', () => {
+    const twin = (extra) => runner('studio', 'o/app-api', 1, extra);
+    const release = (t, over) => step({ runners: [...busyWeb(3), api(1, owned()), t], queue: [run(2, 'app-api', 5, over)] }).decision.release.runners;
+    assert.deepEqual(release(twin(heavy), label), { 'laptop-app-api': 2 });
+    assert.deepEqual(release(twin(heavy)), {});
+    assert.deepEqual(release(twin(), label), {});
+  });
+
+  test('nothing for it on a primary that cannot admit, or with no job known', () => {
+    const runners = [...busyWeb(3), api(1, owned())];
+    const blocked = step({ primary: { id: 'laptop', lastHeartbeat: NOW, rungs: [], cannotAdmit: { reason: 'disk' } }, runners, queue: [run(2, 'app-api', 5, label)] });
+    assert.deepEqual(blocked.decision.release.runners, {});
+    assert.deepEqual(blocked.decision.release.kept, {});
+    const leftover = step({ runners: [...runners, db(1, owned())], queue: [run(2, 'app-api', 5, { ...label, labels: [], lanes: null }), run(1, 'app-db', 1)] });
+    assert.deepEqual(leftover.decision.release.runners, { 'laptop-app-db': 1 });
+  });
+
+  test('the night rule\'s slots on a standby host go to it first, and then to the starved run', () => {
+    const night = { mode: 'enforce', active: true, maxBusy: 1, until: '06:00' };
+    const s = (repo, extra = {}) => runner('studio', repo, 1, extra);
+    const queue = [run(1, 'app-x', 90), run(2, 'app-y', 5, label)];
+    const a = step({ night, runners: [s('o/app-x', owned()), s('o/app-y', owned())], queue });
+    assert.deepEqual(a.decision.night.slotted, { 'studio-app-y': 2 });
+    const b = step({ night, state: shedding({ given: a.state.given }), runners: [s('o/app-x', owned()), s('o/app-y', owned())], queue: [queue[0], run(3, 'app-y', 1, label)] });
+    assert.deepEqual(b.decision.night.slotted, { 'studio-app-x': 1 });
+  });
+
+  test('queueEntries carries the label to every entry of the run', () => {
+    const q = { id: 7, repo: 'o/app', labels: BASE, queuedSinceMs: 1, cause: null, priority: true, pr: 12 };
+    const jobs = [{ name: 'a', status: 'queued', labels: BASE }, { name: 'b', status: 'queued', labels: [...BASE, 'ci'] }];
+    assert.deepEqual(queueEntries(q, jobs).map((e) => [e.priority, e.pr]), [[true, 12], [true, 12]]);
+    assert.ok(!('priority' in queueEntries({ ...q, priority: false }, jobs)[0]));
+  });
+
+  // A host with `cap` heavy slots. GitHub hands each online, free runner its
+  // repo's oldest queued job; the hook starts held jobs labeled first, then by
+  // arrival; a drained runner stops after its job; the controller steps every
+  // 50 s. `arrive(t)` adds jobs { repo, pr, min }.
+  function simulate({ cap, repos, seed, arrive = () => [], hours = 12, until = () => false }) {
+    const STEP = 50 * SEC;
+    const config = { ...LANES, caps: { ...LANES.caps, heavy: cap } };
+    const rs = Object.entries(repos).flatMap(([repo, { n, awake }]) => Array.from({ length: n }, (_, i) => ({ repo, n: i + 1, drain: !awake, job: null })));
+    let id = 0;
+    const jobs = [];
+    const add = (j, t) => jobs.push({ id: ++id, at: t - (j.ageMin ?? 0) * MIN, start: null, end: null, runner: null, ...j });
+    for (const j of seed) add(j, NOW);
+    let state = shedding();
+    let most = 0;
+    for (let now = NOW; now < NOW + hours * 60 * MIN && !until(jobs); now += STEP) {
+      for (const j of arrive(now - NOW, STEP)) add(j, now);
+      for (const r of rs) {
+        if (r.job?.start != null && now - r.job.start >= r.job.min * MIN) { r.job.end = now; r.job = null; }
+        if (!r.job && !r.drain) {
+          const next = jobs.filter((j) => j.repo === r.repo && !j.runner).sort((a, b) => a.at - b.at)[0];
+          if (next) { next.runner = r; next.came = now; r.job = next; }
+        }
+      }
+      const running = () => rs.filter((r) => r.job?.start != null).length;
+      for (const j of rs.map((r) => r.job).filter((x) => x && x.start == null).sort((a, b) => Number(Boolean(b.pr)) - Number(Boolean(a.pr)) || a.came - b.came)) {
+        if (running() < cap) j.start = now;
+      }
+      most = Math.max(most, running());
+      const runners = rs.map((r) => runner('laptop', `o/${r.repo}`, r.n, {
+        ...(r.job ? heavy : {}),
+        ...(r.drain ? { drainState: r.job ? 'draining' : 'drained', drainBy: DRAIN_OWNER, ...(r.job ? {} : { ghStatus: 'offline' }) } : {}),
+      }));
+      const queue = jobs.filter((j) => !j.runner).map((j) => run(j.id, j.repo, (now - j.at) / MIN, j.pr ? { priority: true, pr: j.pr } : {}));
+      const d = decideTiers(input({ config, runners, queue, state, now }));
+      state = d.state;
+      for (const a of d.decision.actions) rs[runners.findIndex((x) => x.name === a.name)].drain = a.action === 'drain';
+    }
+    assert.ok(most <= cap, 'never more than the cap');
+    return jobs;
+  }
+  const waited = (j) => (j.start - NOW) / MIN;
+
+  test('replay 12-26: one parked runner, three older runs of the same repo, a full lane', () => {
+    // Four awake runners with endless work, four other repos with starved runs,
+    // and the labeled run behind three older jobs of its own repo.
+    const endless = (t, STEP) => (Math.floor(t / STEP) % 6 === 0 ? [{ repo: 'web', min: 20 }] : []);
+    const others = ['a', 'b', 'c', 'd'].flatMap((repo) => [1, 2, 3].map(() => ({ repo, min: 20, ageMin: 14 * 60 })));
+    const go = (pr) => {
+      const seed = [
+        ...Array.from({ length: 8 }, () => ({ repo: 'web', min: 20, ageMin: 5 })), ...others,
+        ...[3, 2, 1].map((h) => ({ repo: 'mine', min: 10, ageMin: h * 60 })), { repo: 'mine', min: 10, ageMin: 2, me: true, pr },
+      ];
+      const repos = { web: { n: 4, awake: true }, mine: { n: 1 }, a: { n: 1 }, b: { n: 1 }, c: { n: 1 }, d: { n: 1 } };
+      const jobs = simulate({ cap: 4, repos, seed, arrive: endless, hours: 24, until: (js) => js.find((j) => j.me).start != null });
+      return { jobs, me: jobs.find((j) => j.me) };
+    };
+    const without = go(null);
+    const withLabel = go(12);
+    assert.ok(waited(withLabel.me) <= 75, `labeled: started after ${waited(withLabel.me)} min`);
+    assert.ok(waited(without.me) >= 2 * waited(withLabel.me), `unlabeled: ${waited(without.me)} min`);
+    const mine = withLabel.jobs.filter((j) => j.repo === 'mine').sort((a, b) => a.start - b.start);
+    assert.equal(mine.at(-1).me, true, 'GitHub hands the runner the repo\'s older jobs first');
+    assert.ok(withLabel.jobs.some((j) => ['a', 'b', 'c', 'd'].includes(j.repo) && j.start != null), 'starved runs moved meanwhile');
+  });
+
+  test('endless labeled runs cannot hold a starved run back, in a lane of four or of one', () => {
+    for (const cap of [4, 1]) {
+      const labeledRepos = ['p1', 'p2', 'p3', 'p4', 'p5', 'p6'];
+      const seed = labeledRepos.flatMap((repo) => [1, 2, 3].map(() => ({ repo, min: 10, ageMin: 1, pr: 12 })))
+        .concat({ repo: 'old', min: 10, ageMin: 60, old: true });
+      // More labeled work than the lane can ever do.
+      const arrive = (t, STEP) => (Math.floor(t / STEP) % 2 === 0 ? [{ repo: labeledRepos[Math.floor(t / STEP / 2) % 6], min: 10, pr: 12 }] : []);
+      const repos = Object.fromEntries([...labeledRepos.map((r, i) => [r, { n: 1, awake: i < cap }]), ['old', { n: 1 }]]);
+      const old = simulate({ cap, repos, seed, arrive, until: (js) => js.find((j) => j.old).start != null }).find((j) => j.old);
+      assert.ok(old.start != null, `cap ${cap}: never started in 12 hours`);
+      assert.ok(waited(old) <= 60, `cap ${cap}: started after ${waited(old)} min`);
+    }
+  });
+});

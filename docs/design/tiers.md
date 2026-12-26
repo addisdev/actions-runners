@@ -243,6 +243,59 @@ another host, not another rule here. The simulation leaves out the standby host
 and jobs canceled while queued, so read it for the difference between rules, not
 for the waits themselves.
 
+### A run with the priority label
+
+A PR's `priority` label ([priority lane](../admission-and-scaling.md#priority-lane))
+was read only by the hook, after a job had reached a runner. On 2026-12-26 a
+labeled run sat behind its repository's one runner, which was parked, while
+slots went to the oldest runs first: the label did nothing. The controller now
+reads it for queued runs, and such a run differs from the others:
+
+- **It is next.** It gets the next free slot in its lane, before older runs. A
+  heavy one also gets a primary runner that has a standby twin, unless a twin is
+  idle and will take it now.
+- **It takes turns with starved runs.** When a labeled run has used a slot while
+  a run over `FLEET_TIERS_STARVE_AFTER_S` waits for the same lane, the lane's
+  next slot is owed to the oldest of those, and the one after that to a label
+  again. So however many PRs carry the label, starved runs get every other slot.
+  The night rule's slots on a standby host go by the same turns.
+- **It reserves a full lane at once**, not after 30 minutes, and also when a busy
+  runner of its repository is awake. If it was offered an awake, idle runner and
+  did not start, GitHub is holding it, and it may reserve again only after the
+  usual wait.
+- **It may join the hook's line.** While the hook holds jobs, each freed slot goes
+  to one of them and none is ever free here. The labeled run's runner is then
+  woken over the cap, one at a time, and the hook starts its job next. It does
+  spend some of its `timeout-minutes` there. This happens only when nothing older
+  of its repository is queued for that runner, because GitHub would hand over
+  that job instead, and not while the lane owes a starved run a slot.
+
+**One runner, several queued jobs.** GitHub decides which of a repository's jobs
+a runner takes, normally the oldest it fits, and no API changes that. Waking the
+runner once would run one older job and then lose the runner to the next
+reservation. So a busy runner a labeled run needs is **kept**: a reservation does
+not stop it, and one already told to stop is called back, until the labeled run
+has started. While a starved run waits for the lane, kept runners leave it at
+least one slot, so in a lane of one slot none is kept. The labeled run still
+waits for its repository's older jobs, and those have no priority in the hook.
+
+In a simulated lane of four slots with work that never ends, four other
+repositories with runs 14 hours old, and a labeled run behind three older ten
+minute jobs of its own one-runner repository, it starts after 51 minutes instead
+of 113. With more labeled work than the lane can do, a starved run starts after
+11 minutes (a lane of four) and 22 (a lane of one). Both are in
+`dashboard/test/tiers.test.js`; read them for the order, not for real waits.
+
+**What it costs.** A label read per PR with a queued run, at most one a minute.
+The run's PR is already in the snapshot, reads happen in the background, and an
+unchanged answer does not count against GitHub's allowance, so about one counted
+call per PR and one per label change. A new label counts from the step after the
+read. While GitHub does not answer, the last reading stands for ten minutes.
+
+`decision.release.starving` marks a labeled run with `priority` and `pr`, and
+`decision.release.kept` lists the kept runners. The hook's switch and label name
+(`FLEET_ADMIT_PRIORITY`, `FLEET_ADMIT_PRIORITY_LABEL`) apply here too.
+
 ### Two lanes, when the hook enforces them
 
 With `FLEET_ADMIT_LANES=enforce` the hook meters `heavy` and `light` jobs on

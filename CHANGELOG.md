@@ -44,6 +44,16 @@ version numbers (`v0.1.0`, `v0.1.1`, etc.).
 
 ### Fixed
 
+- **The `priority` label now counts for a PR whose runner is parked.** Only the
+  admission hook read it, after a job had reached a runner, so with standby tiers
+  on `cockpit priority` did nothing for a repository whose runners were parked:
+  free slots went to the oldest runs. A labeled PR's queued run now gets the next
+  slot in its lane, and takes turns with runs that have waited over 30 minutes, so
+  labels cannot hold those back forever. GitHub still hands a runner the
+  repository's oldest job first: with one runner, the labeled PR starts after
+  those, and the runner is kept awake for them where the lane allows it. Label
+  reads are cached and cost about one counted GitHub call per PR. See
+  `docs/design/tiers.md`.
 - **A short wait no longer cuts a long one short.** When GitHub says to wait 40
   minutes and another answer, already on its way, says one minute, the daemon now
   keeps the longer wait.
