@@ -23,6 +23,7 @@
 // This file is the single source of truth for the vocabulary. The web banner,
 // /api/glance, push and the macOS cockpit all read it; nothing re-derives it.
 
+import { stuckRunsLine } from './stuck-runs.js';
 import { shmPressure } from './shm.js';
 import { gitHubDisagreement, runnersWithJobs } from './state.js';
 import { runFailureClass } from './failures.js';
@@ -621,6 +622,9 @@ export function computeVerdict(snapshot, facts = {}, opts = {}) {
   // Queued runs a fault above already explains are that fault's evidence, not
   // a second finding that says "working" next to "down".
   const plainQueue = queue.filter((q) => q.cause !== 'runner-down' && !isStructural(q));
+  // Runs GitHub will never start are not in `queue` (lib/stuck-runs.js); say so
+  // here, so leaving them out never reads as their having gone away.
+  const stuckLine = stuckRunsLine(snapshot.stuckRuns);
   if (plainQueue.length || slotHeld.length) {
     const oldest = plainQueue.reduce((m, q) => Math.max(m, q.queuedSinceMs ?? 0), 0);
     const causes = [...new Set(plainQueue.map((q) => q.cause))];
@@ -635,6 +639,7 @@ export function computeVerdict(snapshot, facts = {}, opts = {}) {
         ...(nightCap ? [`Night cap until ${nightCap.until}: at most ${nightCap.maxBusy} busy CI runners${nightCap.host ? ` on ${nightCap.host}` : ''}, ${nightCap.busy} busy; held runs start as slots free. Not your code.`] : []),
         ...plainQueue.slice(0, 4).map((q) => `${short(q.repo)} · ${q.workflowName}: ${q.cause} (${q.confidence})`),
         ...slotHeld.slice(0, 3).map((w) => `${short(w.repo ?? w.runner)} held: ${w.reason}`),
+        ...(stuckLine ? [stuckLine] : []),
       ],
       causes,
       next: { label: 'Nothing to do', kind: 'none' },
@@ -648,7 +653,7 @@ export function computeVerdict(snapshot, facts = {}, opts = {}) {
   if (!open.length) {
     push('clear', {
       sentence: running ? `${running} running, nothing queued.` : 'Nothing running, nothing queued, nothing wrong.',
-      evidence: [],
+      evidence: stuckLine ? [stuckLine] : [],
       next: { label: 'Nothing to do', kind: 'none' },
     });
   }

@@ -17,6 +17,7 @@ import { execFile } from 'node:child_process';
 import { openDb, setMeta, getMeta, UPSERT_JOB, UPSERT_REPO } from './lib/db.js';
 import { reposToPrune, repoIsGone, workflowFilesFor } from './lib/workflow-cache.js';
 import { GitHub, isActiveRunStatus, newerRun } from './lib/github.js';
+import { stuckQueuedRunMs, takeStuckQueuedRuns } from './lib/stuck-runs.js';
 import {
   discoverRunnerDirs,
   launchdJobs,
@@ -142,6 +143,9 @@ const CONFIG = {
   fastAbandonMs: Number(process.env.FLEET_FAST_ABANDON_MS ?? 240000),
   fastMaxAbandoned: Number(process.env.FLEET_FAST_MAX_ABANDONED ?? 3),
   jobFetchConcurrency: Math.max(1, Number(process.env.FLEET_JOB_FETCH_CONCURRENCY ?? 8)),
+  // A queued run GitHub has shown with an empty job list for this many days
+  // leaves the queue and is reported as stuck (lib/stuck-runs.js). 0 = never.
+  stuckQueuedRunMs: stuckQueuedRunMs(process.env.FLEET_STUCK_QUEUED_RUN_DAYS),
   repoFetchConcurrency: Math.max(1, Number(process.env.FLEET_REPO_FETCH_CONCURRENCY ?? 6)),
   // How old the newest completed tick may be before this daemon calls itself
   // unhealthy. watch/fleet-watch.mjs already raises `collector-not-ok` the
@@ -725,6 +729,8 @@ let lastFacts = null;
 let nightCapState = null;
 // How many runners GitHub listed offline that the host showed alive, last tick.
 let lastDisagreeing = 0;
+// The ids of the runs last reported as stuck, so the log says it once per change.
+let lastStuckKey = '';
 let nightCapSignature = '';
 const nightCapHistory = [];
 // The standby tiers' night rule (lib/tiers.js "THE NIGHT RULE"): the night
@@ -2451,6 +2457,8 @@ async function fastTick(progress = null) {
         stepsByRun.set(run.id, { repo: run.repo, runId: run.id, jobs: raw.map(trimJob) });
         const jobs = raw.map((j) => shapeJob(run.repo, j));
         run.jobs = jobs;
+        // Read, not assumed: an empty list here is GitHub's answer, not a failed call.
+        run.jobsListed = true;
         jobs.forEach((j, i) => persistJob(j, raw[i].steps));
         const claimed = jobs.find((j) => j.runnerName);
         run.runnerName = claimed?.runnerName ?? null;
@@ -2462,6 +2470,30 @@ async function fastTick(progress = null) {
     }
   );
   activeRunJobs = [...stepsByRun.values()];
+
+  // Runs GitHub will never start (queued for days with no jobs at all) leave
+  // `active` here, before anything reads it as a queue: the status line, the
+  // wait estimates, the tiers and the autoscaler all follow from `active`.
+  const stuckRuns = takeStuckQueuedRuns(active, { now: started, minAgeMs: CONFIG.stuckQueuedRunMs });
+  for (const run of stuckRuns) {
+    // Its open queue interval ends here; nothing would ever close it otherwise.
+    try {
+      const prior = stmt.lastQueueEvent.get(run.id);
+      if (prior && !prior.resolved_at) stmt.resolveQueueEvent.run(started, prior.id);
+    } catch (err) {
+      warn('stuck run queue event:', err.message);
+    }
+  }
+  const stuckKey = stuckRuns.map((r) => r.id).join(',');
+  if (stuckKey !== lastStuckKey) {
+    if (stuckRuns.length) {
+      log(`queue: ${stuckRuns.length} run(s) stuck on GitHub with no jobs, left out: `
+        + stuckRuns.map((r) => `${r.repo}#${r.id}`).join(', '));
+    } else if (lastStuckKey) {
+      log('queue: no stuck runs left');
+    }
+    lastStuckKey = stuckKey;
+  }
 
   // A busy runner with no timeout can block its repo indefinitely. Compare each
   // live run with the p95 of its own workflow (falling back to repo/fleet
@@ -2763,6 +2795,8 @@ async function fastTick(progress = null) {
     // the UI means the autoscaler and the screen are reading one verdict: a
     // button that offers to add a runner appears exactly when the autoscaler
     // would have been allowed to add one itself.
+    // Queued runs with no jobs that GitHub will never start, kept out of `queue`.
+    stuckRuns,
     queue: active
       .filter((r) => r.status === 'queued')
       .map((r) => {
