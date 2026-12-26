@@ -75,6 +75,11 @@ describe('GitHub with an App', () => {
     assert.equal(gh.rate.limit, 7100, 'the login being nearly empty does not slow the App'); assert.equal(gh.rate.remaining, 7000);
     assert.equal(gh.windows.list.length, 2, 'same reset, two windows'); assert.equal(gh.cadenceMs({ share: 0.5, appShare: 0.8 }), 0);
   }));
+  test('a renamed repository: the redirect is paid from the allowance that asked, and no more', () => withGitHub({ fail: (t, p) => (p.startsWith('/repos/o/old') ? [301, 'Moved', { location: p.replace('/repos/o/old', 'https://api.github.com/repositories/77') }] : null) }, async ({ gh, app, api }) => {
+    await gh.get('repos/o/old/actions/runs'); app.drop(); assert.equal((await gh.get('repos/o/old/actions/runs')).status, 304);
+    assert.deepEqual(api().map((c) => c.path), ['/repos/o/old/actions/runs', '/repositories/77/actions/runs', '/repositories/77/actions/runs']); assert.deepEqual(who(api()), ['app-1', 'app-1', 'app-2']);
+    assert.equal(gh.windows.list.length, 1, 'nothing booked to the login'); assert.equal(gh.window.spent, 2);
+  }));
   test('a new token does not make unchanged answers cost again', () => withGitHub({}, async ({ gh, app, api }) => {
     await gh.get('repos/o/r/actions/runs'); app.drop(); const again = await gh.get('repos/o/r/actions/runs');
     assert.deepEqual(api().map((c) => c.auth), ['Bearer app-1', 'Bearer app-2']); assert.equal(again.status, 304); assert.deepEqual(again.data, { v: 1 });

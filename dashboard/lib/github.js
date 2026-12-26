@@ -553,14 +553,14 @@ export class GitHub {
   // each unchanged answer cost a call, some 400 an hour for one repository, and
   // fetch() followed it so quietly that nothing here counted it (2026-12-26). So the
   // redirect is taken once, counted, and the new address asked from then on.
-  async follow(url, headers, path) {
+  async follow(url, headers, path, who) {
     const old = REPO_PATH.exec(url)?.[1].toLowerCase(); const known = this.moved.get(old);
     const at = known?.until > Date.now() ? url.replace(REPO_PATH, known.to) : url;
     const res = await fetch(at, { headers, redirect: 'manual', signal: AbortSignal.timeout(20000) });
     const to = res.status >= 301 && res.status <= 308 && res.status !== 304 ? res.headers.get('location') : null;
     if (!to) return res;
     this.count(path, res.status);
-    this.windows.seen(res.headers, {});
+    this.windows.seen(res.headers, { who: this.windowTag(who) });
     const next = new URL(to, at); const lasting = /^https:\/\/api\.github\.com\/repositories\/\d+/.exec(next.href)?.[0];
     if (old && lasting && (res.status === 301 || res.status === 308)) {
       if (!known) this.log?.(`github: ${old} has another name now; asking for it at ${lasting.replace(`${API}/`, '')}`);
@@ -613,7 +613,7 @@ export class GitHub {
 
       let res;
       try {
-        res = await this.follow(url, headers, path);
+        res = await this.follow(url, headers, path, who);
       } catch (err) {
         // A timeout or a dropped connection is exactly as transient as a 503.
         lastProblem = new Error(`${path}: ${err.message}`);
