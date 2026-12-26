@@ -40,6 +40,8 @@ ROOT="$(dirname "$HERE")"
 [ -f "$ROOT/fleet.env" ] && . "$ROOT/fleet.env"
 LABEL="${FLEET_LABEL_PREFIX:-com.runner-fleet}.fleet-dashboard"
 PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
+HOOK_LABEL="${FLEET_LABEL_PREFIX:-com.runner-fleet}.fleet-hook-door"
+HOOK_PLIST="$HOME/Library/LaunchAgents/$HOOK_LABEL.plist"
 LOG_DIR="$HERE/logs"
 PORT="${FLEET_PORT:-7878}"
 DB="${FLEET_DB:-$HERE/fleet.db}"
@@ -107,6 +109,7 @@ cmd_install() {
     <key>FLEET_GITHUB_APP_ID</key><string>${FLEET_GITHUB_APP_ID:-}</string>
     <key>FLEET_GITHUB_APP_KEY_FILE</key><string>${FLEET_GITHUB_APP_KEY_FILE:-}</string>
     <key>FLEET_GITHUB_APP_INSTALLATION_ID</key><string>${FLEET_GITHUB_APP_INSTALLATION_ID:-}</string>
+    <key>FLEET_HOOK_SECRET_FILE</key><string>${FLEET_HOOK_SECRET_FILE:-}</string>
     <key>FLEET_GITHUB_APP_SHARE</key><string>${FLEET_GITHUB_APP_SHARE:-0.8}</string>
     <key>FLEET_ADMISSION_LOG</key><string>${FLEET_ADMISSION_LOG:-$HERE/logs/admission.ndjson}</string>
     <key>FLEET_SHM_LOG</key><string>${FLEET_SHM_LOG:-$HERE/logs/shm.ndjson}</string>
@@ -188,14 +191,61 @@ PLIST_EOF
   echo "node:  $node"
   echo "gh:    $gh_dir/gh"
   echo "bind:  ${FLEET_HOST:-127.0.0.1}:$PORT"
+  install_hook_door "$node"
   sleep 2
   cmd_status
+}
+
+# The door for GitHub's events (hook-door.mjs, docs/github-app.md): a job of its
+# own beside the daemon, there only while fleet.env names its public address.
+install_hook_door() {
+  local node="$1"
+  if [ -z "${FLEET_HOOK_URL:-}" ] || [ -z "${FLEET_HOOK_SECRET_FILE:-}" ]; then
+    remove_hook_door
+    return 0
+  fi
+  cat > "$HOOK_PLIST" <<PLIST_EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>$HOOK_LABEL</string>
+  <key>ProgramArguments</key>
+  <array><string>$node</string><string>$HERE/hook-door.mjs</string></array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>FLEET_HOOK_URL</key><string>$FLEET_HOOK_URL</string>
+    <key>FLEET_HOOK_SECRET_FILE</key><string>$FLEET_HOOK_SECRET_FILE</string>
+    <key>FLEET_HOOK_PORT</key><string>${FLEET_HOOK_PORT:-7879}</string>
+    <key>FLEET_PORT</key><string>$PORT</string>
+  </dict>
+  <key>KeepAlive</key><true/>
+  <key>RunAtLoad</key><true/>
+  <key>ThrottleInterval</key><integer>10</integer>
+  <!-- GitHub gives up on a delivery after 10 seconds, builds or no builds. -->
+  <key>ProcessType</key><string>Interactive</string>
+  <key>StandardOutPath</key><string>$LOG_DIR/hook-door.log</string>
+  <key>StandardErrorPath</key><string>$LOG_DIR/hook-door.log</string>
+</dict>
+</plist>
+PLIST_EOF
+  launchctl unload "$HOOK_PLIST" 2>/dev/null || true
+  launchctl load "$HOOK_PLIST"
+  echo "door:  127.0.0.1:${FLEET_HOOK_PORT:-7879}, public at $FLEET_HOOK_URL"
+}
+
+remove_hook_door() {
+  [ -f "$HOOK_PLIST" ] || return 0
+  launchctl unload "$HOOK_PLIST" 2>/dev/null || true
+  rm -f "$HOOK_PLIST"
+  echo "removed $HOOK_PLIST"
 }
 
 cmd_uninstall() {
   launchctl unload "$PLIST" 2>/dev/null || true
   rm -f "$PLIST"
   echo "unloaded and removed $PLIST"
+  remove_hook_door
 }
 
 cmd_start()   { launchctl load "$PLIST"; }

@@ -166,6 +166,9 @@ that `fleetctl.sh install` writes. To change after install:
 | `FLEET_GITHUB_APP_KEY_FILE` | (empty) | The App's private key, a file only this user can read (`chmod 600`; anything looser is refused). | No |
 | `FLEET_GITHUB_APP_INSTALLATION_ID` | (empty) | Which installation, when the App has more than one. | No |
 | `FLEET_GITHUB_APP_SHARE` | `0.8` | `FLEET_GITHUB_SHARE`, for the App's allowance. | No |
+| `FLEET_HOOK_URL` | (empty) | The public https address GitHub sends the App's events to. With it and `FLEET_HOOK_SECRET_FILE` set, `fleetctl.sh install` also starts the door (`hook-door.mjs`), and the fast loop asks GitHub only what the events did not say. Empty means polling. See [GitHub App](github-app.md#events-instead-of-polling). | No |
+| `FLEET_HOOK_SECRET_FILE` | (empty) | The App's webhook secret, a file only this user can read. Every event is checked against it, by the door and again by the daemon. | No |
+| `FLEET_HOOK_PORT` | `7879` | The loopback port the door listens on; the tunnel's target. | No |
 | `FLEET_SLOW_MS` | `900000` (15 min) | Slow-loop interval, ms. | No |
 | `FLEET_ALERTS` | `1` | Set to `0` to disable the alerts system. | No |
 | `FLEET_ALERT_CONFIG` | `dashboard/alerts.config.json` | Alert configuration file. | No |

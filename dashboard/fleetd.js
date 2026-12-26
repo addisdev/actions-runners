@@ -16,9 +16,11 @@ import { execFile } from 'node:child_process';
 
 import { openDb, setMeta, getMeta, UPSERT_JOB, UPSERT_REPO } from './lib/db.js';
 import { reposToPrune, repoIsGone, workflowFilesFor } from './lib/workflow-cache.js';
-import { GitHub, isActiveRunStatus, newerRun } from './lib/github.js';
+import { GitHub, mergeRunPages, isActiveRunStatus, newerRun } from './lib/github.js';
 import { stuckQueuedRunMs, takeStuckQueuedRuns } from './lib/stuck-runs.js';
 import { AppToken } from './lib/app-token.js';
+import { HookFeed, signatureOk } from './lib/hook-feed.js';
+import { readSecret } from './hook-door.mjs';
 import {
   discoverRunnerDirs,
   launchdJobs,
@@ -313,6 +315,15 @@ const ha = new HaCoordinator({
 const db = openDb(CONFIG.db);
 const settings = createSettings(db);
 const gh = new GitHub({ log, app: AppToken.fromEnv() });
+// GitHub's events, when a door for them is set up (hook-door.mjs). Without one the
+// feed is never healthy, everything is always due, and the fast loop polls.
+const feed = new HookFeed({ covered: (repo) => gh.installedOn?.has(repo.toLowerCase()) ?? false });
+let feedWorked = null;
+const hookSecret = (() => {
+  const file = process.env.FLEET_HOOK_SECRET_FILE;
+  if (!file) return null;
+  try { return readSecret(file); } catch (err) { warn('github events are off:', err.message); return null; }
+})();
 
 // The ETag cache outlives a restart (GitHub.exportCache says why). Saved from the
 // slow loop and on SIGTERM, read once here. A missing or broken file only means
@@ -1097,14 +1108,14 @@ function persistInOneTransaction(fn) {
 // `steps` is the job's step list as GitHub sent it, where the caller has it:
 // its setup steps are kept so a job's admission wait can be told from its work
 // (lib/steps.js). Costs no call: every job list already carries them.
-function persistJob(job, steps = null) {
+function persistJob(job, steps = null, seenAt = Date.now()) {
   if (steps) {
     try { stepRecorder.record(job.id, steps); } catch (err) { warn('steps:', err.message); }
   }
   stmt.upsertJob.run(job.id, job.runId, job.repo, job.name ?? null, job.status ?? null,
     job.conclusion ?? null, job.createdAt ?? null, job.startedAt ?? null, job.completedAt ?? null,
     job.runnerName, job.runnerId, JSON.stringify(job.labels ?? []), job.queuedMs, job.durationMs,
-    job.url ?? null, Date.now());
+    job.url ?? null, seenAt);
 }
 
 // Transitions only. A row per 15s tick would be 5760 rows per runner per day to
@@ -2099,6 +2110,8 @@ async function autoscaleTick(forcedPlan = null) {
   }
 }
 
+let tickSoon = () => {}; // set once the loops run
+
 function reposToPoll() {
   const fromRunners = [...new Set(dirsCache.map((d) => d.repo))];
   if (!fromRunners.length) {
@@ -2327,11 +2340,18 @@ async function fastTick(progress = null) {
       // allSettled, not all: these are independent questions, and a failure to
       // list runs used to take the runner list down with it — which then made
       // every runner for that repo look deregistered.
+      const due = feed.due(repo);
+      const askedAt = Date.now();
       const [runnersRes, runsRes, activeRunsRes] = await Promise.allSettled([
-        gh.runners(repo),
-        gh.runs(repo),
-        gh.activeRuns(repo),
+        due.runners ? gh.runners(repo).then((l) => feed.sawRunners(repo, l, askedAt)) : feed.runners(repo),
+        due.runs ? gh.runs(repo) : feed.runs(repo),
+        due.runs ? gh.activeRuns(repo) : [],
       ]);
+      // Only a complete answer replaces what the events said.
+      if (due.runs && runsRes.status === 'fulfilled' && activeRunsRes.status === 'fulfilled') {
+        runsRes.value = feed.sawRuns(repo, mergeRunPages([runsRes.value, activeRunsRes.value]), askedAt);
+        activeRunsRes.value = [];
+      }
       if (runnersRes.status === 'fulfilled') {
         ghRunnersByRepo.set(repo, runnersRes.value);
         runnersKnownFor.add(repo);
@@ -2457,13 +2477,16 @@ async function fastTick(progress = null) {
     CONFIG.jobFetchConcurrency,
     async (run) => {
       try {
-        const raw = await gh.jobsForRun(run.repo, run.id);
+        const askedAt = Date.now();
+        const raw = feed.jobs(run) ?? feed.sawJobs(run.repo, run, await gh.jobsForRun(run.repo, run.id), askedAt);
         stepsByRun.set(run.id, { repo: run.repo, runId: run.id, jobs: raw.map(trimJob) });
         const jobs = raw.map((j) => shapeJob(run.repo, j));
         run.jobs = jobs;
         // Read, not assumed: an empty list here is GitHub's answer, not a failed call.
         run.jobsListed = true;
-        jobs.forEach((j, i) => persistJob(j, raw[i].steps));
+        // A copy the events keep is as old as the last word on it, not as this pass:
+        // lib/settle.js goes by that to find a job whose end nobody told us.
+        jobs.forEach((j, i) => persistJob(j, raw[i].steps, feed.heardAt(raw[i])));
         const claimed = jobs.find((j) => j.runnerName);
         run.runnerName = claimed?.runnerName ?? null;
         run.onThisHost = jobs.some((j) => runners.some((r) => r.name === j.runnerName));
@@ -2474,6 +2497,12 @@ async function fastTick(progress = null) {
     }
   );
   activeRunJobs = [...stepsByRun.values()];
+  feed.trim(repos, new Set(active.map((run) => run.id)));
+  if (hookSecret && feedWorked !== feed.healthy) {
+    feedWorked = feed.healthy;
+    log(feedWorked ? 'github events: arriving, so quiet repositories are asked about every few minutes only'
+      : 'github events: not relied on (none has arrived yet, the door is away, or changes came without one); polling');
+  }
 
   // Runs GitHub will never start (queued for days with no jobs at all) leave
   // `active` here, before anything reads it as a queue: the status line, the
@@ -2781,6 +2810,7 @@ async function fastTick(progress = null) {
       // GitHub keeps more than one allowance per login (lib/github.js
       // RateWindows); apiWindow above is the tightest of these.
       apiWindows: gh.windows.report(),
+      events: feed.report(),
       fastMs: currentCadence(active, runners),
       tokenSource: gh.tokenSource ?? null,
       backfill: { ...backfill.progress },
@@ -4120,6 +4150,38 @@ const server = http.createServer(safeHandler(async (req, res) => {
     }
   }
 
+  // GitHub's events, from the door (hook-door.mjs). Signed by GitHub, or by the
+  // door for its own beat; checked here as well, since any process on this host
+  // can reach this port.
+  if (url.pathname === '/api/github-event' && req.method === 'POST') {
+    if (!hookSecret) return json(res, { error: 'no events here' }, 404);
+    const parts = [];
+    let size = 0;
+    for await (const chunk of req) {
+      size += chunk.length;
+      if (size > 1024 * 1024) return json(res, { error: 'body too large' }, 413);
+      parts.push(chunk);
+    }
+    const raw = Buffer.concat(parts);
+    if (!signatureOk(hookSecret, raw, req.headers['x-hub-signature-256'])) return json(res, { error: 'bad signature' }, 401);
+    let payload;
+    try { payload = JSON.parse(raw.toString('utf8')); } catch { return json(res, { error: 'malformed JSON' }, 400); }
+    const event = req.headers['x-github-event'];
+    if (event === 'door-beat') {
+      // A beat kept from earlier proves nothing about now.
+      if (!(Math.abs(Date.now() - Number(payload?.at)) <= 60_000)) return json(res, { error: 'old beat' }, 400);
+      feed.beat({ id: String(payload.id) });
+      return json(res, { result: 'beat' });
+    }
+    // A standby does not collect. What it drops it must ask about once it leads.
+    if (!ha.isLeader) { feed.clear(); return json(res, { result: 'standby' }, 202); }
+    // Known by its signature: GitHub's delivery id is not signed, so a copy could carry any.
+    const result = feed.deliver({ id: String(req.headers['x-hub-signature-256']), event, payload });
+    // While polling, the next pass is as dear as any other, so an event does not bring it forward.
+    if (result === 'applied' && feed.healthy) tickSoon();
+    return json(res, { result }, 202);
+  }
+
   if (url.pathname === '/api/run-status') {
     try {
       return json(res, await runStatus.lookup(url.searchParams.get('repo'), url.searchParams.get('run')));
@@ -5101,9 +5163,27 @@ async function main() {
   //
   // Chained timeouts, not setInterval: the cadence changes with fleet activity,
   // and a slow tick must never overlap itself.
+  // An event brings the next pass forward: to a second from now, and never two
+  // within EVENT_TICK_MS, so a burst of events is one pass. The pass then costs
+  // GitHub next to nothing, since the events already said what changed.
+  const EVENT_TICK_MS = 4000;
+  let fastTimer = null;
+  let fastEndedAt = 0;
+  let fastRun = null;
+  let eventWaiting = false;
+  tickSoon = () => {
+    if (!fastTimer) { eventWaiting = true; return; } // a pass is running: right after it
+    if (eventWaiting) return;
+    eventWaiting = true;
+    clearTimeout(fastTimer);
+    fastTimer = setTimeout(fastRun, Math.max(1000, fastEndedAt + EVENT_TICK_MS - Date.now()));
+    fastTimer.unref?.();
+  };
   const scheduleFast = () => {
-    const delay = snapshot.collector?.fastMs ?? CONFIG.fastMs;
-    setTimeout(async () => {
+    const delay = eventWaiting ? EVENT_TICK_MS : snapshot.collector?.fastMs ?? CONFIG.fastMs;
+    fastRun = async () => {
+      fastTimer = null;
+      eventWaiting = false;
       try {
         if (ha.isLeader) {
           await fastGuard.run((progress) => fastTick(progress));
@@ -5113,8 +5193,11 @@ async function main() {
       } catch (e) {
         warn('fast tick:', e.message);
       }
+      fastEndedAt = Date.now();
       scheduleFast();
-    }, delay).unref?.();
+    };
+    fastTimer = setTimeout(fastRun, delay);
+    fastTimer.unref?.();
   };
 
   // Its own clock, deliberately slower than the fast loop. Scaling reads the

@@ -335,6 +335,7 @@ export class GitHub {
     this.appFailedUntil = 0;
     this.notForApp = new Map(); // a repository, or a kind of call in one -> when to try the App again
     this.appSaw = new Set(); // repositories that have answered the App, so a 404 there is a real one
+    this.installedOn = null; // the repositories the App is installed on, lower case, once listed
     this.cacheMax = cacheMax;
     // Both in least-recently-used order: a hit or a store moves its URL to the
     // end, and the front is evicted past cacheMax.
@@ -849,6 +850,8 @@ export class GitHub {
         out.push(...list);
         if (list.length < 100) break;
       }
+      // Where GitHub's events can be relied on (lib/hook-feed.js).
+      this.installedOn = new Set(out.map((r) => String(r.full_name).toLowerCase()));
       if (out.length) return out.sort((a, b) => (Date.parse(b.pushed_at) || 0) - (Date.parse(a.pushed_at) || 0));
     }
     for (let page = 1; page <= 4; page++) {

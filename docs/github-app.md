@@ -16,11 +16,29 @@ It serves one page on `127.0.0.1:8899`. To open it from another Mac, forward the
 
 The script ends with two lines for `fleet.env`. Add them, then run `dashboard/fleetctl.sh install`.
 
-`--hook-url` is where GitHub will send events. Nothing has to answer there yet: the dashboard does not need the events.
+`--hook-url` is where GitHub will send events. Nothing has to answer there yet: without a door the dashboard polls.
 
 ## Check it
 
 `collector.tokenSource` in `/api/state` reads `app`, and `api.limit` is above 5,000 with more than 20 repositories.
+
+## Events instead of polling
+
+The fast loop asks every repository the same questions every few seconds. An App can be told instead: GitHub sends an event when a run or a job starts, moves or ends. With events on, the loop asks about a repository in full every 5 to 10 minutes, about its runners every 2 and about a running job's steps every 5, and a change shows within about 5 seconds.
+
+1. Give the door a public https address that leads to `127.0.0.1:7879` on the coordinator, for example with a Cloudflare Tunnel. Only the door is behind it, never the dashboard.
+2. Set the same address as the App's webhook URL. With `--hook-url`, the setup script did that already.
+3. In `fleet.env`, set `FLEET_HOOK_URL` and `FLEET_HOOK_SECRET_FILE` (the setup script wrote `~/.config/fleet/github-app/webhook-secret`), then run `dashboard/fleetctl.sh install`.
+
+The door is a small process of its own (`dashboard/hook-door.mjs`). It answers only signed requests on its one path, and hands them to the dashboard, which checks the signature again. Every minute it calls its own public address. When that has not worked for 3 minutes, the dashboard polls as it does without events, and asks about everything once when the door is back. GitHub does not send a lost event again; the full question corrects for those.
+
+That call proves only that the door can be reached. A webhook that is switched off, has another secret or is blocked on the way looks the same from here. So events are used only once one has really arrived, and every full answer is checked against them. When changes show up that no event told of, more than the odd lost one, the dashboard polls for at least 15 minutes and until events arrive again; `collector.events.doubts` counts these, and the log says so.
+
+A repository the App is not installed on is always polled. So is one whose runner folder still has the name the repository had before it was renamed.
+
+`collector.events` in `/api/state` says whether events are in use (`healthy`), since when, and how many came. The door's log is `dashboard/logs/hook-door.log`.
+
+To see what more repositories or more CI would cost, with and without events, run `node dashboard/scripts/rehearse-growth.mjs --repos 60 --jobs 600 --times 4`. It plays an hour against a pretend GitHub and sends nothing.
 
 ## What the App may do
 

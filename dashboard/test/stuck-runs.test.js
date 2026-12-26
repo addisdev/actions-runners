@@ -180,7 +180,9 @@ describe('the fast tick', () => {
   const src = readFileSync(join(dirname(fileURLToPath(import.meta.url)), '..', 'fleetd.js'), 'utf8');
 
   test('marks a job list as read only when the call succeeded', () => {
-    const fetch = src.slice(src.indexOf('const raw = await gh.jobsForRun(run.repo, run.id);\n        stepsByRun'));
+    const at = src.indexOf('const raw = feed.jobs(run) ??');
+    assert.ok(at > 0, 'the line that reads a run\'s jobs');
+    const fetch = src.slice(at);
     const ok = fetch.slice(0, fetch.indexOf('} catch {'));
     const failed = fetch.slice(fetch.indexOf('} catch {'), fetch.indexOf('activeRunJobs ='));
     assert.match(ok, /run\.jobsListed = true;/);

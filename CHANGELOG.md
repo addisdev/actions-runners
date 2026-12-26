@@ -27,6 +27,15 @@ version numbers (`v0.1.0`, `v0.1.1`, etc.).
   GitHub's ETags change with it; the daemon works out the new ones, so unchanged
   answers stay free. Off until `FLEET_GITHUB_APP_ID` is set. See
   `docs/github-app.md`.
+- **GitHub's events can replace most of the polling.** With a GitHub App and a
+  public address for its webhook (`FLEET_HOOK_URL`), a small separate process
+  takes the signed run and job events and the fast loop asks GitHub only what
+  they do not say. Every repository is still asked in full every 5 to 10 minutes,
+  and each answer is checked against the events: when the address stops working,
+  or changes show up that no event told of, the loop polls as before. In a
+  simulated hour of 56 repositories and 600 jobs this is 751 counted calls
+  instead of 2,971; at four times that size, 2,959 instead of 11,648
+  (`dashboard/scripts/rehearse-growth.mjs`).
 
 ### Fixed
 
