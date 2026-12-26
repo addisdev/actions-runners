@@ -27,6 +27,11 @@ version numbers (`v0.1.0`, `v0.1.1`, etc.).
   GitHub's ETags change with it; the daemon works out the new ones, so unchanged
   answers stay free. Off until `FLEET_GITHUB_APP_ID` is set. See
   `docs/github-app.md`.
+- **How many more repositories fit in GitHub's allowance.** The daemon keeps how full
+  each hour of the last day got and writes a `github-room` check to
+  `state/checks.json`: the repositories that still fit before the busiest hour would
+  reach 60%. A warning below 20, a failure when an hour ran out. See
+  `docs/github-app.md`.
 - **GitHub's events can replace most of the polling.** With a GitHub App and a
   public address for its webhook (`FLEET_HOOK_URL`), a small separate process
   takes the signed run and job events and the fast loop asks GitHub only what

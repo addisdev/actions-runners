@@ -111,6 +111,7 @@ import { admissionSettings, admissionBlocker, parseEnvFile } from './lib/admit-g
 import { switchOffImpact, drainsToReassert, reassertArgs, markerStillHeld } from './lib/host-switch.js';
 import { handleArtifacts, ARTIFACTS_PREFIX } from './lib/artifacts.js';
 import { runBillingGuard, guardDue, guardAccount, statusEntry } from './lib/billing-guard.js';
+import { remember as rememberHours, room as githubRoom } from './lib/room.js';
 import { nightCapConfig, nightWindow, decideNightCap, queuedJobs, NIGHT_CAP_OWNER } from './lib/night-cap.js';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -375,6 +376,39 @@ function writeStateFile(file, value) {
   renameSync(tmp, file);
 }
 
+// One check of checks.json; the others stay as they are.
+function writeCheck(name, entry) {
+  let checks = {};
+  try { checks = JSON.parse(readFileSync(CHECKS_FILE, 'utf8')) ?? {}; } catch { /* first write */ }
+  writeStateFile(CHECKS_FILE, { ...checks, [name]: entry });
+}
+
+// How many more repositories GitHub's allowance has room for (lib/room.js). The
+// windows are read every minute, because what a window used is gone once it
+// resets; the check is written every ten. The hours are kept across a restart.
+const GITHUB_HOURS_FILE = join(CONFIG.stateDir, 'github-hours.json');
+const ROOM_WRITE_MS = 10 * 60_000;
+let githubHours = (() => {
+  try { return JSON.parse(readFileSync(GITHUB_HOURS_FILE, 'utf8')); } catch { return []; }
+})();
+let roomWrittenAt = 0;
+
+function noteGithubRoom(now = Date.now()) {
+  githubHours = rememberHours(githubHours, gh.windows.live(now), now);
+  if (now - roomWrittenAt < ROOM_WRITE_MS) return;
+  const entry = githubRoom(githubHours, {
+    who: gh.tokenSource === 'app' ? 'app' : 'login', repos: repoRoster.filter((r) => !r.archived).length, now,
+  });
+  if (!entry) return;
+  roomWrittenAt = now;
+  try {
+    writeStateFile(GITHUB_HOURS_FILE, githubHours);
+    writeCheck('github-room', entry);
+  } catch (err) {
+    warn('github room state:', err.message);
+  }
+}
+
 function billingGuardView() {
   const r = billingGuardResult;
   if (!r) return { state: settings.get('billingGuard') ? 'pending' : 'off', summary: null };
@@ -405,9 +439,7 @@ async function maybeBillingGuard(now = Date.now()) {
     log(`billing guard: ${result.state} — ${result.summary}`);
     try {
       writeStateFile(BILLING_GUARD_FILE, result);
-      let checks = {};
-      try { checks = JSON.parse(readFileSync(CHECKS_FILE, 'utf8')) ?? {}; } catch { /* first write */ }
-      writeStateFile(CHECKS_FILE, { ...checks, 'billing-guard': statusEntry(result) });
+      writeCheck('billing-guard', statusEntry(result));
     } catch (err) {
       warn('billing guard state:', err.message);
     }
@@ -5062,6 +5094,7 @@ async function main() {
   // produced yet waits on it inside ensureHostAllowed anyway.
   initAllowedHosts(CONFIG.allowedHosts);
   const identity = refreshNetworkIdentity({ port: CONFIG.port, force: true }).catch(() => {});
+  setInterval(() => noteGithubRoom(), 60_000).unref();
   // Tailscale can come up, rename, or start serving after we did.
   setInterval(() => {
     refreshNetworkIdentity({ port: CONFIG.port, force: true }).catch(() => {});

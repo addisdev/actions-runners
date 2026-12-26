@@ -489,7 +489,7 @@ settings: editable on the Control tab, seeded by these variables.
 | `FLEET_CI_ARTIFACTS_EVERY_S` | `600` | The job-completed hook prunes at most this often, host-wide. |
 | `FLEET_CI_ARTIFACTS_PRUNE` | `1` | `0` stops the job-completed hook from pruning; `cleanup.sh` still does. |
 | `FLEET_CI_ARTIFACTS_PUSH_TO` | (empty: off) | On a runner host that is not the coordinator: where the job-completed hook copies each run's folder, as `host:path` (ssh, path under that account's home) or an absolute local path, so the coordinator's `/artifacts/` viewer shows runs from every host ([`hooks/ci-artifacts-push.sh`](reference/scripts.md#hooksci-artifacts-pushsh)). Never set on the coordinator. |
-| `FLEET_STATE_DIR` | `state/` beside the database | Where `billing-guard.json` and `checks.json` are written. |
+| `FLEET_STATE_DIR` | `state/` beside the database | Where `billing-guard.json`, `github-hours.json` and `checks.json` are written. |
 | `FLEET_BILLING_GUARD` | `1` | `0` turns the daily guard off. |
 | `FLEET_BILLING_GUARD_ACCOUNT` | the one owner of the fleet's repos | GitHub user whose billing is checked. |
 | `FLEET_BILLING_GUARD_EXEMPT` | `actions-runners fleet-runner` | Repos allowed GitHub-hosted runners: their minutes, storage and holdings are not counted. |
