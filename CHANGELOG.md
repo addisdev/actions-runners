@@ -10,6 +10,15 @@ version numbers (`v0.1.0`, `v0.1.1`, etc.).
 
 ### Fixed
 
+- **A run GitHub will never start no longer heads the queue.** A run can be left
+  "queued" on GitHub with no jobs at all, and cancel, force-cancel and delete are
+  then all refused. Five made on 2026-12-07 were still there 18 days later: the
+  status line read "oldest 440 h", they sat first in every wait estimate, and the
+  tiers kept counting their repositories as waiting for a runner. A queued run
+  whose job list has been read as empty for `FLEET_STUCK_QUEUED_RUN_DAYS` (7) days
+  now leaves the queue; the status line and the snapshot (`stuckRuns`) still name
+  it, and the log says so once per change. A young run with no jobs, a run whose
+  job list could not be read, and a new attempt of an old run all stay queued.
 - **`cleanup.sh` asks the dashboard which runners are busy, not GitHub.** Each full
   pass asked GitHub once per repository and never for free, since `gh api` sends no
   ETag: 83 calls a pass on two hosts, about 290 an hour. The dashboard already
