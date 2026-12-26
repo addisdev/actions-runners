@@ -52,6 +52,7 @@ import { buildActions, ActionError, ACTION_ARGS } from './lib/actions.js';
 import { handleApi, ApiError, API_PREFIX } from './lib/api.js';
 import { handleMcp } from './lib/mcp.js';
 import { createOAuth, parsePublicUrl } from './lib/oauth.js';
+import { safeHandler } from './lib/safe-handler.js';
 import { createPublicHandler } from './lib/public.js';
 import { findOrphans, trimJob } from './lib/orphans.js';
 import { waitForChecks, parseGitHubChecks, latestRuns } from './lib/checks.js';
@@ -3716,7 +3717,7 @@ async function programRequest(req, res) {
   return { principal: who.principal, body, signal: gone.signal };
 }
 
-const server = http.createServer(async (req, res) => {
+const server = http.createServer(safeHandler(async (req, res) => {
   // DNS-rebinding defence: a browser request must carry a Host we recognise as
   // our own. Agent routes are exempt — they are bearer-authenticated machine
   // calls that a rebinding page cannot make without the token, and agents
@@ -4941,11 +4942,11 @@ const server = http.createServer(async (req, res) => {
   }
 
   return serveStatic(res, url.pathname);
-});
+}, { warn }));
 
 const PUBLIC_URL = CONFIG.publicPort ? parsePublicUrl(CONFIG.publicUrl) : null;
 const publicServer = PUBLIC_URL && !CONFIG.readOnly
-  ? http.createServer(createPublicHandler({
+  ? http.createServer(safeHandler(createPublicHandler({
     oauth: createOAuth({
       publicUrl: PUBLIC_URL,
       clientsFile: CONFIG.oauthClientsFile,
@@ -4960,7 +4961,7 @@ const publicServer = PUBLIC_URL && !CONFIG.readOnly
       return { id: `oauth:${d.key}`, name: d.name, kind: 'oauth', scopes: d.scopes ?? [] };
     },
     mcp: (request) => handleMcp(request, API_CONTEXT),
-  }))
+  }), { warn }))
   : null;
 
 // ---------------------------------------------------------------------- start

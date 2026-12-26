@@ -1212,3 +1212,25 @@ describe('test daemon', () => {
     }
   });
 });
+
+describe('a request can not stop the daemon', () => {
+  let d, publicPort;
+  before(async () => {
+    publicPort = 18900 + Math.floor(Math.random() * 1000);
+    d = await startDaemon({ FLEET_PUBLIC_PORT: String(publicPort), FLEET_PUBLIC_URL: 'https://ci.example.com' });
+  });
+  after(() => d?.kill());
+  // The start of a body, then gone.
+  const half = (port, path, headers = {}) => new Promise((done) => {
+    const req = http.request({ host: '127.0.0.1', port, path, method: 'POST', headers: { 'content-length': 100_000, ...headers } });
+    req.on('error', () => done()); req.on('close', () => done()); req.write('{"name":'); setTimeout(() => req.destroy(), 100);
+  });
+  const status = (port, path) => new Promise((ok, no) => { http.get({ host: '127.0.0.1', port, path }, (r) => { r.resume(); ok(r.statusCode); }).on('error', no); });
+  test('not one that stops half way, nor one with no real address, on either listener', async () => {
+    await half(d.port, '/api/host/heartbeat', { authorization: 'Bearer anything' });
+    await half(publicPort, '/oauth/register');
+    assert.equal(await status(d.port, '//'), 400); assert.equal(await status(publicPort, '//'), 400);
+    await new Promise((r) => { setTimeout(r, 200); });
+    assert.equal(await status(d.port, '/api/state'), 200, 'still up'); assert.equal(await status(publicPort, '/.well-known/oauth-authorization-server'), 200);
+  });
+});

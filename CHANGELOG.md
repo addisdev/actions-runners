@@ -33,6 +33,12 @@ version numbers (`v0.1.0`, `v0.1.1`, etc.).
 - **A short wait no longer cuts a long one short.** When GitHub says to wait 40
   minutes and another answer, already on its way, says one minute, the daemon now
   keeps the longer wait.
+- **One request can no longer stop the daemon.** A caller that hung up half way
+  through a request body, or that asked for `//`, ended the whole process, on the
+  dashboard's port and on the public listener (`FLEET_PUBLIC_PORT`) alike, and
+  without a token. An agent host going to sleep during its heartbeat was enough.
+  Such a request is now dropped or answered 400, and any other mistake in a
+  handler is a logged 500.
 - **A run GitHub will never start no longer heads the queue.** A run can be left
   "queued" on GitHub with no jobs at all, and cancel, force-cancel and delete are
   then all refused. Five made on 2026-12-07 were still there 18 days later: the
