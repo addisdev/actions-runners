@@ -57,7 +57,10 @@ const IMPLICIT_LABELS = new Set(['self-hosted', 'macos', 'x64', 'arm64', 'linux'
 // grouped with forge-northwind [handoff,northwind] and raised a false
 // label-mismatch for addisdev/northwind.
 export const SIGNING_ROLE_LABELS = new Set(['apple-release', 'release']);
-const ROLE_LABELS = new Set(['ci', 'ui-web', ...SIGNING_ROLE_LABELS]);
+// `light` is what short jobs ask for and what a runner registered for them alone
+// carries (docs/design/tiers.md "Runners for short jobs only"). A `ci` runner may
+// carry it as well and stays a `ci` runner: extraLabels() sorts, and `ci` is first.
+const ROLE_LABELS = new Set(['ci', 'light', 'ui-web', ...SIGNING_ROLE_LABELS]);
 export function roleLabel(extraLabels = []) {
   return extraLabels.find((l) => ROLE_LABELS.has(l)) ?? null;
 }

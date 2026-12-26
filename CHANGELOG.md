@@ -8,6 +8,17 @@ version numbers (`v0.1.0`, `v0.1.1`, etc.).
 
 ## [Unreleased]
 
+### Added
+
+- **Runners for short jobs only.** A repository with long and short jobs had every
+  idle runner parked when the heavy lane filled, so a job with 25 seconds of work
+  waited behind builds for over an hour. A runner registered with the label
+  `light-only` (`FLEET_TIERS_LIGHT_ONLY_LABEL`) now stays online while only the
+  heavy lane is full. Short jobs reach it by asking for a second label (`light`)
+  that long jobs do not ask for. The light lane's cap, the night rule and an
+  operator's drain apply to it as to any runner. With no such runner registered,
+  nothing changes.
+
 ### Fixed
 
 - **A run GitHub will never start no longer heads the queue.** A run can be left

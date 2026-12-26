@@ -319,6 +319,33 @@ Two costs. A parked repo's next job starts a tick plus a runner start later
 parked runners stay parked until it is back, where twin drains at least left
 the twin serving.
 
+### Runners for short jobs only
+
+A repo with long and short jobs is no light repo, so a full heavy lane parks all
+its idle runners. They come back one at a time for a queued light run, and GitHub
+may hand the one that comes back a long job instead. Over one week in December
+2026 a job with 25 seconds of work waited 100 minutes on average for a runner.
+
+A runner registered with the label `light-only` (`FLEET_TIERS_LIGHT_ONLY_LABEL`)
+is no member of the heavy lane: only the light lane, the total or a primary that
+cannot admit parks it, and a reservation for a long-queued heavy run does not
+stop it. Two labels do two things:
+
+- `light` is what short jobs ask for in `runs-on`. The repo's other runners may
+  carry it too, so a short job can also run there and none is stranded if the
+  short-job runners are down.
+- `light-only` marks the runner. No job asks for it.
+
+Register one with `RUNNER_INSTANCE=light ./register.sh owner/repo light light-only`,
+and leave `ci` off, or long jobs reach it. Label the runners first, then merge the
+workflow change: a job asking for a label no runner has queues forever. Add a
+host's routing label (`handoff`) if its short jobs read files kept on that host.
+
+The label promises nothing about a job. The hook still puts each job in its lane
+by its own history, so a long job that asks for `light` is held for a heavy slot
+on the runner short jobs need. Only move jobs that finish in about a minute or
+two. The night rule and an operator's drain apply as to any other runner.
+
 ### One run, several label sets
 
 Until 2026-12-24 a queued run stood in the queue once, with the labels of its
