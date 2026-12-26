@@ -76,7 +76,9 @@ Used by `cleanup.sh` and `cleanupctl.sh`. See
 
 | Variable | Default | What it does |
 |---|---|---|
-| `FLEET_CLEANUP_GH_TIMEOUT_S` | `30` | How long `cleanup.sh` waits for each repository's busy runners from GitHub (eight are asked at a time). One that does not answer counts as failed: the admission slots decide. |
+| `FLEET_CLEANUP_STATE_URL` | `http://127.0.0.1:$FLEET_PORT/api/state` | Where a pass reads which runners are busy, at no GitHub cost. GitHub is asked only for a repository the dashboard cannot answer for. Empty means always ask GitHub. |
+| `FLEET_CLEANUP_STATE_MAX_AGE_S` | `180` | A dashboard whose last tick is older than this is not trusted, and the pass asks GitHub. |
+| `FLEET_CLEANUP_GH_TIMEOUT_S` | `30` | How long `cleanup.sh` waits for each repository's busy runners when it asks GitHub (eight are asked at a time). One that does not answer counts as failed: the admission slots decide. |
 | `FLEET_CLEANUP_PRESSURE_GB` | `FLEET_ADMIT_MIN_FREE_DISK_GB` + 20 | Below this much usable disk, `--auto` acts on every tick and takes the pressure steps too. |
 | `FLEET_CLEANUP_GIT_MAX_GB` | `2` | Remove an idle runner's checkout, so the next job clones it fresh, when its `.git` is over this many GB and in more than `FLEET_CLEANUP_GIT_MAX_PACKS` packs. `0` turns it off. |
 | `FLEET_CLEANUP_GIT_MAX_PACKS` | `300` | The other half of that rule. Both limits must be passed, so a repository that is simply big is left alone. |
@@ -159,7 +161,7 @@ that `fleetctl.sh install` writes. To change after install:
 | `FLEET_HOLD_DRAINS` | `1` | Stop a drained runner that launchd started again (login, reboot) within a tick, keeping its drain owner. `0` leaves it running. Also read by the agent. | Yes |
 | `FLEET_FAST_MS` | `15000` | Fast-loop interval while busy, ms. Each busy poll spends about two counted calls per repo from the login's shared 5,000 an hour; ultra runs `45000`. Carried into the plist from `fleet.env` by `fleetctl.sh install`. | No |
 | `FLEET_IDLE_MS` | `45000` | Fast-loop interval at rest, ms. Carried into the plist from `fleet.env` by `fleetctl.sh install`. | No |
-| `FLEET_GITHUB_SHARE` | `0.5` | The share of the login's hourly GitHub allowance (5,000 calls) the daemon keeps to. Every session, agent and hook on the login spends the same allowance; past this share of it in GitHub's current window the fast loop slows to 30, 60 or 120 s. The dashboard shows the window as `collector.apiWindow`. `0` or `1` turns it off. Carried into the plist from `fleet.env` by `fleetctl.sh install`. | No |
+| `FLEET_GITHUB_SHARE` | `0.5` | The share of the login's hourly GitHub allowance (5,000 calls) the daemon keeps to. Every session, agent and hook on the login spends the same allowance; past this share of it in GitHub's current window the fast loop slows to 30, 60 or 120 s. GitHub keeps more than one allowance per login (Actions calls in one, pulls and labels in another), each with its own reset, and each is paced on its own: `collector.apiWindows` lists them with what this daemon (`spent`) and the rest of the login (`others`) used, `collector.apiWindow` is the tightest, and the log gets a line when one closes. `0` or `1` turns it off. Carried into the plist from `fleet.env` by `fleetctl.sh install`. | No |
 | `FLEET_SLOW_MS` | `900000` (15 min) | Slow-loop interval, ms. | No |
 | `FLEET_ALERTS` | `1` | Set to `0` to disable the alerts system. | No |
 | `FLEET_ALERT_CONFIG` | `dashboard/alerts.config.json` | Alert configuration file. | No |

@@ -96,12 +96,13 @@ EOF
   chmod +x "$T/bin/"*
 }
 
-# No Load Warden and no Fleet Runner registry unless a case stubs them: the
-# machine running the tests may well have both.
+# No Load Warden, no Fleet Runner registry and no dashboard unless a case stubs
+# them: the machine running the tests may well have all three.
 clean() {
   HOME="$T/home" FLEET_ROOT="$T" PATH="$T/bin:$PATH" ANDROID_AVD_HOME="" FLEET_CLEANUP_TMPDIR="$T/tmp" GRADLE_USER_HOME="" \
     FLEET_PS="$T/bin/fakeps" FLEET_ADB="$T/bin/adb" \
     FLEET_CLEANUP_WARDEN="${TEST_WARDEN:-}" FLEET_CLEANUP_LAB_DEVICES_URL="${TEST_LAB_URL:-}" \
+    FLEET_CLEANUP_STATE_URL="${TEST_STATE_URL:-}" \
     bash "$T/cleanup.sh" "$@" 2>&1
 }
 calls() { grep -c "$1" "$T/calls" 2>/dev/null; }
@@ -257,17 +258,17 @@ echo "RL-web" > "$T/busy"
 cat > "$T/sims.json" <<'EOF'
 {"devices": {
   "com.apple.CoreSimulator.SimRuntime.iOS-27-0": [
-    {"name": "ci-RL-ios jerv iOS 27.0", "udid": "U-JERV", "state": "Shutdown", "dataPathSize": 5368709120},
-    {"name": "ci-RL-web jerv iOS 27.0", "udid": "U-JWEB", "state": "Shutdown", "dataPathSize": 5368709120},
+    {"name": "ci-RL-ios contoso iOS 27.0", "udid": "U-CONTOSO", "state": "Shutdown", "dataPathSize": 5368709120},
+    {"name": "ci-RL-web contoso iOS 27.0", "udid": "U-JWEB", "state": "Shutdown", "dataPathSize": 5368709120},
     {"name": "iPhone 17 Pro", "udid": "U-PERSON", "state": "Shutdown", "dataPathSize": 12884901888}
   ],
   "com.apple.CoreSimulator.SimRuntime.watchOS-27-0": [
-    {"name": "ci-RL-gone jerv watchOS 27.0", "udid": "U-JGONE", "state": "Shutdown", "dataPathSize": 1048576, "dataPath": "$T/sim/GONE/data"}
+    {"name": "ci-RL-gone contoso watchOS 27.0", "udid": "U-JGONE", "state": "Shutdown", "dataPathSize": 1048576, "dataPath": "$T/sim/GONE/data"}
   ]}}
 EOF
 sed -i '' "s#\$T#$T#g" "$T/sims.json" 2>/dev/null || sed -i "s#\$T#$T#g" "$T/sims.json"
 clean --apply > "$T/out"
-ok "erased an idle runner's app device over 3 GB" "$(calls 'simctl erase U-JERV')" "1"
+ok "erased an idle runner's app device over 3 GB" "$(calls 'simctl erase U-CONTOSO')" "1"
 ok "left a busy runner's app device" "$(calls 'U-JWEB')" "0"
 ok "deleted a stale app device whose runner is gone" "$(calls 'simctl delete U-JGONE')" "1"
 ok "never touched a device outside CI" "$(calls 'U-PERSON')" "0"
@@ -475,7 +476,7 @@ D="$T/home/Library/Developer/CoreSimulator/Devices"
 mkdir -p "$T/sim"
 # Stand-ins named as the real processes are, each carrying the path or id a
 # real one does in its command line.
-for exe in launchd_sim xcodebuild Jerv; do
+for exe in launchd_sim xcodebuild Contoso; do
   printf '#!/usr/bin/env bash\nwhile :; do sleep 1; done\n' > "$T/sim/$exe"
   chmod +x "$T/sim/$exe"
 done
@@ -488,7 +489,7 @@ mkdir -p "$T/home/.fleet/sim-keep"
 touch "$T/home/.fleet/sim-keep/U-KEEP"
 touch -t "$(date -v-2d +%Y%m%d%H%M 2>/dev/null || date -d "-2 days" +%Y%m%d%H%M)" "$T/home/.fleet/sim-keep/U-OLDKEEP"
 bg "$T/sim/xcodebuild" test -destination "id=U-USED"
-bg "$T/sim/Jerv" "$D/U-APP/data/Containers/Bundle/Application/A/Jerv.app"
+bg "$T/sim/Contoso" "$D/U-APP/data/Containers/Bundle/Application/A/Contoso.app"
 sleep 1
 FLEET_CLEANUP_SIM_STRAY_S=3600 clean --apply --auto > "$T/out"
 ok "a young simulator is not a stray" "$(calls 'simctl shutdown')" "0"
@@ -532,8 +533,8 @@ SIMC="com.apple.CoreSimulator.SimDevice.U-WEB"
 report daemon-old.ips "$SIMC" "" "/Volumes/VOLUME/*/intelligencetasksd" old
 report poster-old.ips "$SIMC" "com.apple.PosterBoard" "/Volumes/VOLUME/*/PosterBoard.app/PosterBoard" old
 report daemon-new.ips "$SIMC" "" "/Volumes/VOLUME/*/intelligencetasksd" new
-report app-old.ips "$SIMC" "" "/x/Devices/U-WEB/data/Containers/Bundle/Application/A/Jerv.app/Jerv" old
-report ours-old.ips "$SIMC" "com.taylab.jerv" "/Volumes/VOLUME/*/Jerv" old
+report app-old.ips "$SIMC" "" "/x/Devices/U-WEB/data/Containers/Bundle/Application/A/Contoso.app/Contoso" old
+report ours-old.ips "$SIMC" "com.example.contoso" "/Volumes/VOLUME/*/Contoso" old
 report host-old.ips "com.apple.Terminal" "com.apple.Terminal" "/System/Applications/Utilities/Terminal.app" old
 echo "not json" > "$R/garbage.ips"; touch -t 202610010000 "$R/garbage.ips"
 clean --auto > "$T/out"
@@ -636,7 +637,7 @@ cat > "$T/sims.json" <<EOF
     $(d "ci-RL-web iOS 27.0" U-OLD25 Shutdown 2147483648 OLD25),
     $(d "ci-RL-android iOS 27.0" U-NEW23 Shutdown 1048576 NEW23),
     $(d "agent-shots-RL-web_" U-BOOT Booted 5368709120 BOOT),
-    $(d "ci-RL-web jerv iOS 27.0" U-WARD Shutdown 1048576 WARD),
+    $(d "ci-RL-web contoso iOS 27.0" U-WARD Shutdown 1048576 WARD),
     $(d "ci-RL-web watchOS 27.0" U-LAB Shutdown 1048576 LAB),
     $(d "ci-RL-ios iOS 27.0" U-BUSY Shutdown 1048576 BUSY),
     $(d "ci-RL-android tvOS 27.0" U-REBOOT Shutdown 1048576 REBOOT ", \"lastBootedAt\": \"$REBOOT_AT\""),
@@ -780,7 +781,7 @@ kill "$HOLD" "$NAMED" 2>/dev/null
 unset FLEET_CLEANUP_TMP_NAMES TEST_LATER
 
 echo "== a runner whose job starts after the busy list is read keeps its work tree =="
-# ultra, 2026-11-23: aliquant-4 was held by admission when the pass began, so
+# ultra, 2026-11-23: fabrikam-4 was held by admission when the pass began, so
 # it counted as idle; the hold lifted, `npm ci` ran, and the trim took its
 # node_modules mid-install. Each runner here is idle by GitHub's list.
 # repo CO: a checkout whose node_modules is ignored.
@@ -1025,6 +1026,107 @@ FLEET_CLEANUP_GH_TIMEOUT_S=1 clean --apply > "$T/out"
 ok "a call that hangs is given up" "$([ $(( $(date +%s) - START )) -lt 40 ] && echo yes || echo no)" "yes"
 ok "...and counts as no answer: every runner is building" "$(grep -c 'every runner counts as building' "$T/out")" "1"
 ok "...so no simulator is touched" "$(calls 'simctl erase')" "0"
+
+echo "== the dashboard's busy list is used first, and GitHub is asked only for what it lacks =="
+# state AGE_S RUNNER...: the dashboard's /api/state, last tick AGE_S ago. Each
+# RUNNER is repo:name:flag, flag idle, busy, unknown (GitHub's fetch failed that
+# tick) or gone (GitHub does not list it).
+state() {
+  python3 - "$T/state.json" "$@" <<'PY'
+import json, sys, time
+out, age, rows = sys.argv[1], int(sys.argv[2]), []
+for spec in sys.argv[3:]:
+    repo, name, flag = spec.split(":")
+    rows.append({"repo": "acme/" + repo, "name": name, "registered": flag not in ("gone", "unknown"),
+                 "ghUnknown": flag == "unknown", "ghBusy": flag == "busy", "workingLocally": False})
+json.dump({"starting": False, "collector": {"lastFast": int((time.time() - age) * 1000)},
+           # as on an agent host: .runners are the coordinator's own
+           "runners": [{"repo": "acme/web", "name": "HUB-web", "registered": True, "ghUnknown": False, "ghBusy": True}],
+           "fleetRunners": rows}, open(out, "w"))
+PY
+}
+# Each question to GitHub is logged with its repository; android is busy there.
+asked() { grep -c '^gh ' "$T/calls"; }
+asked_for() { grep '^gh ' "$T/calls" | grep -o 'repos/[^ ]*'; }
+building_list() { grep '^  RL-' "$T/out" | tr -d ' ' | paste -sd ' ' -; }
+dash_case() {
+  setup "$1"
+  echo 120 > "$T/free"
+  cat > "$T/bin/gh" <<EOF
+#!/usr/bin/env bash
+echo "gh \$*" >> "$T/calls"
+case "\$*" in *acme/android*) echo RL-android ;; esac
+EOF
+}
+TEST_STATE_URL="file://$BASE/case-100/state.json"
+dash_case 100
+state 60 web:RL-web:busy android:RL-android:idle ios:RL-ios:idle
+clean --apply > "$T/out"
+ok "fresh: GitHub is not asked at all" "$(asked)" "0"
+ok "only the dashboard's busy runner is building" "$(building_list)" "RL-web"
+ok "so its simulator is left alone" "$(calls 'simctl erase U-WEB')" "0"
+ok "a busy runner of another host is not counted" "$(grep -c '^(1 busy runner(s) of the same repos are on other hosts' "$T/out")" "1"
+ok "the log counts the questions" "$(grep -c 'the dashboard answered for 3 of 3 repositories, 6[0-9] s old; GitHub asked 0 times' "$T/out")" "1"
+state 60 web:RL-web:idle android:RL-android:idle ios:RL-ios:idle
+clean --apply > "$T/out"
+ok "all idle: the idle runner's simulator is erased" "$(calls 'simctl erase U-WEB')" "1"
+ok "...still without asking GitHub" "$(asked)" "0"
+
+# A job GitHub gave the runner after the dashboard's last tick.
+mkdir -p "$T/ios/bin" && ln -s /bin/sleep "$T/ios/bin/Runner.Worker"
+"$T/ios/bin/Runner.Worker" 300 >/dev/null 2>&1 &
+WORKER=$!
+clean > "$T/out"
+{ kill "$WORKER"; wait "$WORKER"; } 2>/dev/null
+ok "a runner idle on the dashboard with a live Runner.Worker is building" "$(building_list)" "RL-ios"
+printf '#!/usr/bin/env bash\nexit 1\n' > "$T/bin/fakeps"
+clean > "$T/out"
+ok "if ps fails, GitHub is asked for every repository" "$(asked)" "3"
+
+# every_repo WHEN WHY: GitHub was asked for all three, and its answer was used.
+every_repo() {
+  ok "$1: GitHub is asked for every repository" "$(asked)" "3"
+  ok "...and its answer is the one used" "$(building_list)" "RL-android"
+  ok "...and the log says why" "$(grep -c "$2.*; GitHub asked 3 times" "$T/out")" "1"
+  : > "$T/calls"
+}
+TEST_STATE_URL="file://$BASE/case-101/state.json"
+dash_case 101
+state 600 web:RL-web:busy android:RL-android:idle ios:RL-ios:idle
+clean > "$T/out"
+every_repo "stale" 'the dashboard is stale (last tick 60[0-9] s ago)'
+state -600 web:RL-web:idle android:RL-android:idle ios:RL-ios:idle
+clean > "$T/out"
+every_repo "a tick from the future" 'the dashboard is stale'
+state 60 web:RL-web:idle android:RL-android:idle ios:RL-ios:idle
+FLEET_CLEANUP_STATE_MAX_AGE_S=30 clean > "$T/out"
+every_repo "older than FLEET_CLEANUP_STATE_MAX_AGE_S" 'the dashboard is stale'
+echo '<html>not the dashboard</html>' > "$T/state.json"
+clean > "$T/out"
+every_repo "an answer that is not the dashboard's" 'the dashboard answer could not be read'
+rm "$T/state.json"
+clean > "$T/out"
+every_repo "unreachable" 'the dashboard did not answer'
+printf '#!/usr/bin/env bash\nexit 1\n' > "$T/bin/gh"
+clean > "$T/out"
+ok "with GitHub failing too, every runner counts as building" "$(grep -c 'every runner counts as building' "$T/out")" "1"
+
+TEST_STATE_URL="file://$BASE/case-102/state.json"
+dash_case 102
+state 60 web:RL-web:busy ios:RL-ios:idle
+clean > "$T/out"
+ok "a missing repository: GitHub is asked for that one alone" "$(asked_for)" "repos/acme/android/actions/runners"
+ok "...and both answers count" "$(building_list)" "RL-android RL-web"
+for flag in unknown gone; do
+  : > "$T/calls"
+  state 60 web:RL-web:busy "android:RL-android:$flag" ios:RL-ios:idle
+  clean > "$T/out"
+  ok "a runner the dashboard has as $flag is asked about too" "$(asked_for)" "repos/acme/android/actions/runners"
+done
+printf '#!/usr/bin/env bash\nexit 1\n' > "$T/bin/gh"
+clean > "$T/out"
+ok "and if GitHub does not answer for it, every runner counts as building" "$(grep -c 'every runner counts as building' "$T/out")" "1"
+TEST_STATE_URL=""
 
 echo "== a checkout whose .git outgrew the repo goes whole, only on an idle runner and past both limits =="
 # ultra, 2026-12-21: partial clones with gc.auto=0 gain packs with every job;
