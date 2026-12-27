@@ -89,6 +89,15 @@ public struct Finding: Codable, Sendable, Equatable, Identifiable {
     /// account-blocked only: the repos whose jobs GitHub refused (full names).
     /// Nil from a daemon older than the field: see `refusedRepos`.
     public var repos: [String]?
+    /// disk-floor only: each host whose disk holds jobs (nil = the coordinator)
+    /// and for how long without a break. Nil from a daemon older than the field.
+    public var holds: [DiskHold]?
+
+    public struct DiskHold: Codable, Sendable, Equatable {
+        public var host: String?
+        public var forMs: Double?
+        public init(host: String?, forMs: Double?) { self.host = host; self.forMs = forMs }
+    }
 
     /// The repos an account block refused jobs on. An older daemon named them
     /// only in its evidence, by short name ("Repos: a, b").

@@ -193,7 +193,19 @@ public struct WaitTarget: Sendable, Equatable, Codable {
 }
 
 public enum Waiter {
-    static let infra: Set<String> = ["host-down", "disk-floor", "blind"]
+    static let infra: Set<String> = ["host-down", "blind"]
+    static let diskFloorWaitMs: Double = 5 * 60_000
+
+    /// The disk floor ends a wait only once it has lasted, on the coordinator
+    /// or on a host holding a job of this repo: a short dip on a standby host
+    /// clears by itself (dashboard/lib/checks.js diskFloorEndsWait).
+    static func diskFloorEndsWait(_ g: Glance, verdict: Verdict, repo: (String) -> Bool) -> Bool {
+        guard let disk = verdict.open.first(where: { $0.id == "disk-floor" }), let holds = disk.holds else { return true }
+        return holds.contains { h in
+            (h.forMs ?? .infinity) >= diskFloorWaitMs
+                && (h.host == nil || g.runners.contains { $0.host == h.host && $0.state == .heldDisk && repo($0.repo ?? "") })
+        }
+    }
 
     public static func decide(_ g: Glance, verdict: Verdict, target t: WaitTarget) -> WaitDecision {
         let set = Rollup.find(g, repo: t.repo, pr: t.pr, sha: t.sha, branch: t.branch)
@@ -202,10 +214,11 @@ public enum Waiter {
 
         // Only now ask whether the wait can end: a finished result beats a
         // verdict about the fleet.
-        if infra.contains(verdict.id) {
+        let repoMatch: (String) -> Bool = { $0 == t.repo || $0.hasSuffix("/" + t.repo) }
+        if infra.contains(verdict.id)
+            || (verdict.id == "disk-floor" && diskFloorEndsWait(g, verdict: verdict, repo: repoMatch)) {
             return .pointless("\(verdict.title): \(verdict.sentence ?? "")")
         }
-        let repoMatch: (String) -> Bool = { $0 == t.repo || $0.hasSuffix("/" + t.repo) }
         // An account block stops a wait only on a repo GitHub is refusing. The
         // fleet's self-hosted runners and public repos go on through it
         // (2026-10-24: hosted lucerne-* jobs refused, while the kits' self-hosted

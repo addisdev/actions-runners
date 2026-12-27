@@ -214,6 +214,19 @@ describe('what does not count', () => {
     assert.equal(computeVerdict(s.snapshot, s.facts, { now: s.now, floorGb: 40 }).verdict.id, 'waiting');
   });
 
+  test('the tracker says how long each host\'s floor has held, and starts over after a break', () => {
+    const s = SCENARIOS.diskHold();
+    const t = createVerdictTracker({ floorGb: 40 });
+    const holds = (min) => t.observe(s.snapshot, s.facts, s.now + min * 60_000).verdict.open.find((o) => o.id === 'disk-floor')?.holds;
+    assert.deepEqual(holds(0), [{ host: null, forMs: 0 }]);
+    assert.deepEqual(holds(6), [{ host: null, forMs: 6 * 60_000 }]);
+    const low = s.snapshot.host.diskFreeGb;
+    s.snapshot.host.diskFreeGb = 80;
+    assert.equal(holds(7), undefined);
+    s.snapshot.host.diskFreeGb = low;
+    assert.deepEqual(holds(8), [{ host: null, forMs: 0 }]);
+  });
+
   test('a public repo queued for GitHub-hosted runners is waiting, not drift; a private one is drift', () => {
     const s = SCENARIOS.quiet();
     const q = { ...SCENARIOS.waiting().snapshot.queue[0], repo: 'acme/public-tool', cause: 'github-hosted', confidence: 'high' };

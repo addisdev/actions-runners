@@ -60,7 +60,7 @@ brackets:
   counts, so a red from a commit you pushed over does not end the wait.
   Cancelled is red.
 - **pointless** (2): waiting cannot end well. The host is down, the disk floor
-  is holding jobs, GitHub is refusing jobs, a check is queued for a reason that
+  has held jobs for five minutes, GitHub is refusing jobs, a check is queued for a reason that
   never clears, or a job was orphaned. Stop and report the reason.
 - **pending** (3): time ran out. Over MCP, `wait_for_checks` holds the call up
   to `wait` seconds and then says `pending`; call it again.

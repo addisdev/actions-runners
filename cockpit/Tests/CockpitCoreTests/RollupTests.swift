@@ -127,6 +127,23 @@ struct WaiterTests {
         #expect(why.hasPrefix("Disk floor is holding jobs"))
     }
 
+    @Test func aShortOrElsewhereDiskFloorDoesNotEndTheWait() throws {
+        var g = try Fixtures.glance("diskHold")
+        g.runs = [run(1, "ci", status: "queued")]
+        func ends(_ host: String?, minutes: Double) -> Bool {
+            g.verdict.open[0].holds = [.init(host: host, forMs: minutes * 60_000)]
+            if case .pointless = Waiter.decide(g, verdict: g.verdict, target: target) { return true }
+            return false
+        }
+        #expect(!ends(nil, minutes: 1))
+        #expect(ends(nil, minutes: 5))
+        #expect(!ends("studio", minutes: 60))
+        let i = try #require(g.runners.firstIndex { $0.repo == "acme/comet-web" && $0.state == .heldDisk })
+        g.runners[i].host = "studio"
+        #expect(!ends("studio", minutes: 1))
+        #expect(ends("studio", minutes: 5))
+    }
+
     @Test func aFinishedResultBeatsAnInfraVerdict() throws {
         var g = try Fixtures.glance("diskHold")
         g.recent = [run(1, "ci")]

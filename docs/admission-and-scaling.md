@@ -418,6 +418,16 @@ as macOS reports it for important use) and keeps a lower hard floor on plain
 free, `FLEET_ADMIT_MIN_PLAIN_FREE_GB` (15 GB), for the time a purge takes. The
 dashboard's disk figures, verdict and forecast use the same measure.
 
+**A dip in the purgeable figure has to last.** macOS's count drops out and comes
+back: on ultra, 2026-12-27, it fell from 42 to 9 GB for 55 seconds while `df`
+stayed flat, and it did that about 20 times a day. The dashboard and the agents
+keep the best reading of the last five minutes, less whatever `df` has lost
+since, so space a build really used counts at once and only a fall in the
+purgeable part waits. When the probe fails, the last reading stands for 15
+minutes before `df` takes over. The hook asks macOS itself for every job and
+looks again while it holds one, so a dip there costs seconds; the hard floor on
+plain free is unchanged.
+
 **Heavy jobs wait while the host thrashes.** Lanes count jobs and the floors
 count disk; neither looks at memory, so a thrashing host kept admitting heavy
 jobs while a heavy slot was free. On ultra, 2026-11-02 22:25–22:57, that ran to
