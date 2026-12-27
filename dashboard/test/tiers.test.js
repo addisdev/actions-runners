@@ -7,6 +7,7 @@ import {
   tiersLaneCaps,
   primaryRungs,
   isSimulatorRunner,
+  joinedTheLine,
   repoIn,
   DRAIN_OWNER,
   TIERS_DEFAULTS,
@@ -1967,5 +1968,184 @@ describe('a queued run of a PR with the priority label', () => {
       assert.ok(old.start != null, `cap ${cap}: never started in 12 hours`);
       assert.ok(waited(old) <= 60, `cap ${cap}: started after ${waited(old)} min`);
     }
+  });
+});
+
+describe('a starved run joins the hook\'s line when the line never empties', () => {
+  const LANES = { ...CONFIG, park: true, caps: { build: 8, simulator: 0, heavy: 4, light: 12, total: 14 } };
+  const shedding = (over = {}) => ({
+    overflow: 'active', since: NOW - 3 * 60 * MIN, reason: 'busy', pending: {},
+    atCapSince: { heavy: NOW - 60 * MIN }, freeSince: { light: NOW - 60 * MIN, total: NOW - 60 * MIN },
+    shed: { heavy: { on: true, since: NOW - 59 * MIN }, light: { on: false, since: null }, total: { on: false, since: null } },
+    evidenceAt: { heavy: NOW - MIN },
+    ...over,
+  });
+  const heavy = { workingLocally: true, lane: 'heavy' };
+  const run = (id, repo, ageMin, over = {}) => ({ id, repo: `o/${repo}`, labels: BASE, queuedSinceMs: ageMin * MIN, cause: 'host-saturation', lanes: ['heavy'], ...over });
+
+  // The host, its hook and GitHub. A `mixed` repo has short and long jobs: its
+  // parked runner is brought back for a short one while the light lane has
+  // room, and GitHub hands it the repo's oldest queued job, which may be long.
+  // The hook starts a held job of a runner the controller named first, then by
+  // arrival; `hookKnown: false` is a daemon that has no view of the hook.
+  function simulate({ repos, seed, arrive = () => [], hours = 6, until = () => false, hookKnown = true }) {
+    const STEP = 20 * SEC;
+    const CAP = 4;
+    const rs = Object.entries(repos).flatMap(([repo, { n = 1, awake }]) => Array.from({ length: n }, (_, i) => ({ repo, n: i + 1, drain: !awake, job: null })));
+    const jobs = [];
+    const add = (j, t) => jobs.push({ id: jobs.length + 1, at: t - (j.ageMin ?? 0) * MIN, start: null, runner: null, ...j });
+    for (const j of seed) add(j, NOW);
+    let state = shedding();
+    let most = 0;
+    let roomy = 0;
+    for (let now = NOW; now < NOW + hours * 60 * MIN && !until(jobs); now += STEP) {
+      for (const j of arrive((now - NOW) / STEP)) add(j, now);
+      for (const r of rs) {
+        if (r.job?.start != null && now - r.job.start >= r.job.min * MIN) r.job = null;
+        if (!r.job && !r.drain) {
+          const next = jobs.filter((j) => j.repo === r.repo && !j.runner).sort((a, b) => a.at - b.at)[0];
+          if (next) { next.runner = r; next.came = now; r.job = next; if (next.light) next.start = now; }
+        }
+      }
+      const name = (r) => `laptop-${r.repo}${r.n > 1 ? `-${r.n}` : ''}`;
+      const long = rs.filter((r) => r.job && !r.job.light);
+      const running = () => long.filter((r) => r.job.start != null).length;
+      const first = new Set(Object.values(state.joined ?? {}).map((j) => j.runner));
+      for (const r of long) if (r.job.start == null && first.has(name(r))) r.job.first = true;
+      for (const r of long.filter((x) => x.job.start == null)
+        .sort((a, b) => Number(Boolean(b.job.first)) - Number(Boolean(a.job.first)) || a.job.came - b.job.came)) {
+        if (running() < CAP) r.job.start = now;
+      }
+      most = Math.max(most, running());
+      const runners = rs.map((r) => runner('laptop', `o/${r.repo}`, r.n, {
+        ...(r.job ? { workingLocally: true, lane: r.job.light ? 'light' : 'heavy' } : {}),
+        ...(r.drain ? { drainState: r.job ? 'draining' : 'drained', drainBy: DRAIN_OWNER, ...(r.job ? {} : { ghStatus: 'offline' }) } : {}),
+      }));
+      const hook = hookKnown ? {
+        starvedFirst: true,
+        runners: Object.fromEntries(rs.filter((r) => r.job).map((r) => [name(r), { lane: r.job.light ? 'light' : 'heavy', waiting: r.job.start == null, run: String(r.job.id) }])),
+      } : null;
+      const queue = jobs.filter((j) => !j.runner).map((j) => run(j.id, j.repo, (now - j.at) / MIN, { lanes: [j.light ? 'light' : 'heavy'] }));
+      const d = decideTiers(input({ config: LANES, runners, queue, state, now, hook }));
+      if (jobs.some((j) => j.old) && d.decision.release.slots.heavy > 0) roomy += 1;
+      state = d.state;
+      for (const a of d.decision.actions) rs[runners.findIndex((x) => x.name === a.name)].drain = a.action === 'drain';
+    }
+    assert.equal(most, CAP, 'the heavy cap holds');
+    return { jobs, roomy };
+  }
+  // Eight parked runners of two mixed repos, with a long and two short jobs
+  // coming for each of them faster than four slots do them.
+  const mixed = { web: { n: 4, awake: true }, api: { n: 4 } };
+  const feed = (i) => (i % 12 === 0
+    ? ['web', 'api'].flatMap((repo) => [{ repo, min: 10 }, { repo, min: 0.5, light: true }, { repo, min: 0.5, light: true }]) : []);
+  const backlog = ['web', 'api'].flatMap((repo) => [1, 2, 3, 4, 5].flatMap(() => [{ repo, min: 10, ageMin: 5 }, { repo, min: 0.5, light: true, ageMin: 5 }]));
+  const startedAfter = (j) => (j.start == null ? Infinity : (j.start - NOW) / MIN);
+
+  // Half an hour in, with the lane full and a line held, a run of each of these
+  // repos has been queued for as long as a run waits before it may join.
+  const WARM = 30;
+  const JOIN = TIERS_DEFAULTS.joinAfterMs / MIN;
+  const late = (repos, ageMin = JOIN + 1) => (i) => [...feed(i), ...(i === WARM * 3 ? repos.map((repo) => ({ repo, min: 5, ageMin, old: true })) : [])];
+  const olds = (js) => js.filter((j) => j.old);
+  const after = (j) => startedAfter(j) - WARM;
+
+  test('replay 12-26: runners brought back for short jobs refill the line, and a one-runner repo still starts', () => {
+    const { jobs, roomy } = simulate({
+      repos: { ...mixed, db: {} }, seed: backlog, arrive: late(['db']), until: (js) => olds(js)[0]?.start != null,
+    });
+    const [old] = olds(jobs);
+    assert.ok(roomy <= 3, `a slot was free in ${roomy} steps: this replay no longer shows the fault`);
+    assert.ok(after(old) <= 20, `started after ${after(old)} min`);
+    assert.ok(old.start - old.came <= 10 * MIN, `held ${(old.start - old.came) / MIN} min against its own timeout`);
+  });
+
+  test('a backlog of such runs takes turns with the held line, and all of it starts', () => {
+    const repos = ['a', 'b', 'c', 'd', 'e', 'f'];
+    const { jobs } = simulate({
+      repos: { ...mixed, ...Object.fromEntries(repos.map((r) => [r, {}])) }, seed: backlog, arrive: late(repos), until: (js) => olds(js).length > 0 && olds(js).every((j) => j.start != null),
+    });
+    assert.ok(olds(jobs).every((j) => after(j) <= 90), olds(jobs).map((j) => after(j)).join(', '));
+    // Between two of them, a job that was held when the first one started.
+    const starts = jobs.filter((j) => j.start != null && !j.light).sort((a, b) => a.start - b.start || Number(Boolean(a.old)) - Number(Boolean(b.old)));
+    const joined = olds(jobs).sort((a, b) => a.start - b.start);
+    for (let i = 1; i < joined.length; i += 1) {
+      const [x, y] = [joined[i - 1], joined[i]];
+      assert.ok(starts.some((j) => !j.old && j.came < x.start && j.start >= x.start && j.start <= y.start), `runs ${x.id} and ${y.id} went one after the other`);
+    }
+  });
+
+  test('without the hook\'s own word nothing joins: the run waits for a free slot, as before', () => {
+    const { jobs } = simulate({ repos: { ...mixed, db: {} }, seed: backlog, arrive: late(['db']), hours: 1, hookKnown: false });
+    assert.equal(olds(jobs)[0].came, undefined);
+  });
+
+  const web = (n, extra = {}) => runner('laptop', 'o/app-web', n, extra);
+  const db = (extra) => runner('laptop', 'o/app-db', 1, extra);
+  const line = (extra = {}) => ({
+    starvedFirst: true,
+    runners: Object.fromEntries([1, 2, 3, 4, 5, 6].map((n) => [web(n).name, { lane: 'heavy', waiting: n > 4, run: `${n}` }]).concat(Object.entries(extra))),
+  });
+  const full = () => [1, 2, 3, 4, 5, 6].map((n) => web(n, heavy));
+  const step = (over) => decideTiers(input({ config: LANES, state: shedding(), hook: line(), ...over }));
+  const old = (over) => run(1, 'app-db', JOIN + 5, over);
+  const release = (r) => r.decision.release.runners;
+
+  test('it joins only after its own wait, and only a line the hook marks and holds jobs in', () => {
+    const runners = [...full(), db(owned())];
+    const r = step({ runners, queue: [old()] });
+    assert.deepEqual(release(r), { 'laptop-app-db': 1 });
+    assert.equal(r.decision.release.joined.heavy.runner, 'laptop-app-db');
+    assert.match(r.decision.actions.find((a) => a.name === 'laptop-app-db').reason, /next in its lane: run 1 has waited too long/);
+    const early = step({ runners, queue: [run(1, 'app-db', JOIN - 5)] });
+    assert.deepEqual(release(early), {});
+    assert.equal(early.decision.release.starving.length, 1, 'its lane is reserved until then');
+    assert.deepEqual(release(step({ runners, queue: [old()], config: { ...LANES, joinAfterMs: 0 } })), {}, '0 turns it off');
+    assert.deepEqual(release(step({ runners, queue: [old()], hook: { ...line(), starvedFirst: false } })), {}, 'a hook that would not start it next');
+    const four = Object.fromEntries(Object.entries(line().runners).filter(([, h]) => !h.waiting));
+    assert.deepEqual(release(step({ runners: [...full().slice(0, 4), db(owned())], queue: [old()], hook: { starvedFirst: true, runners: four } })), {}, 'nothing held: the next slot frees here');
+  });
+
+  test('it keeps its place until the hook has started its job; then the line goes first', () => {
+    const queue = [old(), run(2, 'app-api', JOIN + 4)];
+    const api = runner('laptop', 'o/app-api', 1, owned());
+    const a = step({ runners: [...full(), db(owned()), api], queue });
+    assert.deepEqual(release(a), { 'laptop-app-db': 1 }, 'one at a time');
+    const next = (state, over) => step({ state: { ...shedding(), joined: state.joined, lineTurn: state.lineTurn, slotAt: state.slotAt }, ...over });
+    // Online, no job yet: still its place, and it is not parked again.
+    const b = next(a.state, { runners: [...full(), db(), api], queue });
+    assert.deepEqual(release(b), { 'laptop-app-db': 1 });
+    assert.ok(!b.decision.actions.some((x) => x.name === 'laptop-app-db'));
+    // Held in the hook.
+    const c = next(b.state, { runners: [...full(), db(heavy), api], queue: [queue[1]], hook: line({ 'laptop-app-db': { lane: 'heavy', waiting: true, run: '1' } }) });
+    assert.equal(joinedTheLine(c.state, 'laptop-app-db', 'o/app-db'), true);
+    assert.equal(joinedTheLine(c.state, 'laptop-app-web', 'o/app-web'), false);
+    assert.equal(joinedTheLine(null, 'laptop-app-db', 'o/app-db'), false);
+    assert.deepEqual(release(c), {});
+    // Started: a job held now goes before the next one joins.
+    const started = { 'laptop-app-db': { lane: 'heavy', waiting: false, run: '1' } };
+    const d = next(c.state, { runners: [...full(), db(heavy), api], queue: [queue[1]], hook: line(started) });
+    assert.deepEqual(d.state.joined, {});
+    assert.deepEqual(d.state.lineTurn, { heavy: ['laptop-app-web-5', 'laptop-app-web-6'] });
+    assert.deepEqual(release(d), {});
+    const e = next(d.state, { runners: [...full(), db(heavy), api], queue: [queue[1]], hook: line({ ...started, 'laptop-app-web-5': { lane: 'heavy', waiting: false, run: '5' } }) });
+    assert.deepEqual(release(e), { 'laptop-app-api': 2 });
+  });
+
+  test('a run that does not start gives its place up after the grace, and one that left at once', () => {
+    const a = step({ runners: [...full(), db(owned())], queue: [old()] });
+    const later = (min, queue) => {
+      const now = NOW + min * MIN;
+      return step({ now, state: { ...shedding(), evidenceAt: { heavy: now }, joined: a.state.joined, slotAt: a.state.slotAt }, runners: [...full(), db()], queue });
+    };
+    assert.deepEqual(release(later(4, [old()])), { 'laptop-app-db': 1 });
+    assert.deepEqual(later(6, [old()]).state.joined, {});
+    assert.deepEqual(release(later(6, [old()])), {});
+    assert.deepEqual(later(1, []).state.joined, {});
+  });
+
+  test('FLEET_TIERS_JOIN_AFTER_S sets its wait', () => {
+    assert.equal(tiersConfigFromEnv({}).joinAfterMs, 16 * 60 * MIN);
+    assert.equal(tiersConfigFromEnv({ FLEET_TIERS_JOIN_AFTER_S: '3600' }).joinAfterMs, 60 * MIN);
   });
 });

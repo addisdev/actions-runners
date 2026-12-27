@@ -106,7 +106,7 @@ import { createDiskForecaster } from './lib/disk-forecast.js';
 import { checkPosture } from './lib/posture.js';
 import { timeline } from './lib/timeline.js';
 import { TickGuard, stage } from './lib/tick-guard.js';
-import { decideTiers, queueEntries, tiersConfigFromEnv, tiersLaneCaps, primaryRungs, DRAIN_OWNER } from './lib/tiers.js';
+import { decideTiers, joinedTheLine, queueEntries, tiersConfigFromEnv, tiersLaneCaps, primaryRungs, DRAIN_OWNER } from './lib/tiers.js';
 import { admissionSettings, admissionBlocker, parseEnvFile } from './lib/admit-gate.js';
 import { switchOffImpact, drainsToReassert, reassertArgs, markerStillHeld } from './lib/host-switch.js';
 import { handleArtifacts, ARTIFACTS_PREFIX } from './lib/artifacts.js';
@@ -3109,7 +3109,9 @@ async function runTiers(snap, localRunners, now, causeFor) {
     queue: (snap.queue ?? []).flatMap(entriesOf),
     // The hook's live holders and its per-repo history: what the lane counts
     // are checked against (lib/tiers.js "evidence and self-checks").
-    hook: laneCaps ? { runners: Object.fromEntries(hookLanes) } : null,
+    // `starvedFirst`: this host's hook asks this daemon who is next
+    // (/api/job-priority), so a starved run may join its line.
+    hook: laneCaps ? { starvedFirst: priorityOn && primaryIsLocal, runners: Object.fromEntries(hookLanes) } : null,
     repoLanes: laneCaps ? tiersRepoLanes.value : null,
     night: {
       mode: nightCfg.mode,
@@ -3172,7 +3174,9 @@ async function runTiers(snap, localRunners, now, causeFor) {
     const reservedFor = starved
       ? `, ${starved.lanes.join('+')} reserved for ${starved.priority ? 'priority ' : ''}${String(starved.repo).split('/').pop()} run ${starved.run} (queued ${Math.round(starved.queuedForMs / 60_000)}m)`
       : '';
-    log(`tiers[${decision.mode}${act || !decision.actions.length ? '' : ', not applied'}]: overflow ${decision.overflow} — ${decision.reason}; lanes ${laneLine || 'none'}; ${released} slotted${reservedFor}; ${what}`);
+    const joinedFor = Object.entries(decision.release?.joined ?? {})
+      .map(([lane, j]) => `, ${String(j.repo).split('/').pop()} run ${j.run} joined the ${lane} line on ${j.runner}`).join('');
+    log(`tiers[${decision.mode}${act || !decision.actions.length ? '' : ', not applied'}]: overflow ${decision.overflow} — ${decision.reason}; lanes ${laneLine || 'none'}; ${released} slotted${reservedFor}${joinedFor}; ${what}`);
     tiersSignature = signature;
   }
   if (transition && TIERS.mode !== 'off') {
@@ -4235,13 +4239,18 @@ const server = http.createServer(safeHandler(async (req, res) => {
   }
 
   // Whether a held job's run belongs to a PR carrying the priority label
-  // (hooks/common.sh, PRIORITY LANE): { priority, pr, label }.
+  // (hooks/common.sh, PRIORITY LANE): { priority, pr, label }. `reserved`: the
+  // tiers controller brought this runner back for a run that waited too long, so
+  // the hook starts its job next (lib/tiers.js `joined`), whatever GitHub answers.
   if (url.pathname === '/api/job-priority') {
+    const reserved = joinedTheLine(tiersState, url.searchParams.get('runner'), url.searchParams.get('repo'));
     try {
-      return json(res, await jobPriority.lookup(
+      const answer = await jobPriority.lookup(
         url.searchParams.get('repo'), url.searchParams.get('run'), url.searchParams.get('label'),
-      ));
+      );
+      return json(res, reserved ? { ...answer, reserved } : answer);
     } catch (err) {
+      if (reserved) return json(res, { priority: false, pr: null, reserved });
       if (!err.status) warn('job-priority api:', err.message);
       return json(res, { error: err.message }, err.status ?? 502);
     }

@@ -302,6 +302,12 @@ ADMIT_ORDER_VIEW=""
 # by joining the priority line in its arrival order: being older than the
 # priority job, it takes the next slot. It still waits for a free slot.
 #
+# The same line takes a run that waited too long at GitHub: when the lane's held
+# jobs take every slot, the tiers controller wakes a parked runner for it over
+# the cap and names that runner in the daemon's answer (`reserved`), and its job
+# joins the priority line as `starved` too (docs/design/tiers.md "Joining the
+# hook's line"). One such job per lane at a time.
+#
 # The hook learns the label from the daemon (GET /api/job-priority, next to
 # /api/run-status), which reads the run's PR and its labels with its own
 # token; a job does not ask unless it has to wait, and asks again every
@@ -681,7 +687,9 @@ admit_reap_waiters() {
 # ---------------------------------------------------------------------------
 
 # Asks the daemon about this job's run. Prints the PR number (possibly empty)
-# and returns 0 when the run's PR carries the label; 1 when it does not; 2
+# and returns 0 when the run's PR carries the label; 3 when it does not but the
+# tiers controller woke this runner for a run that waited too long; 1 when
+# neither; 2
 # when there is no answer (no URL, no curl, the daemon down or too old to know
 # the route), which leaves the job's priority as it was.
 admit_priority_from_daemon() {
@@ -690,9 +698,11 @@ admit_priority_from_daemon() {
   [ -n "$ADMIT_PRIORITY_URL" ] && command -v curl >/dev/null 2>&1 || return 2
   body="$(curl -fsS --max-time 3 -G "$ADMIT_PRIORITY_URL" \
     --data-urlencode "repo=$repo" --data-urlencode "run=$run" \
+    --data-urlencode "runner=${RUNNER_NAME:-}" \
     --data-urlencode "label=$ADMIT_PRIORITY_LABEL" 2>/dev/null)" || return 2
   case "$body" in
     *'"priority":true'*) ;;
+    *'"reserved":true'*) return 3 ;;
     *'"priority":false'*) return 1 ;;
     *) return 2 ;;
   esac
@@ -733,6 +743,12 @@ admit_priority_refresh() {
     ADMIT_PRIORITY=label
     ADMIT_PRIORITY_PR="$pr"
     admit_priority_mark label
+  elif [ "$rc" -eq 3 ] && [ "$ADMIT_PRIORITY" != starved ]; then
+    ADMIT_PRIORITY=starved
+    ADMIT_PRIORITY_PR=""
+    admit_priority_mark starved
+    admit_log promoted "its run waited too long at GitHub for a free slot: next in line" "${WAITED:-0}" "${BUSY:-0}"
+    echo "fleet: this run waited too long for a free slot — next in line now"
   elif [ "$rc" -eq 1 ] && [ "$ADMIT_PRIORITY" = label ]; then
     ADMIT_PRIORITY=""
     ADMIT_PRIORITY_PR=""
