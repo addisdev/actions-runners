@@ -410,8 +410,8 @@ reaped by hook-process liveness.
 
 Read by the coordinator's daemon (`dashboard/lib/tiers.js`). Set them in the
 coordinator's `fleet.env` and rerun `./dashboard/fleetctl.sh install`; the
-plist carries them, so a plain restart does not pick up a change. How the
-tiers work and why the timers are what they are:
+plist carries them, so a plain restart does not pick up a change. A setting left
+empty has its default. How the tiers work and why the timers are what they are:
 [Standby tiers](design/tiers.md).
 
 | Variable | Default | What it does |
@@ -435,7 +435,7 @@ tiers work and why the timers are what they are:
 | `FLEET_TIERS_SELF_MIN_OPEN_S` | `300` | A lane does not start self-draining again sooner than this after its runners came back. |
 | `FLEET_TIERS_LIGHT_REPO_PCT` | `90` | With the hook's lanes enforced, a repo whose jobs the primary's hook admitted were at least this percent light (14 days) is no member of the heavy lane: a full heavy lane leaves its idle runners online. See [tiers](design/tiers.md#two-lanes-when-the-hook-enforces-them). |
 | `FLEET_TIERS_LIGHT_REPO_MIN_JOBS` | `20` | Fewest admitted jobs over 14 days before a repo can count as light. |
-| `FLEET_TIERS_LIGHT_ONLY_LABEL` | `light-only` | With the hook's lanes enforced, a runner carrying this label is no member of the heavy lane, whatever its repo: a full heavy lane leaves it online for short jobs. Empty turns it off. See [Runners for short jobs only](design/tiers.md#runners-for-short-jobs-only). |
+| `FLEET_TIERS_LIGHT_ONLY_LABEL` | `light-only` | With the hook's lanes enforced, a runner carrying this label is no member of the heavy lane, whatever its repo: a full heavy lane leaves it online for short jobs. `0` turns it off. See [Runners for short jobs only](design/tiers.md#runners-for-short-jobs-only). |
 | `FLEET_TIERS_PHANTOM_GRACE_S` | `180` | A Worker on a runner GitHub reports online and idle this long is a phantom: left out of the lane counts and raised as the `tiers:self-check` alert. See [tiers](design/tiers.md#evidence-and-self-checks). |
 | `FLEET_TIERS_HOOK_GRACE_S` | `180` | A lane the Worker count puts at its cap while the hook's live holders leave it room is trusted this long, then counted as the hook counts it. |
 | `FLEET_TIERS_SHED_NO_EVIDENCE_S` | `1800` | A lane stops shedding this long after its last evidence of being full (the hook agreeing, or GitHub's busy runners), past the self-drain hold, and its runners resume. |

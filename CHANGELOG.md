@@ -77,6 +77,13 @@ version numbers (`v0.1.0`, `v0.1.1`, etc.).
   install` did not write it to the daemon's launchd job, so the 16-hour default
   applied whatever `fleet.env` said, `0` (off) included. Run `fleetctl.sh install`
   after changing it.
+- **Eight more tier settings had no effect on an installed daemon**, for the same
+  reason: `FLEET_TIERS_PARK`, `FLEET_TIERS_ADMIT_RESUME_AFTER_S`,
+  `FLEET_TIERS_LIGHT_REPO_PCT`, `FLEET_TIERS_LIGHT_REPO_MIN_JOBS`,
+  `FLEET_TIERS_LIGHT_ONLY_LABEL`, `FLEET_TIERS_PHANTOM_GRACE_S`,
+  `FLEET_TIERS_HOOK_GRACE_S` and `FLEET_TIERS_SHED_NO_EVIDENCE_S`. Run
+  `fleetctl.sh install` after changing one. An empty `FLEET_TIERS_LIGHT_ONLY_LABEL`
+  now means the default label, as empty does for the others; `0` turns it off.
 - **The `priority` label now counts for a PR whose runner is parked.** Only the
   admission hook read it, after a job had reached a runner, so with standby tiers
   on `cockpit priority` did nothing for a repository whose runners were parked:

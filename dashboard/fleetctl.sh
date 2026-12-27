@@ -139,12 +139,20 @@ cmd_install() {
     <key>FLEET_TIERS_DRAIN_AFTER_S</key><string>${FLEET_TIERS_DRAIN_AFTER_S:-}</string>
     <key>FLEET_TIERS_PRIMARY_STALE_S</key><string>${FLEET_TIERS_PRIMARY_STALE_S:-}</string>
     <key>FLEET_TIERS_SELF_DRAIN</key><string>${FLEET_TIERS_SELF_DRAIN:-1}</string>
+    <key>FLEET_TIERS_PARK</key><string>${FLEET_TIERS_PARK:-}</string>
     <key>FLEET_TIERS_STARVE_AFTER_S</key><string>${FLEET_TIERS_STARVE_AFTER_S:-}</string>
     <key>FLEET_TIERS_JOIN_AFTER_S</key><string>${FLEET_TIERS_JOIN_AFTER_S:-}</string>
     <key>FLEET_TIERS_SELF_DRAIN_AFTER_S</key><string>${FLEET_TIERS_SELF_DRAIN_AFTER_S:-}</string>
     <key>FLEET_TIERS_SELF_RESUME_AFTER_S</key><string>${FLEET_TIERS_SELF_RESUME_AFTER_S:-}</string>
     <key>FLEET_TIERS_SELF_MIN_HOLD_S</key><string>${FLEET_TIERS_SELF_MIN_HOLD_S:-}</string>
     <key>FLEET_TIERS_SELF_MIN_OPEN_S</key><string>${FLEET_TIERS_SELF_MIN_OPEN_S:-}</string>
+    <key>FLEET_TIERS_ADMIT_RESUME_AFTER_S</key><string>${FLEET_TIERS_ADMIT_RESUME_AFTER_S:-}</string>
+    <key>FLEET_TIERS_LIGHT_REPO_PCT</key><string>${FLEET_TIERS_LIGHT_REPO_PCT:-}</string>
+    <key>FLEET_TIERS_LIGHT_REPO_MIN_JOBS</key><string>${FLEET_TIERS_LIGHT_REPO_MIN_JOBS:-}</string>
+    <key>FLEET_TIERS_LIGHT_ONLY_LABEL</key><string>${FLEET_TIERS_LIGHT_ONLY_LABEL:-}</string>
+    <key>FLEET_TIERS_PHANTOM_GRACE_S</key><string>${FLEET_TIERS_PHANTOM_GRACE_S:-}</string>
+    <key>FLEET_TIERS_HOOK_GRACE_S</key><string>${FLEET_TIERS_HOOK_GRACE_S:-}</string>
+    <key>FLEET_TIERS_SHED_NO_EVIDENCE_S</key><string>${FLEET_TIERS_SHED_NO_EVIDENCE_S:-}</string>
     <key>FLEET_TIERS_BUILD_CAP</key><string>${FLEET_TIERS_BUILD_CAP:-}</string>
     <key>FLEET_TIERS_SIMULATOR_CAP</key><string>${FLEET_TIERS_SIMULATOR_CAP:-}</string>
     <!-- Federation: bind address, agent token, capability labels, read-only -->

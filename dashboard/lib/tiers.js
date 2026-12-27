@@ -140,7 +140,8 @@ export const TIERS_DEFAULTS = {
   // asks for the label; it only says what the runner is for. Its jobs ask for
   // another one (`light`) that heavy jobs do not. Without this, a repo whose
   // work is mixed had its short-job runners parked with the rest every time the
-  // heavy lane filled, which is when its short jobs need them. '' turns it off.
+  // heavy lane filled, which is when its short jobs need them. '' turns it off
+  // (FLEET_TIERS_LIGHT_ONLY_LABEL=0).
   lightOnlyLabel: 'light-only',
   // A Worker on a runner GitHub has reported online and idle for this long is a
   // phantom (a leftover process, a job GitHub already finished): it is left out
@@ -218,6 +219,9 @@ export function tiersLaneCaps(env = {}) {
 export function tiersConfigFromEnv(env = {}, { localHostId = null } = {}) {
   const mode = String(env.FLEET_TIERS_MODE ?? 'off').trim().toLowerCase();
   const s = (key, d) => int(env[key], d / 1000) * 1000;
+  // The plist leaves a setting fleet.env does not have empty, so empty is the
+  // default here too, and only `0` means no label.
+  const lightOnly = String(env.FLEET_TIERS_LIGHT_ONLY_LABEL ?? '').trim().toLowerCase() || TIERS_DEFAULTS.lightOnlyLabel;
   return {
     ...TIERS_DEFAULTS,
     // Anything unrecognised is off, matching FLEET_ADMIT_MODE: a typo must
@@ -242,7 +246,7 @@ export function tiersConfigFromEnv(env = {}, { localHostId = null } = {}) {
     admitResumeAfterMs: s('FLEET_TIERS_ADMIT_RESUME_AFTER_S', TIERS_DEFAULTS.admitResumeAfterMs),
     lightRepoShare: Math.min(100, int(env.FLEET_TIERS_LIGHT_REPO_PCT, TIERS_DEFAULTS.lightRepoShare * 100)) / 100,
     lightRepoMinJobs: int(env.FLEET_TIERS_LIGHT_REPO_MIN_JOBS, TIERS_DEFAULTS.lightRepoMinJobs),
-    lightOnlyLabel: String(env.FLEET_TIERS_LIGHT_ONLY_LABEL ?? TIERS_DEFAULTS.lightOnlyLabel).trim().toLowerCase(),
+    lightOnlyLabel: lightOnly === '0' ? '' : lightOnly,
     phantomGraceMs: s('FLEET_TIERS_PHANTOM_GRACE_S', TIERS_DEFAULTS.phantomGraceMs),
     hookGraceMs: s('FLEET_TIERS_HOOK_GRACE_S', TIERS_DEFAULTS.hookGraceMs),
     shedNoEvidenceMs: s('FLEET_TIERS_SHED_NO_EVIDENCE_S', TIERS_DEFAULTS.shedNoEvidenceMs),
