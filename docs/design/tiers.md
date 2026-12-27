@@ -289,7 +289,7 @@ to a third between runs of the same rule, so small differences there mean nothin
 `decision.release.joined` names the run and its runner by lane, and the log line
 adds `<repo> run <id> joined the heavy line on <runner>`. The job logs `promoted`
 in the hook and carries `priority: starved`. `FLEET_TIERS_JOIN_AFTER_S=0` turns
-it off.
+it off; the daemon reads it after `fleetctl.sh install`.
 
 ### A run with the priority label
 

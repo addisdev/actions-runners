@@ -1,5 +1,6 @@
 import { test, describe } from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import {
   decideTiers,
   queueEntries,
@@ -2147,5 +2148,14 @@ describe('a starved run joins the hook\'s line when the line never empties', () 
   test('FLEET_TIERS_JOIN_AFTER_S sets its wait', () => {
     assert.equal(tiersConfigFromEnv({}).joinAfterMs, 16 * 60 * MIN);
     assert.equal(tiersConfigFromEnv({ FLEET_TIERS_JOIN_AFTER_S: '3600' }).joinAfterMs, 60 * MIN);
+  });
+
+  // The daemon reads its settings from the plist `fleetctl.sh install` writes,
+  // which leaves a setting it does not set empty.
+  test('the installer passes FLEET_TIERS_JOIN_AFTER_S on, and empty is the default', () => {
+    const fleetctl = readFileSync(new URL('../fleetctl.sh', import.meta.url), 'utf8');
+    assert.ok(fleetctl.includes('<key>FLEET_TIERS_JOIN_AFTER_S</key><string>${FLEET_TIERS_JOIN_AFTER_S:-}</string>'));
+    assert.equal(tiersConfigFromEnv({ FLEET_TIERS_JOIN_AFTER_S: '' }).joinAfterMs, 16 * 60 * MIN);
+    assert.equal(tiersConfigFromEnv({ FLEET_TIERS_JOIN_AFTER_S: '0' }).joinAfterMs, 0);
   });
 });
