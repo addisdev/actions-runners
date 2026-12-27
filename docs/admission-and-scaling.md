@@ -558,7 +558,10 @@ minutes. `FLEET_ADMIT_PRIORITY=off` turns this off too. The rules:
 of it stops yielding: it joins the priority line in its arrival order, so,
 being older, it takes the next slot. It logs `promoted`. It is still held to
 the limits; "admitted anyway" means it no longer waits for priority jobs, not
-that it skips the heavy limit.
+that it skips the heavy limit. A run that waited 16 hours at GitHub while held
+jobs took every slot joins the same way: the tiers controller wakes a runner for
+it and the hook starts its job next
+([joining the hook's line](design/tiers.md#joining-the-hooks-line)).
 
 **What it shows.** A job yielding to a priority job is held with the reason
 `a priority PR is next: <repo>#<pr>`: the runner reads `held: a priority PR

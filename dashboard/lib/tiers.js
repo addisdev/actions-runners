@@ -26,6 +26,10 @@
 //             for hours and never free a slot for a parked runner. Once a run
 //             only parked runners fit has waited starveAfterMs, the lane's busy
 //             runners stop after their current job until that run has a slot.
+//   joined    a run a lane is reserved for whose runner was brought back over
+//             the cap, because the hook's own held jobs take every slot that
+//             frees. The hook starts its job next. One per lane, in turn with
+//             the held line (state.joined, state.lineTurn).
 //   priority  a queued run of a PR with the priority label (input.queue
 //             `priority`) goes first for a slot and reserves its lane at once.
 //             It and the runs over starveAfterMs take turns, and a busy runner
@@ -150,6 +154,15 @@ export const TIERS_DEFAULTS = {
   // A lane sheds at most this long past its last evidence (the hook, or GitHub's
   // busy runners, agreeing that it is at its cap), whatever the hysteresis says.
   shedNoEvidenceMs: 1_800_000,
+  // A run its lane is reserved for joins the hook's line (`joined` above) after
+  // waiting this long (0: never). GitHub drops a queued job at 24 hours; this
+  // leaves eight to get through a backlog. Not sooner, because each join makes
+  // the held line and the short jobs behind it wait longer: docs/design/tiers.md
+  // "Joining the hook's line" has the replay behind the number.
+  joinAfterMs: 57_600_000,
+  // How long a runner brought back to join the hook's line may take to get its
+  // job (drain-runner.sh, the service, GitHub) before the place goes to the next.
+  joinGraceMs: 300_000,
   // The primary's admission caps (hooks: FLEET_ADMIT_MAX_CONCURRENT and
   // FLEET_ADMIT_SIMULATOR_MAX_CONCURRENT). A cap of 0 means no such lane.
   // With the hook's lanes enforced (tiersLaneCaps) `heavy`, `light` and
@@ -221,6 +234,7 @@ export function tiersConfigFromEnv(env = {}, { localHostId = null } = {}) {
     selfDrain: String(env.FLEET_TIERS_SELF_DRAIN ?? '1') !== '0',
     park: String(env.FLEET_TIERS_PARK ?? '1') !== '0',
     starveAfterMs: s('FLEET_TIERS_STARVE_AFTER_S', TIERS_DEFAULTS.starveAfterMs),
+    joinAfterMs: s('FLEET_TIERS_JOIN_AFTER_S', TIERS_DEFAULTS.joinAfterMs),
     selfDrainAfterMs: s('FLEET_TIERS_SELF_DRAIN_AFTER_S', TIERS_DEFAULTS.selfDrainAfterMs),
     selfResumeAfterMs: s('FLEET_TIERS_SELF_RESUME_AFTER_S', TIERS_DEFAULTS.selfResumeAfterMs),
     selfMinHoldMs: s('FLEET_TIERS_SELF_MIN_HOLD_S', TIERS_DEFAULTS.selfMinHoldMs),
@@ -313,6 +327,17 @@ export function queueEntries(q, jobs, { laneOf = null, causeOf = null } = {}) {
 }
 
 /**
+ * Whether the hook should start this runner's job next: the controller woke the
+ * runner over the cap for a run of this repo that waited too long (`joined`).
+ * @param {object|null} state - decideTiers()'s last state
+ * @param {string|null} runner
+ * @param {string|null} repo
+ */
+export function joinedTheLine(state, runner, repo) {
+  return Boolean(runner) && Object.values(state?.joined ?? {}).some((j) => j.runner === runner && j.repo === repo);
+}
+
+/**
  * Which of the verdict's open rungs are about the primary host.
  *
  * The ladder is fleet-wide. disk-floor and saturated are read from the
@@ -376,6 +401,9 @@ export function primaryRungs(verdict, runnerStates, { primaryId, primaryIsLocal,
  *   says now: { runners: { [name]: { lane, waiting } } }, each runner whose
  *   newest line admitted or is holding a job. Null: not known (the lane counts
  *   are then trusted as they are).
+ *   `starvedFirst`: the hook starts the job of a runner named in state.joined
+ *   ahead of its line (it asks this daemon, /api/job-priority). Without it no
+ *   starved run joins the line: its job would wait there like any other.
  * @param {object|null} [input.repoLanes] - { [repo]: { light, heavy, simulator } },
  *   jobs the primary's hook admitted per lane lately.
  * @param {object|null} [input.night] - the night rule for standby hosts:
@@ -1022,8 +1050,19 @@ export function decideTiers({ config, now, state = null, primary, standby = [], 
   // Slots alone are not a fair order: a runner that stays awake never asks for
   // one. A run that only parked runners fit, and that has waited starveAfterMs
   // with no slot in its lane, reserves the lane: below, that lane's busy runners
-  // are drained to stop after their job. It is still released only into a free
-  // slot, so the cap holds and it spends none of its own timeout in the hook.
+  // are drained to stop after their job. It is released into a free slot when one
+  // shows here, so the cap holds and it spends none of its own timeout in the
+  // hook. In a lane whose hook holds jobs none does: those take every slot within
+  // seconds, and runners brought back for short jobs refill the line, since
+  // GitHub hands them long ones too. On forge 12-26 a heavy slot was free in 3 of
+  // 779 steps and a reserved run waited 14 hours. So past joinAfterMs a run joins the line:
+  // its runner comes back over the cap, and the hook, which asks this daemon,
+  // starts its job next, at the first slot that frees. One at a time per lane,
+  // and in turn with the line: once one has started, a job that was held then
+  // goes before another joins, or a backlog of starved runs would spend the held
+  // jobs' timeouts instead. Only with the hook's own word that it holds jobs, and
+  // not for a Simulator slot (the hook passes over a job waiting for one).
+  //
   // A run an awake runner fits (busy or idle, on either host) is not starved:
   // that runner takes it next.
   //
@@ -1073,6 +1112,10 @@ export function decideTiers({ config, now, state = null, primary, standby = [], 
   const pressing = (q) => labeled(q) && !primaryBlocked && now - (slotAt[keyOf(q)] ?? -Infinity) >= longWaitMs;
   const firstAtGitHub = (q, r) => !servable.some((o) => o.id !== q.id && jobKnown(o) && jobFits(o, r)
     && (o.queuedSinceMs ?? 0) > (q.queuedSinceMs ?? 0));
+  // The starved run in each lane's line: { [lane]: { key, run, repo, runner, at,
+  // queuedForMs } }, and the runners whose held jobs go before the next one.
+  const joinedLine = {};
+  const lineTurn = {};
   const awakeFor = (q) => [...primaryRunners, ...standbyRunners].some((r) => jobFits(q, r) && online(r) && !r.drainState);
   if (park) {
     for (const [k, l] of Object.entries(lanes)) slots[k] = primaryBlocked ? 0 : Math.max(0, l.cap - l.busy);
@@ -1096,7 +1139,38 @@ export function decideTiers({ config, now, state = null, primary, standby = [], 
     // idle and online): a slot kept for one would sit unused.
     const waiting = lineUp(servable, laneKeys, 'total');
     const joined = new Set();
+    const heldIn = (line) => (hook?.starvedFirst ? primaryRunners.filter((r) => r.workingLocally && hook.runners?.[r.name]?.waiting
+      && (split && jobLane(r) !== 'light' ? 'heavy' : split ? 'light' : 'build') === line).map((r) => r.name) : []);
+    for (const [line, was] of Object.entries(prev.lineTurn ?? {})) {
+      const held = new Set(heldIn(line));
+      if (was.length && was.every((n) => held.has(n))) lineTurn[line] = was;
+    }
+    for (const [line, j] of Object.entries(prev.joined ?? {})) {
+      const r = primaryRunners.find((x) => x.name === j.runner);
+      if (!r || operatorDrained(r) || primaryBlocked || !hook?.starvedFirst || !(line in lanes)) continue;
+      const ks = meter(r, line);
+      if (busy(r)) {
+        const h = hook.runners?.[r.name];
+        // Started (the hook let it in): the line's turn. Until then it is held,
+        // or its Worker has only just begun.
+        if (r.workingLocally && h && !h.waiting) {
+          const others = heldIn(line);
+          if (others.length) lineTurn[line] = others;
+          continue;
+        }
+      } else {
+        const q = waiting.find((x) => keyOf(x) === j.key);
+        if (!q || !jobFits(q, r) || now - clock(j.at) >= cfg.joinGraceMs) continue;
+        spend(ks);
+        slotted.set(r.name, q.id);
+        give(r, q, ks);
+        slotAt[j.key] = now;
+      }
+      joinedLine[line] = j;
+      for (const k of ks) joined.add(k);
+    }
     for (const q of waiting) {
+      if (Object.values(joinedLine).some((j) => j.key === keyOf(q))) continue;
       const fit = primaryRunners.filter((r) => jobFits(q, r) && parkable(r) && !slotted.has(r.name));
       const order = (xs) => xs.find((x) => !x.drainState)
         ?? xs.find((x) => pending[x.name]?.action === 'resume')
@@ -1118,6 +1192,16 @@ export function decideTiers({ config, now, state = null, primary, standby = [], 
           give(r, q, options[0]);
         } else if (labeled(q) ? full.length && cfg.starveAfterMs > 0 && pressing(q) : starved(q)) {
           for (const k of full) if (!reserved.has(k)) reserved.set(k, q);
+          const ks0 = labeled(q) ? null : options.find((x) => heldIn(x[0]).length
+            && cfg.joinAfterMs > 0 && (q.queuedSinceMs ?? 0) >= cfg.joinAfterMs && !x.some((k) => joined.has(k) || (k === 'simulator' && slots[k] <= 0)) && !lineTurn[x[0]]);
+          if (ks0 && firstAtGitHub(q, r)) {
+            for (const k of ks0) joined.add(k);
+            joinedLine[ks0[0]] = {
+              key: keyOf(q), run: q.id, repo: q.repo, runner: r.name, at: now, queuedForMs: q.queuedSinceMs,
+            };
+            slotted.set(r.name, q.id);
+            give(r, q, ks0);
+          }
           starving.push({
             run: q.id, repo: q.repo, queuedForMs: q.queuedSinceMs, lanes: full, ...(labeled(q) ? { priority: true, pr: q.pr ?? null } : {}),
           });
@@ -1161,7 +1245,9 @@ export function decideTiers({ config, now, state = null, primary, standby = [], 
       } else if (slotted.has(p.name)) {
         want(p, 'resume', 'primary', given[p.name]?.label
           ? `next in its lane: queued priority run ${slotted.get(p.name)}`
-          : `a host slot is free for queued run ${slotted.get(p.name)}`);
+          : Object.values(joinedLine).some((j) => j.runner === p.name)
+            ? `next in its lane: run ${slotted.get(p.name)} has waited too long for a free slot, and held jobs take each one`
+            : `a host slot is free for queued run ${slotted.get(p.name)}`);
       } else if (kept.has(p.name)) {
         want(p, 'resume', 'primary', `stays awake after its job: queued priority run ${kept.get(p.name)} needs it`);
       }
@@ -1231,7 +1317,7 @@ export function decideTiers({ config, now, state = null, primary, standby = [], 
 
   const nextState = {
     overflow, since, reason, entryReason, atCapSince, freeSince, quietSince, shed, admit, pending, sole: [...soleNames].sort(),
-    phantomSince, disagreeSince, evidenceAt, slotAt, given, owed, lightOnly: [...lightOnlyNames].sort(),
+    phantomSince, disagreeSince, evidenceAt, slotAt, given, owed, joined: joinedLine, lineTurn, lightOnly: [...lightOnlyNames].sort(),
   };
   return {
     state: nextState,
@@ -1265,7 +1351,10 @@ export function decideTiers({ config, now, state = null, primary, standby = [], 
       // each one's slot is for, and the lane slots left over.
       // `starving`: the runs a lane is reserved for, in the order they are next
       // (`priority`: for its label). `kept`: busy runners a labeled run needs.
-      release: park ? { slots, runners: Object.fromEntries(slotted), starving, kept: Object.fromEntries(kept) } : null,
+      // `joined`: the starved run in each lane's hook line, by lane.
+      release: park ? {
+        slots, runners: Object.fromEntries(slotted), starving, kept: Object.fromEntries(kept), joined: joinedLine,
+      } : null,
       // Standby runners no runner outside the overflow tier can stand in for,
       // kept online like the floor.
       sole: [...soleNames].sort(),

@@ -1135,14 +1135,17 @@ priority_setup() {
     echo 'FLEET_ADMIT_PRIORITY_CHECK_S=5'
   } >> "$ROOT/fleet.env"
   : > "$ROOT/priority-repos"
+  : > "$ROOT/reserved-runners"
   cat > "$BIN/curl" <<EOF
 #!/usr/bin/env bash
 echo "\$*" >> "$ROOT/curl-calls"
 case "\$*" in
   *fleet.test/api/job-priority*)
-    repo=""
-    for a in "\$@"; do case "\$a" in repo=*) repo="\${a#repo=}" ;; esac; done
-    if grep -qx "\$repo" "$ROOT/priority-repos"; then
+    repo="" runner=""
+    for a in "\$@"; do case "\$a" in repo=*) repo="\${a#repo=}" ;; runner=*) runner="\${a#runner=}" ;; esac; done
+    if grep -qx "\$runner" "$ROOT/reserved-runners"; then
+      printf '{"priority":false,"pr":null,"label":"priority","reserved":true}'
+    elif grep -qx "\$repo" "$ROOT/priority-repos"; then
       printf '{"priority":true,"pr":7,"label":"priority"}'
     else
       printf '{"priority":false,"pr":null,"label":"priority"}'
@@ -1191,6 +1194,26 @@ ok "it left no mark behind" "$(priority_marks)" "0"
 complete h-p
 wait_for "2" "events admitted" 15
 ok "then the oldest of the rest" "$(admitted_order)" "h-p h-1 "
+end_jobs
+
+echo "== priority: a run the controller woke a runner for is next, and stays so =="
+priority_setup enforce 10 1
+echo 'h-late' > "$ROOT/reserved-runners"
+LIVE=$(fake_slot occupied)
+start_bg h-1
+sleep 1
+start_bg h-late
+wait_for "1" "events promoted" 15
+ok "it is marked as one that waited too long" "$(field "$(row h-late promoted)" priority)" "starved"
+ok "...and says why" "$(field "$(row h-late promoted)" reason)" "its run waited too long at GitHub for a free slot: next in line"
+# The controller forgets the runner, or the daemon restarts: the mark stays.
+: > "$ROOT/reserved-runners"
+sleep 6
+ok "it keeps its place" "$(priority_marks)" "1"
+ok "it is told once" "$(events promoted)" "1"
+kill "$LIVE" 2>/dev/null
+wait_for "1" "events admitted" 15
+ok "it went before the older held job" "$(admitted_order)" "h-late "
 end_jobs
 
 echo "== priority: a light job is not held by a heavy priority waiter =="

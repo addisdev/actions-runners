@@ -195,8 +195,9 @@ the slot goes to the oldest run by the rules above. The reservation ends when th
 run is released; the runners it stopped are parked like any other and come back
 one per free slot.
 
-It changes the order, not the amount. The run is still released only into a free
-slot, so the cap holds and it spends none of its `timeout-minutes` in the hook.
+It changes the order, not the amount. The run is released into a free slot, so
+the cap holds and it spends none of its `timeout-minutes` in the hook (after 16
+hours it may [join the hook's line](#joining-the-hooks-line) instead).
 Jobs already held in the hook go first, because their timeouts are running: the
 wait ends after those, not at once. A light repo's runners are no members of the
 heavy lane and are left alone, as is an operator's drain.
@@ -242,6 +243,53 @@ headless Chrome in web tests. What shortens these waits is less heavy work or
 another host, not another rule here. The simulation leaves out the standby host
 and jobs canceled while queued, so read it for the difference between rules, not
 for the waits themselves.
+
+#### Joining the hook's line
+
+Left alone, some reserved runs never start: GitHub drops a queued job at 24
+hours. On 2026-12-26, over seven hours, a heavy slot was free in 3 of 779 logged
+steps, 121 of 122 heavy starts were jobs the hook had held for a minute or more,
+and one reserved run waited 14 hours.
+
+So a reserved run that has waited `FLEET_TIERS_JOIN_AFTER_S` (16 hours) **joins**
+the line. Its parked runner is woken over the cap, the daemon names that runner
+in its answer to the hook (`GET /api/job-priority`, `reserved`), and the hook
+starts its job at the next slot that frees. The heavy cap is unchanged: the job
+is one more that is held, for as long as one slot takes to free. The rules:
+
+- **One per lane at a time.** It keeps its place until the hook has started the
+  job. If no job reaches the runner in five minutes, the place goes to the next.
+- **In turn with the held line.** After one has started, a job that was held at
+  that moment goes before another joins. Held jobs are spending their timeouts.
+- **Only a line the hook reports.** No join without the hook's own log saying
+  jobs are held, with the priority lane off, on a primary other than the
+  coordinator, or for a Simulator slot.
+- **In turn with labels.** A labeled run and a starved one do not join together,
+  and one that joined uses the starved runs' turn.
+- Only when nothing older of its repository is queued for that runner, because
+  GitHub would hand over that job instead.
+
+The 16 hours come from a replay of a week of forge's recorded jobs through this
+controller (steps of 30 s, four runs per window with shifted steps, mean of the
+four). It repeats what the table above found: joining early costs everyone else.
+
+| Joins after | Lost at 24 h | Longest heavy wait | Heavy: mean wait | Light: mean wait |
+|---|---|---|---|---|
+| never (as it was) | 23 / 3 / 0 | 24 / 23 / 12 h | 195 / 175 / 211 min | 60 / 122 / 47 min |
+| 8 h | 0 | 14 / 10 / 11 h | 252 / 177 / 215 min | 108 / 168 / 48 min |
+| 12 h | 0 | 14 / 13 / 12 h | 237 / 173 / 211 min | 91 / 154 / 47 min |
+| **16 h** | 0 | 18 / 17 / 12 h | 225 / 174 / 211 min | 83 / 130 / 47 min |
+| 20 h | 0 | 22 / 20 / 12 h | 217 / 174 / 211 min | 75 / 123 / 47 min |
+
+Three windows, the most overloaded first. There the rest waits longer partly
+because work that used to be dropped is now done. 20 hours is cheaper and leaves
+two hours of room in the worst case; 16 leaves six. The light waits differ by up
+to a third between runs of the same rule, so small differences there mean nothing.
+
+`decision.release.joined` names the run and its runner by lane, and the log line
+adds `<repo> run <id> joined the heavy line on <runner>`. The job logs `promoted`
+in the hook and carries `priority: starved`. `FLEET_TIERS_JOIN_AFTER_S=0` turns
+it off.
 
 ### A run with the priority label
 

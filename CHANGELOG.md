@@ -54,6 +54,14 @@ version numbers (`v0.1.0`, `v0.1.1`, etc.).
 
 ### Fixed
 
+- **A run that only parked runners fit no longer waits until GitHub drops it.** Its
+  lane was reserved for it after 30 minutes, but it got only a slot the admission
+  hook's held jobs left free, and on a busy host they took each one within
+  seconds while runners brought back for short jobs kept that line full. After 16
+  hours (`FLEET_TIERS_JOIN_AFTER_S`, 0: never) the run now joins the hook's line:
+  a parked runner is woken for it and its job starts at the next slot that frees,
+  one per lane, in turn with the held jobs. The caps do not move. See
+  `docs/design/tiers.md`, "Joining the hook's line".
 - **The `priority` label now counts for a PR whose runner is parked.** Only the
   admission hook read it, after a job had reached a runner, so with standby tiers
   on `cockpit priority` did nothing for a repository whose runners were parked:

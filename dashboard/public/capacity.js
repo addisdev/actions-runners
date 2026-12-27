@@ -330,7 +330,7 @@ function admissionPanel(s) {
                 h('td', { text: elapsed(w.since) }),
                 h('td', { class: 'muted', text:
                   (w.priority === 'label' ? `priority PR${w.pr ? ` #${w.pr}` : ''}: ` : '') +
-                  (w.priority === 'starved' ? 'past the priority guard: ' : '') +
+                  (w.priority === 'starved' ? 'next in line, waited too long: ' : '') +
                   (w.reason ?? '–') + (w.laneWouldHold === false ? ' (the lanes would admit it)' : '') })
               )
             ))
