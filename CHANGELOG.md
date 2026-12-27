@@ -73,6 +73,10 @@ version numbers (`v0.1.0`, `v0.1.1`, etc.).
   a parked runner is woken for it and its job starts at the next slot that frees,
   one per lane, in turn with the held jobs. The caps do not move. See
   `docs/design/tiers.md`, "Joining the hook's line".
+- **`FLEET_TIERS_JOIN_AFTER_S` had no effect on an installed daemon.** `fleetctl.sh
+  install` did not write it to the daemon's launchd job, so the 16-hour default
+  applied whatever `fleet.env` said, `0` (off) included. Run `fleetctl.sh install`
+  after changing it.
 - **The `priority` label now counts for a PR whose runner is parked.** Only the
   admission hook read it, after a job had reached a runner, so with standby tiers
   on `cockpit priority` did nothing for a repository whose runners were parked:
