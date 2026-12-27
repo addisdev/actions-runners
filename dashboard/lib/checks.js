@@ -212,7 +212,22 @@ export function findCheckSet(g, { repo, pr = null, sha = null, branch = null, he
 }
 
 // Verdicts under which no check on any repo can finish.
-const INFRA = new Set(['host-down', 'disk-floor', 'blind']);
+const INFRA = new Set(['host-down', 'blind']);
+
+// The disk floor ends a wait only once it has lasted, and only where it can
+// stop this wait: the coordinator's own disk, or a standby host holding a job
+// of this repo. The hook looks again by itself, and on a standby host the rest
+// of the fleet goes on. 2026-12-27: a one-minute dip on ultra, the overflow
+// host, ended every wait on every repo while forge had room.
+export const DISK_FLOOR_WAIT_MS = 5 * 60_000;
+export function diskFloorEndsWait(g, repo) {
+  const disk = (g.verdict?.open ?? []).find((o) => o.id === 'disk-floor');
+  if (!disk) return false;
+  // A daemon that does not say how long, or on which host: as before.
+  const holds = disk.holds ?? (disk.hosts ?? [null]).map((host) => ({ host, forMs: null }));
+  return holds.some(({ host, forMs }) => (forMs == null || forMs >= DISK_FLOOR_WAIT_MS)
+    && (host == null || (g.runners ?? []).some((r) => r.host === host && r.state === 'held-disk' && repoIn([r.repo], repo))));
+}
 
 const NEVER_STARTS = new Set(['runner-down', 'unserved', 'role-unserved', 'label-mismatch', 'github-hosted']);
 // A public repo's hosted-runner queue says "waiting for a GitHub-hosted
@@ -240,7 +255,7 @@ export function decide(g, target) {
   const set = findCheckSet(g, target);
   if (set?.state === 'green' || set?.state === 'red') return { state: set.state, reason: null, set };
   const v = g.verdict ?? {};
-  if (INFRA.has(v.id)) return { state: 'pointless', reason: `${v.title}: ${v.sentence ?? ''}`.trim(), set };
+  if (INFRA.has(v.id) || (v.id === 'disk-floor' && diskFloorEndsWait(g, target.repo))) return { state: 'pointless', reason: `${v.title}: ${v.sentence ?? ''}`.trim(), set };
   // An account block stops a wait only on a repo GitHub is refusing. The
   // fleet's self-hosted runners and public repos go on running through it
   // (2026-10-24: hosted lucerne-* jobs refused, while the kits' self-hosted PR

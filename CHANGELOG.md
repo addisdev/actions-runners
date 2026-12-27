@@ -54,6 +54,17 @@ version numbers (`v0.1.0`, `v0.1.1`, etc.).
 
 ### Fixed
 
+- **A one-minute dip in macOS's purgeable figure closed the disk floor.** The
+  figure drops out and comes back while `df` stays flat (ultra, 2026-12-27: 42 to
+  9 GB for 55 seconds, about 20 times a day), and a failed probe left `df` alone
+  to be judged against the floor for usable space. The dashboard and the agents
+  now keep the best reading of the last five minutes, less what `df` has lost
+  since, and the last good one for 15 minutes when the probe fails. The hard
+  floor on plain free is unchanged.
+- **Every wait in the fleet ended when one host touched its disk floor.** A wait
+  now gives up on the floor only once it has held jobs for five minutes, on the
+  coordinator or on a standby host holding one of the repository's own jobs. The
+  `disk-floor` finding says how long each host has held (`holds`).
 - **A run that only parked runners fit no longer waits until GitHub drops it.** Its
   lane was reserved for it after 30 minutes, but it got only a slot the admission
   hook's held jobs left free, and on a busy host they took each one within

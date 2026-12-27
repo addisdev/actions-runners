@@ -1,6 +1,7 @@
 import { test, describe } from 'node:test';
 import assert from 'node:assert/strict';
 import { parseEnvFile, admissionSettings, admissionBlocker, admissionReport } from '../lib/admit-gate.js';
+import { createUsableTracker } from '../lib/local.js';
 
 const fileOf = (text) => () => text;
 const noFile = () => { throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' }); };
@@ -58,6 +59,19 @@ describe('admissionBlocker', () => {
     const b = admissionBlocker({ diskFreeGb: 140, diskPlainFreeGb: 12.2 }, enforce);
     assert.equal(b.kind, 'plain-disk');
     assert.equal(b.reason, '12 GB plain disk free, below the 15 GB hard floor');
+  });
+
+  test('a dip or a failed probe does not take the host out; a shortage does, and so does the hard floor', () => {
+    // ultra, 2026-12-27: 96.6 GB, one minute at 65.1, back to 96.3, floor 70.
+    const settings = { mode: 'enforce', minFreeDiskGb: 70, minPlainFreeGb: 15 };
+    const t = createUsableTracker();
+    const at = (min, gb, dfGb) => admissionBlocker(
+      { diskFreeGb: t.observe({ at: min * 60_000, gb, dfGb }), diskPlainFreeGb: dfGb }, settings);
+    assert.equal(at(0, 96.6, 57), null);
+    assert.equal(at(1, 65.1, 57), null, 'purgeable dropped out');
+    assert.equal(at(2, null, 57), null, 'the probe failed');
+    assert.equal(at(3, 40, 1).kind, 'disk', 'a build took 56 GB');
+    assert.equal(at(4, 96.6, 14).kind, 'plain-disk', 'df under the hard floor');
   });
 
   test('observe and off never hold a job, so never block', () => {

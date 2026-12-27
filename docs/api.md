@@ -143,7 +143,8 @@ It returns one of four states:
   carries `heldBy: "night-cap"`, `notYourCode: true` and a `reason` that names
   the cap and the hour it ends. Keep waiting.
 - `pointless`: waiting can't end well. `reason` says why: the host is down,
-  the disk floor is holding jobs, GitHub is refusing the account's jobs, a
+  the disk floor has held jobs for five minutes (on the coordinator, or on a
+  standby host holding one of this repo's), GitHub is refusing the account's jobs, a
   queued check has a cause that never clears on its own, the repo's only
   runner is dead, or a job was orphaned (`orphans` lists them with their
   recovery).
@@ -331,7 +332,7 @@ every tick.
     "sentence": "3 jobs held because free disk is under the admission floor. It looks like load; it is disk.",
     "evidence": ["36.6 GB free, floor 40 GB", "3 jobs held at Set up runner: web, backend, ios"],
     "next": { "label": "Preview cleanup", "kind": "action", "action": "fleet.cleanupPreview", "then": "fleet.cleanupApply" },
-    "open": [ { "id": "disk-floor", "...": "..." } ]
+    "open": [ { "id": "disk-floor", "holds": [ { "host": null, "forMs": 420000 } ], "...": "..." } ]
   },
   "counts": { "running": 0, "queued": 0, "held": 3, "runners": 54 },
   "hosts": [ { "id": "build-host", "name": "build-host", "local": true, "stale": false, "ghOnly": false,

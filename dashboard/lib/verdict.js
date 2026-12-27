@@ -223,6 +223,8 @@ export function loadFailureFacts(db, now = Date.now(), opts = {}) {
 export function createVerdictTracker(opts = {}) {
   const o = { ...DEFAULTS, ...opts };
   const offlineSince = new Map();
+  // Host (null = the coordinator) -> when its disk began holding jobs.
+  let diskSince = new Map();
   return {
     observe(snapshot, facts = {}, now = Date.now()) {
       const offline = new Set();
@@ -234,7 +236,14 @@ export function createVerdictTracker(opts = {}) {
         }
       }
       for (const name of [...offlineSince.keys()]) if (!offline.has(name)) offlineSince.delete(name);
-      return computeVerdict(snapshot, facts, { ...o, now, offlineSince });
+      const result = computeVerdict(snapshot, facts, { ...o, now, offlineSince });
+      // How long each host's floor has held jobs without a break: a wait gives
+      // up on a floor that lasts, not on a dip (lib/checks.js).
+      const disk = result.verdict.open.find((x) => x.id === 'disk-floor');
+      const hosts = disk?.hosts ?? [];
+      diskSince = new Map(hosts.map((h) => [h, diskSince.get(h) ?? now]));
+      if (disk) disk.holds = hosts.map((h) => ({ host: h, forMs: now - diskSince.get(h) }));
+      return result;
     },
   };
 }

@@ -239,6 +239,42 @@ const USABLE_SCRIPT =
   'out, "NSURLVolumeAvailableCapacityForImportantUsageKey", null); ObjC.unwrap(out[0])';
 let usableCache = { at: 0, gb: null };
 
+// macOS's purgeable figure drops out and comes back. On ultra, 2026-12-27
+// 11:45:22, it went from 42.3 to 8.7 GB for 55 seconds while df never moved:
+// one 33.6 GB file left the count and returned. The probe had succeeded, so
+// nothing looked wrong, and the 70 GB floor read 65. That host did it about 20
+// times a day; 104 of the 120 dips that crossed the floor were over in five
+// minutes. A probe that fails (an osascript killed at its limit) is the same
+// problem by another road: df alone then stands in for usable space.
+//
+// So a reading stands for a while after a lower one arrives, less whatever df
+// has lost since it was taken. Space a build really used counts at once; only
+// a fall in the purgeable part has to last before it is believed. This is what
+// the dashboard, the tiers and the wait read. The admission hook asks macOS
+// itself for every job, and the plain-disk hard floor is df's own number.
+export const USABLE_HOLD_MS = 5 * 60_000;
+// With no answer at all there is nothing to weigh the old reading against, so
+// it stands for longer before df takes over.
+export const USABLE_STALE_MS = 15 * 60_000;
+
+export function createUsableTracker({ holdMs = USABLE_HOLD_MS, staleMs = USABLE_STALE_MS } = {}) {
+  let samples = [];
+  return {
+    // at: when the probe ran (a cached answer keeps its time); gb: its answer,
+    // null when it failed; dfGb: df's free space now. Returns usable GB.
+    observe({ at, gb, dfGb = null, now = at }) {
+      if (gb != null && samples.at(-1)?.at !== at) samples.push({ at, gb, dfGb });
+      samples = samples.filter((s) => now - s.at <= staleMs);
+      const newest = samples.at(-1);
+      if (!newest) return dfGb ?? null;
+      const left = (s) => s.gb - (s.dfGb != null && dfGb != null ? Math.max(0, s.dfGb - dfGb) : 0);
+      const best = Math.max(...samples.filter((s) => newest.at - s.at <= holdMs).map(left));
+      return dfGb != null ? Math.max(best, dfGb) : best;
+    },
+  };
+}
+const usableTracker = createUsableTracker();
+
 export function parseUsableBytes(raw) {
   const text = String(raw ?? '').trim();
   if (!/^\d+$/.test(text)) return null;
@@ -247,11 +283,11 @@ export function parseUsableBytes(raw) {
 }
 
 async function usableFreeGb(now = Date.now()) {
-  if (process.platform !== 'darwin') return null;
-  if (now - usableCache.at < 60000) return usableCache.gb;
+  if (process.platform !== 'darwin') return { at: now, gb: null };
+  if (now - usableCache.at < 60000) return usableCache;
   const raw = await sh('osascript', ['-l', 'JavaScript', '-e', USABLE_SCRIPT], 5000);
   usableCache = { at: now, gb: parseUsableBytes(raw) };
-  return usableCache.gb;
+  return usableCache;
 }
 
 function parseDf(text) {
@@ -288,7 +324,7 @@ async function macosVersion() {
 // pressure level, the free percentage it reports, and the swap-in RATE. Swap
 // level is kept for context, not for judgement.
 export async function hostVitals() {
-  const [swapRaw, vmRaw, dfRaw, osVersion, pressureRaw, freePctRaw, usableGb] = await Promise.all([
+  const [swapRaw, vmRaw, dfRaw, osVersion, pressureRaw, freePctRaw, usable] = await Promise.all([
     sh('sysctl', ['-n', 'vm.swapusage']),
     sh('vm_stat', []),
     sh('df', ['-k', '/']),
@@ -326,7 +362,7 @@ export async function hostVitals() {
     swapins: mem.swapins,
     swapouts: mem.swapouts,
     // The floors compare against this; df's own figure is kept beside it.
-    diskFreeGb: usableGb ?? disk.freeGb,
+    diskFreeGb: usableTracker.observe({ ...usable, dfGb: disk.freeGb, now: Date.now() }),
     diskPlainFreeGb: disk.freeGb,
     diskTotalGb: disk.totalGb,
   };

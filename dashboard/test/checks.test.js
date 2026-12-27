@@ -116,6 +116,24 @@ describe('wait decision', () => {
     assert.equal(decide(glance({ recent: [run(1, 'ci')] }, 'diskHold'), target).state, 'green');
   });
 
+  test('a short disk-floor dip, or one on a standby host, does not end a wait', () => {
+    // 2026-12-27 11:45: one minute of a low purgeable figure on the overflow
+    // host ended every `cockpit wait` in the fleet.
+    const g = glance({ runs: [run(1, 'ci', { status: 'queued' })] }, 'diskHold');
+    const state = (host, minutes) => {
+      const disk = g.verdict.open.find((o) => o.id === 'disk-floor');
+      disk.holds = [{ host, forMs: minutes * 60_000 }];
+      return decide(g, target).state;
+    };
+    assert.equal(state(null, 1), 'pending');
+    assert.equal(state(null, 5), 'pointless', 'the coordinator, once it lasts');
+    assert.equal(state('studio', 60), 'pending', 'a standby host holding none of this repo\'s jobs');
+    const held = g.runners.find((r) => r.repo === target.repo && r.state === 'held-disk');
+    held.host = 'studio';
+    assert.equal(state('studio', 1), 'pending');
+    assert.equal(state('studio', 5), 'pointless', 'this repo\'s own job is the one held');
+  });
+
   test('a structural queue cause is pointless; a hosted public-repo queue is not', () => {
     const g = glance({ runs: [run(4, 'e2e', { status: 'queued' })], queue: [queued(4, 'runner-down')] });
     assert.match(decide(g, target).reason, /runner-down/);
