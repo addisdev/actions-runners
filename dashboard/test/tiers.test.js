@@ -109,6 +109,22 @@ const resting = () => ({
 const STANDBY_STATE = { overflow: 'standby', since: NOW - 30 * MIN, reason: 'quiet', pending: {} };
 
 describe('tiersConfigFromEnv', () => {
+  // The daemon reads these from the plist `fleetctl.sh install` writes, not from
+  // fleet.env: one the installer leaves out does nothing on an installed daemon.
+  test('the installer passes on every setting it reads, and an unset one stays the default', () => {
+    const read = new Set();
+    tiersConfigFromEnv(new Proxy({}, { get: (_, key) => { read.add(key); return undefined; } }));
+    // fleetd rereads the hook's lanes from fleet.env on every step.
+    read.delete('FLEET_ADMIT_LANES');
+    assert.ok(read.has('FLEET_TIERS_MODE') && read.size > 20, [...read].join());
+
+    const fleetctl = readFileSync(new URL('../fleetctl.sh', import.meta.url), 'utf8');
+    const written = new Map([...fleetctl.matchAll(/<key>(\w+)<\/key><string>\$\{\1:-([^}]*)\}<\/string>/g)].map((m) => [m[1], m[2]]));
+    assert.deepEqual([...read].filter((key) => !written.has(key)), []);
+    const unset = Object.fromEntries([...read].map((key) => [key, written.get(key)]));
+    assert.deepEqual(tiersConfigFromEnv(unset), tiersConfigFromEnv({}));
+  });
+
   test('defaults to off, and an unknown mode is off', () => {
     assert.equal(tiersConfigFromEnv({}).mode, 'off');
     assert.equal(tiersConfigFromEnv({ FLEET_TIERS_MODE: 'enforec' }).mode, 'off');
@@ -1507,7 +1523,8 @@ describe('12-05: lanes checked against the hook and GitHub, and light repos kept
     assert.deepEqual([d.lightRepoShare, d.lightRepoMinJobs, d.shedNoEvidenceMs], [0.9, 20, 1_800_000]);
     assert.equal(d.lightOnlyLabel, 'light-only');
     assert.equal(tiersConfigFromEnv({ FLEET_TIERS_LIGHT_ONLY_LABEL: 'Quick ' }).lightOnlyLabel, 'quick');
-    assert.equal(tiersConfigFromEnv({ FLEET_TIERS_LIGHT_ONLY_LABEL: '' }).lightOnlyLabel, '');
+    assert.equal(tiersConfigFromEnv({ FLEET_TIERS_LIGHT_ONLY_LABEL: '' }).lightOnlyLabel, 'light-only', 'the plist writes an unset setting as empty');
+    assert.equal(tiersConfigFromEnv({ FLEET_TIERS_LIGHT_ONLY_LABEL: '0' }).lightOnlyLabel, '');
   });
 });
 
@@ -2148,14 +2165,6 @@ describe('a starved run joins the hook\'s line when the line never empties', () 
   test('FLEET_TIERS_JOIN_AFTER_S sets its wait', () => {
     assert.equal(tiersConfigFromEnv({}).joinAfterMs, 16 * 60 * MIN);
     assert.equal(tiersConfigFromEnv({ FLEET_TIERS_JOIN_AFTER_S: '3600' }).joinAfterMs, 60 * MIN);
-  });
-
-  // The daemon reads its settings from the plist `fleetctl.sh install` writes,
-  // which leaves a setting it does not set empty.
-  test('the installer passes FLEET_TIERS_JOIN_AFTER_S on, and empty is the default', () => {
-    const fleetctl = readFileSync(new URL('../fleetctl.sh', import.meta.url), 'utf8');
-    assert.ok(fleetctl.includes('<key>FLEET_TIERS_JOIN_AFTER_S</key><string>${FLEET_TIERS_JOIN_AFTER_S:-}</string>'));
-    assert.equal(tiersConfigFromEnv({ FLEET_TIERS_JOIN_AFTER_S: '' }).joinAfterMs, 16 * 60 * MIN);
     assert.equal(tiersConfigFromEnv({ FLEET_TIERS_JOIN_AFTER_S: '0' }).joinAfterMs, 0);
   });
 });
