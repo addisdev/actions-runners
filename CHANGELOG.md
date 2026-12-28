@@ -17,7 +17,7 @@ version numbers (`v0.1.0`, `v0.1.1`, etc.).
   re-runs the failed jobs of such a run, only on an open pull request still at that
   commit, only when nothing else in it failed, and never past a third attempt.
   Pushes, releases and dispatches are left alone. Off by default: the runs are
-  listed in the action log and at `/api/reruns/given-up`.
+  listed in the action log.
 - **Runners for short jobs only.** A repository with long and short jobs had every
   idle runner parked when the heavy lane filled, so a job with 25 seconds of work
   waited behind builds for over an hour. A runner registered with the label

@@ -3913,7 +3913,6 @@ const server = http.createServer(safeHandler(async (req, res) => {
   // The closed-PR sweep's switches and what its last pass found (or, in dry
   // run, would cancel). Readable without a token, like /api/settings.
   if (url.pathname === '/api/sweeps/closed-prs') return json(res, prSweep.status());
-  if (url.pathname === '/api/reruns/given-up') return json(res, givenUpRerun.status());
 
   if (url.pathname === '/api/timeline') {
     const days = Math.min(Math.max(Number(url.searchParams.get('days') ?? 7) || 7, 1), 30);

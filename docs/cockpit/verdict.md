@@ -146,7 +146,6 @@ a job GitHub had no machine of its own for ("of type hosted").
 The setting `rerunGivenUp` (Settings panel, **Given-up jobs**, or `PUT
 /api/settings`; applies without a restart) is off by default. Off, each run it would re-run is listed once in the action log as
 `rerun.givenUp (listed only)`; on, each re-run is logged as `rerun.givenUp`.
-`GET /api/reruns/given-up` shows the last pass.
 
 ## Collector stalled
 

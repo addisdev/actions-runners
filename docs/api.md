@@ -433,14 +433,6 @@ The closed-PR sweep's switches (`enabled`, `dryRun`, `repos`, `intervalMs`,
 since). `last` is null until a pass has run. See
 [Queued runs of merged or closed PRs](cockpit/verdict.md#queued-runs-of-merged-or-closed-prs).
 
-### `GET /api/reruns/given-up`
-
-Pull request runs that lost a job GitHub gave up on: whether they are re-run or
-only listed (`act`), the limits (`intervalMs`, `maxAgeMs`, `maxAttempts`) and the
-last pass (`last`: `at`, `considered`, `skipped`, and `items` with `repo`,
-`runId`, `attempt`, `pr`, `jobs`, `outcome`). See
-[Jobs GitHub gave up on](cockpit/verdict.md#jobs-github-gave-up-on).
-
 ### `GET /api/runner?name=<runner-name>`
 
 Detail for one runner: recent events, recent jobs, utilization, diagnostic log

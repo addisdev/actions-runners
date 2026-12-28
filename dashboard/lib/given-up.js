@@ -114,7 +114,6 @@ export function createGivenUpRerun({
 }) {
   let lastPassAt = 0;
   let inFlight = null;
-  let last = null;
   // Attempts whose answer cannot change: `repo:run:attempt` -> what was decided.
   const settled = new Map();
   // Attempts with an unreached job and no annotation -> times asked.
@@ -217,13 +216,8 @@ export function createGivenUpRerun({
       if (inFlight || now - lastPassAt < intervalMs) return null;
       lastPassAt = now;
       inFlight = pass(runs, now)
-        .then((r) => { last = r; return r; })
         .finally(() => { inFlight = null; });
       return inFlight;
-    },
-    /** What the last pass found, for /api/reruns/given-up. */
-    status() {
-      return { act: Boolean(config().act), intervalMs, maxAgeMs, maxAttempts: MAX_ATTEMPTS, last };
     },
   };
 }
