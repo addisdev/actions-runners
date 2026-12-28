@@ -110,7 +110,7 @@ up at most 20 branches per pass, oldest runs first.
 | `sweepClosedPrRepos` | empty | Repos it may touch, by name (`northwind`) or `owner/name`. Empty touches nothing |
 
 Change them on the dashboard's Settings panel (**Closed-PR sweep**) or with
-`PUT /api/settings`; they apply on the next pass, without a restart.
+`POST /api/settings`; they apply on the next pass, without a restart.
 
 Each cancel, and each run a dry run would cancel (once per run, not every
 pass), is a row in the action log (`sweep.closedPrRun`, or
@@ -143,8 +143,9 @@ failed jobs when all of these hold:
 Runs of a push, a release or a dispatch are never re-run: they may deploy. Nor is
 a job GitHub had no machine of its own for ("of type hosted").
 
-The setting `rerunGivenUp` (Settings panel, **Given-up jobs**, or `PUT
-/api/settings`; applies without a restart) is off by default. Off, each run it would re-run is listed once in the action log as
+The setting `rerunGivenUp` (Settings panel, **Given-up jobs**, or
+`POST /api/settings`; applies without a restart) is off by default. Off, each
+run it would re-run is listed once in the action log as
 `rerun.givenUp (listed only)`; on, each re-run is logged as `rerun.givenUp`.
 
 ## Collector stalled
