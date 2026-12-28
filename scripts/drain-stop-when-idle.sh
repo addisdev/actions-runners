@@ -59,8 +59,18 @@
 # the listener's own report after the worker exits is skipped for those jobs
 # (JobDispatcher.CompleteJobRequestAsync). Once the worker has gone the stop is
 # sent with the listener still frozen, as stop-idle-runner.sh does, so it wakes
-# only to exit. A job GitHub offered it in between was never acknowledged and
-# goes to another runner.
+# only to exit. A job GitHub offered it in between is dropped and goes to another
+# runner.
+#
+# ONE DROP, THEN ONE TAKEN
+#
+# GitHub ends a job that was dropped two or three times ("A dropped job is
+# counted" in stop-idle-runner.sh), and with work queued nearly every stop here
+# drops one. So when this repository has a drop nobody has made up for, a runner
+# the tiers controller drained is let go at the end of its job instead, and the
+# job it is offered is the one it keeps. The flag stays, so it stops after that
+# one. A lane still empties, at most one job later for each drop. A drain by an
+# operator, or of the whole host, is carried out as asked: it takes nothing.
 #
 # The hold is only taken on a runner on the broker flow (`useV2Flow` in its
 # .runner, or the broker listener in its log); elsewhere the listener still
@@ -105,6 +115,10 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 DIR="${1:?usage: drain-stop-when-idle.sh <runner-dir> [timeout-seconds]}"
 TIMEOUT="${2:-3600}"
 FREEZE_MAX_S="${FLEET_DRAIN_FREEZE_MAX_S:-300}"
+# How long a runner let go to make up for a drop may take to be offered a job.
+# Of 10,766 jobs taken within a minute of the last one on forge, 94% came within
+# 10 s.
+OFFER_WAIT_S=10
 
 [ -d "$DIR" ] || exit 0
 # No flag means the drain was cancelled between the hook firing and this
@@ -134,6 +148,7 @@ runner_on_broker() {
 finish_drain() {
   if [ ! -f "$DIR/.drain-stop" ]; then
     [ -f "$DIR/.drain" ] || (cd "$DIR" && ./svc.sh start >/dev/null 2>&1)
+    runner_note_drop "$DIR"
     exit 0
   fi
   rm -f "$DIR/.drain-stop"
@@ -143,6 +158,7 @@ finish_drain() {
   else
     printf 'drained\nrequested_at=%s\n' "$(date -u +%s)" > "$DIR/.drain"
   fi
+  runner_note_drop "$DIR"
   exit 0
 }
 
@@ -154,10 +170,26 @@ let_listener_go() {
   runner_freeze_unlock "$DIR"
 }
 
+# Let go after its job, to make up for a drop: wait for the job it is offered. The
+# poll then sees that job and waits for it, or finds the runner idle and stops it.
+# Only a job acknowledged since then counts: the log may not have closed the last
+# one yet. A note no job answered stays for the next runner.
+wait_for_offer() {
+  local waited=0 since="$1"
+  while [ "$waited" -lt "$OFFER_WAIT_S" ] && [ -f "$DIR/.drain-stop" ]; do
+    if runner_acked_since "$DIR" "$since"; then
+      runner_clear_drop "$DIR"
+      return 0
+    fi
+    sleep 1
+    waited=$((waited + 1))
+  done
+}
+
 # Returns only when the hold could not be taken or was given up, with the
 # listener let go and the lock given back; every other way out ends the script.
 hold_listener_to_job_end() {
-  local listeners tries=0 held=0
+  local listeners tries=0 held=0 let_go_at
   listeners="$(runner_listeners "$DIR")"
   [ -n "$listeners" ] || return 0
   # A drain-runner.sh --drain or an older poll may hold the lock for the
@@ -197,6 +229,14 @@ hold_listener_to_job_end() {
     held=$((held + 1))
   done
   [ -f "$DIR/.drain-stop" ] || exit 0
+
+  if [ "$(sed -n 's/^by=//p' "$DIR/.drain" 2>/dev/null | head -1 | tr -d '\r')" = tiers ] \
+    && runner_repo_dropped "$DIR"; then
+    let_go_at="$(date -u +%s)"
+    let_listener_go "$listeners"
+    wait_for_offer "$let_go_at"
+    return 0
+  fi
 
   trap '' TERM INT HUP
   stop_frozen_runner "$DIR" "$listeners"

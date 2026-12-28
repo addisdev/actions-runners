@@ -325,6 +325,28 @@ FLEET_ROOT="$TMP" "$ROOT/scripts/drain-runner.sh" l-recv --drain >/dev/null 2>&1
 check "a received job is not killed" "$(svc_log l-recv)" ""
 end_listener
 
+# The next job acknowledged before the last one is closed: the newest line is
+# about the old job, and the listener holds the new one.
+make_listener l-over
+{
+  echo "[$(stamp 40) INFO JobDispatcher] Job request 0 for plan ccc job aaa received."
+  echo "[$(stamp 2) INFO BrokerMessageListener] Acknowledging runner request 'bbb'."
+  echo "[$(stamp 1) INFO JobDispatcher] finish job request for job aaa with result: Succeeded"
+} > "$TMP/l-over/$DLOG"
+FLEET_ROOT="$TMP" "$ROOT/scripts/drain-runner.sh" l-over --drain --by=tiers >/dev/null 2>&1
+check "a job acknowledged before the last one closed is not killed" "$(svc_log l-over)" ""
+end_listener
+
+# One it acknowledged and could not acquire is not held.
+make_listener l-exc
+{
+  echo "[$(stamp 3) INFO BrokerMessageListener] Acknowledging runner request 'bbb'."
+  echo "[$(stamp 2) ERR  Runner] Caught exception from acquiring job message: gone"
+} > "$TMP/l-exc/$DLOG"
+FLEET_ROOT="$TMP" "$ROOT/scripts/drain-runner.sh" l-exc --drain --by=tiers >/dev/null 2>&1
+check "a job it could not acquire does not block a drain" "$(svc_log l-exc)" "stop,"
+end_listener
+
 make_listener l-idle
 echo "[$(stamp 5) INFO JobDispatcher] finish job request for job aaa with result: Succeeded" > "$TMP/l-idle/$DLOG"
 FLEET_ROOT="$TMP" "$ROOT/scripts/drain-runner.sh" l-idle --drain >/dev/null 2>&1
@@ -412,6 +434,100 @@ check "still the controller's" "$(sed -n 's/^by=//p' "$TMP/q-next/.drain")" "tie
 check "the flag is cleared" "$(has "$TMP/q-next/.drain-stop")" "no"
 check "and the lock given back" "$(has "$TMP/q-next/.drain-freeze.lock")" "no"
 end_queued_runner "$TMP" q-next
+
+echo
+echo "drain-stop-when-idle.sh — a job the stop dropped"
+# GitHub had already sent this listener its next job when the stop came, so it
+# acknowledges it as it exits and the job is lost to this runner (forge,
+# 2026-12-22..28: 1,148 of 3,802 stops). GitHub ends a job after two or three of
+# these, so the next runner of the repository keeps the job it is offered.
+drop_note() { echo "$TMP/.drain-drops/testowner_$1"; }
+# The runner folder, and the repository it serves if that is another one.
+serve_repo() { sed -i '' "s#testowner/$1#testowner/$2#" "$TMP/$1/.runner"; }
+make_dropping_runner() {
+  make_queued_runner "$TMP" "$1" 2
+  serve_repo "$1" q-repo
+  # What the stop finds on its way: the acknowledgement of a job already sent.
+  cat > "$TMP/$1/svc.sh" <<'SVC'
+#!/usr/bin/env bash
+here="$(cd "$(dirname "$0")" && pwd)"
+echo "$1" >> "$here/svc.log"
+if [ "$1" = stop ]; then
+  echo "[$(date -u "+%Y-%m-%d %H:%M:%SZ") INFO BrokerMessageListener] Acknowledging runner request 'lost'." >> "$here/_diag/Runner_20261213-120300-utc.log"
+  echo "[$(date -u "+%Y-%m-%d %H:%M:%SZ") ERR  Runner] Caught exception from acquiring job message: canceled" >> "$here/_diag/Runner_20261213-120300-utc.log"
+  pkill -TERM -f "$here/bin/Runner\.Listener"
+fi
+exit 0
+SVC
+}
+make_dropping_runner q-drop
+FLEET_ROOT="$TMP" "$ROOT/scripts/drain-runner.sh" q-drop --drain --by=tiers >/dev/null 2>&1
+bounded 30 "$ROOT/scripts/drain-stop-when-idle.sh" "$TMP/q-drop" 20 >/dev/null 2>&1
+check "the first runner stops as before" "$(svc_log q-drop)" "stop,"
+check "marked drained" "$(head -1 "$TMP/q-drop/.drain")" "drained"
+check "and the drop is noted for its repository" "$(has "$(drop_note q-repo)")" "yes"
+end_queued_runner "$TMP" q-drop
+
+# An operator's drain and one of the whole host still take nothing.
+make_queued_runner "$TMP" q-op 2
+serve_repo q-op q-repo
+FLEET_ROOT="$TMP" "$ROOT/scripts/drain-runner.sh" q-op --drain >/dev/null 2>&1
+bounded 30 "$ROOT/scripts/drain-stop-when-idle.sh" "$TMP/q-op" 20 >/dev/null 2>&1
+check "a runner an operator drained takes no job for it" "$(has "$TMP/q-op/next-job")" "no"
+check "and stops" "$(svc_log q-op)" "stop,"
+check "the note stays" "$(has "$(drop_note q-repo)")" "yes"
+end_queued_runner "$TMP" q-op
+
+# Another repository's runner has nothing to make up for.
+make_queued_runner "$TMP" q-other 2
+FLEET_ROOT="$TMP" "$ROOT/scripts/drain-runner.sh" q-other --drain --by=tiers >/dev/null 2>&1
+bounded 30 "$ROOT/scripts/drain-stop-when-idle.sh" "$TMP/q-other" 20 >/dev/null 2>&1
+check "another repository's runner takes no next job" "$(has "$TMP/q-other/next-job")" "no"
+end_queued_runner "$TMP" q-other
+
+make_queued_runner "$TMP" q-keep 2
+serve_repo q-keep q-repo
+FLEET_ROOT="$TMP" "$ROOT/scripts/drain-runner.sh" q-keep --drain --by=tiers >/dev/null 2>&1
+bounded 40 "$ROOT/scripts/drain-stop-when-idle.sh" "$TMP/q-keep" 6 >/dev/null 2>&1
+check "the next runner of the repository keeps its next job" "$(has "$TMP/q-keep/next-job")" "yes"
+check "and is not stopped under it" "$(svc_log q-keep)" ""
+check "the job runs" "$(alive "$(cat "$TMP/q-keep/next-worker.pid" 2>/dev/null)")" "alive"
+check "it stops after that one: the flag stays" "$(has "$TMP/q-keep/.drain-stop")" "yes"
+check "the note is used up" "$(has "$(drop_note q-repo)")" "no"
+check "and the lock given back" "$(has "$TMP/q-keep/.drain-freeze.lock")" "no"
+# That job ends: its hook starts the script again, and this time it stops.
+kill "$(cat "$TMP/q-keep/next-worker.pid")" 2>/dev/null
+sleep 0.5
+bounded 30 "$ROOT/scripts/drain-stop-when-idle.sh" "$TMP/q-keep" 10 >/dev/null 2>&1
+check "after it the runner stops" "$(svc_log q-keep)" "stop,"
+end_queued_runner "$TMP" q-keep
+
+# Let go with nothing queued: it is stopped idle, and the note waits.
+make_listener l-none
+printf '{"agentName":"host-l-none","gitHubUrl":"https://github.com/testowner/q-repo","useV2Flow":true}\n' > "$TMP/l-none/.runner"
+# The job that is ending was received a moment ago and is not closed in the log.
+echo "[$(stamp 3) INFO JobDispatcher] Job request 0 for plan ccc job ddd received." > "$TMP/l-none/$DLOG"
+( exec -a "$TMP/l-none/bin/Runner.Worker spawnclient 1 2" sleep 2 ) &
+WORKER_PID=$!
+printf 'draining\nrequested_at=1\nby=tiers\n' > "$TMP/l-none/.drain"
+touch "$TMP/l-none/.drain-stop" "$(drop_note q-repo)"
+( sleep 4; echo "[$(stamp 0) INFO JobDispatcher] finish job request for job ddd with result: Succeeded" >> "$TMP/l-none/$DLOG" ) &
+bounded 40 "$ROOT/scripts/drain-stop-when-idle.sh" "$TMP/l-none" 20 >/dev/null 2>&1
+check "let go with nothing queued, it is stopped" "$(svc_log l-none)" "stop,"
+check "marked drained" "$(head -1 "$TMP/l-none/.drain")" "drained"
+check "and the note stays for the next runner" "$(has "$(drop_note q-repo)")" "yes"
+end_listener
+wait "$WORKER_PID" 2>/dev/null
+
+# A note from yesterday is about a job GitHub has given up on.
+touch -t "$(date -v-25H +%Y%m%d%H%M)" "$(drop_note q-repo)"
+make_queued_runner "$TMP" q-stale 2
+serve_repo q-stale q-repo
+FLEET_ROOT="$TMP" "$ROOT/scripts/drain-runner.sh" q-stale --drain --by=tiers >/dev/null 2>&1
+bounded 30 "$ROOT/scripts/drain-stop-when-idle.sh" "$TMP/q-stale" 20 >/dev/null 2>&1
+check "a day-old note is ignored" "$(has "$TMP/q-stale/next-job")" "no"
+end_queued_runner "$TMP" q-stale
+rm -rf "$TMP/.drain-drops"
 
 echo
 echo "drain-stop-when-idle.sh — a resume while the listener is held"

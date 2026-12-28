@@ -21,8 +21,8 @@
 # can accept nothing new, and its own log says whether it already had. If it
 # holds a job it is let go and the caller treats the runner as busy. If not, the
 # stop is sent while it is still frozen and only then is it let go, so the first
-# thing it does on waking is exit. A job GitHub offers in between was never
-# acknowledged, and goes to another runner.
+# thing it does on waking is exit. A job GitHub offers in between is dropped and
+# goes to another runner, which GitHub allows only a few times (below).
 #
 # ONE FREEZER AT A TIME
 #
@@ -33,6 +33,18 @@
 # freeze takes a lock first (runner_freeze_lock), and a runner whose lock is
 # held counts as busy: whoever holds it is already stopping the runner.
 
+# A DROPPED JOB IS COUNTED
+#
+# GitHub hands a runner its next job in the second its last one ends, so a stop
+# at that moment often drops one: the listener wakes, acknowledges it and exits.
+# GitHub offers the job again, but only a few times. After two or three drops it
+# ends the job as cancelled, with no runner ("not acquired by Runner of type
+# self-hosted even after multiple attempts"), and the run fails without having
+# run. On forge, 2026-12-22..28, 1,148 of 3,802 stops dropped a job, and about a
+# dozen jobs were lost that way. So a drop leaves a note for its repository
+# (runner_note_drop), and the next runner there that a controller stops takes its
+# next job first (drain-stop-when-idle.sh), so a job is not dropped over and over.
+
 # The seconds an accepted job may take to show a worker. Past this the log line
 # is about a job that died or was never acquired, not one about to start.
 ACCEPTED_JOB_S=120
@@ -42,22 +54,36 @@ runner_has_worker() {
   pgrep -a -f "$1/bin(\.[^/]+)?/Runner\.Worker" >/dev/null 2>&1
 }
 
-# The newest listener log's last word on jobs: accepted and not finished, and
-# recent enough that its worker may still be on the way.
+# Whether the newest listener log shows a job accepted and not finished, recent
+# enough that its worker may still be on the way.
+#
+# The last line is not enough. GitHub can offer the next job before the listener
+# has closed the last one, and the log then reads: next acknowledged, last
+# finished, next received (80 times on forge, 2026-12-22..28). Between the last
+# two, the newest line is about the old job while the listener holds a new one.
+# So an acknowledged job is open until it is received or its acquiring failed,
+# and a received one until a job finishes.
 runner_accepted_job() {
-  local log last at now
+  local log at now
   # shellcheck disable=SC2012  # runner-written names: no spaces or newlines
   log="$(ls -t "$1"/_diag/Runner_*.log 2>/dev/null | head -1)"
   [ -n "$log" ] || return 1
-  last="$(grep -E 'BrokerMessageListener\] Acknowledging runner request|JobDispatcher\] Job request [0-9]+ for plan .* received|JobDispatcher\] finish job request for job|Runner\] Caught exception from acquiring job' "$log" 2>/dev/null | tail -1)"
-  case "$last" in
-    *'Acknowledging runner request'*|*' received.'*) ;;
-    *) return 1 ;;
-  esac
-  at="$(printf '%s\n' "$last" | sed -nE 's/^\[([0-9-]+ [0-9:]+)Z .*/\1/p')"
-  at="$(date -j -u -f '%Y-%m-%d %H:%M:%S' "$at" +%s 2>/dev/null)" || return 1
+  at="$(awk '
+    /BrokerMessageListener\] Acknowledging runner request/ { ack = $1 " " $2; next }
+    /Runner\] Caught exception from acquiring job/ { ack = ""; next }
+    /JobDispatcher\] Job request [0-9]+ for plan .* received/ { ack = ""; got = $1 " " $2; next }
+    /JobDispatcher\] finish job request for job/ { got = "" }
+    END { print (ack != "" ? ack : got) }' "$log" 2>/dev/null)"
+  at="$(runner_log_time "$at")" || return 1
   now="$(date -u +%s)"
   [ $((now - at)) -lt "$ACCEPTED_JOB_S" ]
+}
+
+# The epoch of a listener log line, from its start: "[2026-12-12 15:45:53Z ...".
+runner_log_time() {
+  local at
+  at="$(printf '%s\n' "$1" | sed -nE 's/^\[([0-9-]+ [0-9:]+)Z.*/\1/p')"
+  [ -n "$at" ] && date -j -u -f '%Y-%m-%d %H:%M:%S' "$at" +%s 2>/dev/null
 }
 
 runner_listeners() {
@@ -147,6 +173,7 @@ runner_settle_group() {
 # where it waits, so the first thing the listener does on waking is exit.
 stop_frozen_runner() {
   local dir="$1" listeners="$2" stopper
+  RUNNER_STOP_AT="$(date -u +%s)"
   (cd "$dir" && ./svc.sh stop >/dev/null 2>&1) &
   stopper=$!
   sleep 1
@@ -155,8 +182,54 @@ stop_frozen_runner() {
   wait "$stopper" 2>/dev/null
 }
 
+# Where a drop in this runner's repository is noted: one file per repository,
+# beside the runner folders. Its age is the drop's.
+runner_drop_note() {
+  local repo
+  repo="$(sed -nE 's#.*"gitHubUrl"[[:space:]]*:[[:space:]]*"https?://[^/"]+/([^"]+)".*#\1#p' "$1/.runner" 2>/dev/null | head -1 | tr '/' '_' | tr -cd 'A-Za-z0-9._-')"
+  [ -n "$repo" ] && printf '%s/.drain-drops/%s\n' "$(dirname "$1")" "$repo"
+}
+
+# Whether the listener acknowledged a job at or after this epoch.
+runner_acked_since() {
+  local log at
+  # shellcheck disable=SC2012  # runner-written names: no spaces or newlines
+  log="$(ls -t "$1"/_diag/Runner_*.log 2>/dev/null | head -1)"
+  [ -n "$log" ] || return 1
+  at="$(runner_log_time "$(grep 'BrokerMessageListener\] Acknowledging runner request' "$log" 2>/dev/null | tail -1)")" || return 1
+  [ "$at" -ge "$2" ]
+}
+
+# After a stop: did the listener acknowledge a job once the stop was on its way?
+# Then that job was dropped. Called after the drain marker is written, which
+# matters more if launchd ends this script with the service.
+runner_note_drop() {
+  local note
+  [ -n "${RUNNER_STOP_AT:-}" ] || return 0
+  runner_acked_since "$1" "$RUNNER_STOP_AT" || return 0
+  note="$(runner_drop_note "$1")" || return 0
+  mkdir -p "$(dirname "$note")" 2>/dev/null && touch "$note" 2>/dev/null
+  return 0
+}
+
+# 0: a job of this runner's repository was dropped and no runner has made up for
+# it. A note older than a day is about a job GitHub has given up on by now.
+runner_repo_dropped() {
+  local note
+  note="$(runner_drop_note "$1")" || return 1
+  [ -f "$note" ] || return 1
+  [ $(( $(date +%s) - $(stat -f %m "$note" 2>/dev/null || echo 0) )) -lt 86400 ]
+}
+
+runner_clear_drop() {
+  local note
+  note="$(runner_drop_note "$1")" && rm -f "$note"
+  return 0
+}
+
 stop_idle_runner() {
   local dir="$1" listeners
+  RUNNER_STOP_AT=""
   runner_has_worker "$dir" && return 1
 
   listeners="$(runner_listeners "$dir")"

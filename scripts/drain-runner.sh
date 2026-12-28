@@ -146,6 +146,7 @@ if [ "$MODE" = drain ]; then
   if stop_idle_runner "$DIR"; then
     rm -f "$DRAIN_STOP_FILE"
     write_marker drained
+    runner_note_drop "$DIR"
     echo "==> service stopped"
     echo "done: $NAME is drained"
   else
