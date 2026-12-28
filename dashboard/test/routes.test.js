@@ -8,6 +8,7 @@ import { test, describe, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { fork } from 'node:child_process';
 import http from 'node:http';
+import net from 'node:net';
 import { readFileSync } from 'node:fs';
 import { join, dirname, delimiter } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -21,10 +22,32 @@ import { sign } from '../lib/hook-feed.js';
 const HERE = dirname(fileURLToPath(import.meta.url));
 const FLEETD = join(HERE, '..', 'fleetd.js');
 
-// Spin up a fleetd instance and return { port, token, kill }
-async function startDaemon(extraEnv = {}) {
+// A port nothing is listening on. One picked at random can belong to another
+// program, and the daemon exits when it can't have its port.
+function freePort() {
+  return new Promise((resolve, reject) => {
+    const s = net.createServer().on('error', reject);
+    s.listen(0, '127.0.0.1', () => {
+      const { port } = s.address();
+      s.close(() => resolve(port));
+    });
+  });
+}
+
+// Spin up a fleetd instance and return { port, token, kill }. Another program can
+// still take the port before the daemon does; then a new one is tried.
+async function startDaemon(extraEnv = {}, pickPort = freePort) {
+  for (let tries = 1; ; tries++) {
+    try {
+      return await startDaemonOn(await pickPort(), extraEnv);
+    } catch (err) {
+      if (tries >= 3 || !/EADDRINUSE/.test(err.message)) throw err;
+    }
+  }
+}
+
+async function startDaemonOn(port, extraEnv) {
   const dir = mkdtempSync(join(tmpdir(), 'fleetd-test-'));
-  const port = 17878 + Math.floor(Math.random() * 1000);
   const tokenFile = join(dir, '.fleet-token');
   const token = 'a'.repeat(64);
   writeFileSync(tokenFile, token + '\n', { mode: 0o600 });
@@ -74,22 +97,36 @@ async function startDaemon(extraEnv = {}) {
       FLEET_CI_ARTIFACTS: join(dir, 'ci-artifacts'),
       ...extraEnv,
     },
-    stdio: 'ignore',
+    stdio: ['ignore', 'ignore', 'pipe', 'ipc'],
   });
+  let errors = '';
+  proc.stderr.on('data', (d) => { errors = (errors + d).slice(-4000); });
 
   // Wait for the daemon to be ready
   await new Promise((resolve, reject) => {
     const start = Date.now();
+    let failed = false;
+    const fail = (why) => {
+      if (failed) return;
+      failed = true;
+      proc.kill();
+      rmSync(dir, { recursive: true, force: true });
+      reject(new Error(`daemon did not start: ${why}\n${errors}`));
+    };
+    // One that has ended never answers: say so now, with what it wrote. 'close',
+    // not 'exit': by then all of that has been read. After a good start this does
+    // nothing, and the clean-up is kill()'s.
+    let up = false;
+    proc.on('close', (code, signal) => { if (!up) fail(`it ended with ${signal ?? `code ${code}`}`); });
     const poll = async () => {
+      if (failed) return;
       // A minute, not ten seconds: on a Mac at load 900 no daemon made that. One
       // that is given up is stopped, or it keeps the test process alive for good.
-      if (Date.now() - start > 60000) {
-        proc.kill();
-        return reject(new Error('daemon did not start'));
-      }
+      if (Date.now() - start > 60000) return fail('no answer in 60 s');
       try {
-        const r = await fetch(`http://127.0.0.1:${port}/api/state`);
-        if (r.ok) return resolve();
+        // Whatever else holds the port may take the request and never answer it.
+        const r = await fetch(`http://127.0.0.1:${port}/api/state`, { signal: AbortSignal.timeout(10_000) });
+        if (r.ok && !failed) { up = true; return resolve(); }
       } catch { /* not ready yet */ }
       setTimeout(poll, 100);
     };
@@ -122,6 +159,21 @@ async function waitForFirstTick(port, timeoutMs = 15000) {
     await new Promise((r) => setTimeout(r, 100));
   }
 }
+
+test('a daemon whose port is taken gets another, and one that can not start says why', async () => {
+  const other = net.createServer();
+  await new Promise((r) => { other.listen(0, '127.0.0.1', r); });
+  const taken = other.address().port;
+  try {
+    const ports = [taken];
+    const d = await startDaemon({}, async () => ports.shift() ?? freePort());
+    d.kill();
+    assert.notEqual(d.port, taken);
+    await assert.rejects(startDaemon({}, async () => taken), /it ended with code 1[^]*EADDRINUSE/);
+  } finally {
+    other.close();
+  }
+});
 
 let daemon;
 test.before(async () => { daemon = await startDaemon(); });
@@ -1127,7 +1179,7 @@ describe('public MCP listener', () => {
   let d;
   let pub;
   before(async () => {
-    const port = 19878 + Math.floor(Math.random() * 1000);
+    const port = await freePort();
     pub = `http://localhost:${port}`;
     d = await startDaemon({ FLEET_PUBLIC_PORT: String(port), FLEET_PUBLIC_URL: pub });
     for (let i = 0; i < 50; i++) {
@@ -1217,7 +1269,7 @@ describe('test daemon', () => {
 describe('a request can not stop the daemon', () => {
   let d, publicPort;
   before(async () => {
-    publicPort = 18900 + Math.floor(Math.random() * 1000);
+    publicPort = await freePort();
     d = await startDaemon({ FLEET_PUBLIC_PORT: String(publicPort), FLEET_PUBLIC_URL: 'https://ci.example.com' });
   });
   after(() => d?.kill());
