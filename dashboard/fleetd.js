@@ -3794,58 +3794,11 @@ async function programRequest(req, res) {
   return { principal: who.principal, body, signal: gone.signal };
 }
 
-const server = http.createServer(safeHandler(async (req, res) => {
-  // DNS-rebinding defence: a browser request must carry a Host we recognise as
-  // our own. Agent routes are exempt — they are bearer-authenticated machine
-  // calls that a rebinding page cannot make without the token, and agents
-  // address the coordinator by whatever name their fleet.env was given.
-  const path = (req.url ?? '/').split('?')[0];
-  lastRequestPath = path;
-  if (!path.startsWith('/api/host/')) {
-    const hostCheck = await ensureHostAllowed(req);
-    if (!hostCheck.ok) {
-      logRejectedHost(String(req.headers.host ?? ''));
-      return json(res, { error: hostCheck.error }, hostCheck.status);
-    }
-  }
-  const url = new URL(req.url, 'http://localhost');
-
-  if (url.pathname === ARTIFACTS_PREFIX || url.pathname.startsWith(`${ARTIFACTS_PREFIX}/`)) {
-    try {
-      return await handleArtifacts(req, res, url, {
-        root: CONFIG.artifactsRoot,
-        rootLabel: CONFIG.artifactsRoot.replace(os.homedir(), '~'),
-        githubRepo: artifactRepo,
-      });
-    } catch (err) {
-      warn('artifacts:', err.message);
-      if (!res.headersSent) return json(res, { error: 'could not read the artifact' }, 500);
-      return res.destroy();
-    }
-  }
-
-  if (url.pathname === API_PREFIX || url.pathname.startsWith(`${API_PREFIX}/`)) {
-    const v1 = { 'fleet-api-version': '1' };
-    const r = await programRequest(req, res);
-    if (r.error) return json(res, { error: r.error }, r.error.status, v1);
-    const out = await handleApi({ method: req.method, url, ...r }, API_CONTEXT);
-    if (res.destroyed) return;
-    return json(res, out.body, out.status, out.headers);
-  }
-
-  if (url.pathname === '/mcp') {
-    const r = await programRequest(req, res);
-    if (r.error) return json(res, { error: r.error }, r.error.status);
-    const out = await handleMcp({ method: req.method, headers: req.headers, ...r }, API_CONTEXT);
-    if (res.destroyed) return;
-    if (!out.body) {
-      res.writeHead(out.status, SECURITY_HEADERS);
-      return res.end();
-    }
-    return json(res, out.body, out.status, out.headers);
-  }
-
-  if (url.pathname === '/api/access') {
+// Every route that is one exact path, as a table: `path`, or `METHOD path` where the
+// method decides. What matches nothing here is a file of the front-end, or a 404.
+// Prefixes (/artifacts, /api/v1) and /mcp are answered before the table is asked.
+const ROUTES = {
+  '/api/access': ({ req, res }) => {
     const ctx = viewerContext(req);
     return json(res, {
       via: ctx.via,
@@ -3856,11 +3809,11 @@ const server = http.createServer(safeHandler(async (req, res) => {
       readOnly: CONFIG.readOnly,
       publicUrl: publicServer ? `${PUBLIC_URL}/mcp` : null,
     });
-  }
+  },
 
-  if (url.pathname === '/api/state') return json(res, snapshot);
+  '/api/state': ({ res }) => json(res, snapshot),
 
-  if (url.pathname === '/metrics') {
+  '/metrics': ({ res }) => {
     const now = Date.now();
     const remotes = remoteHosts();
     const staleHosts = remotes.filter((h) =>
@@ -3878,25 +3831,25 @@ const server = http.createServer(safeHandler(async (req, res) => {
       'cache-control': 'no-store',
     });
     return res.end(body);
-  }
+  },
 
-  if (url.pathname === '/api/glance') return json(res, currentGlance());
+  '/api/glance': ({ res }) => json(res, currentGlance()),
 
-  if (url.pathname === '/api/posture') {
+  '/api/posture': async ({ res, url }) => {
     if (!postureCache || url.searchParams.get('refresh') === '1') await refreshPosture();
     return json(res, postureCache ?? { items: [], open: 0 });
-  }
+  },
 
   // The closed-PR sweep's switches and what its last pass found (or, in dry
   // run, would cancel). Readable without a token, like /api/settings.
-  if (url.pathname === '/api/sweeps/closed-prs') return json(res, prSweep.status());
+  '/api/sweeps/closed-prs': ({ res }) => json(res, prSweep.status()),
 
-  if (url.pathname === '/api/timeline') {
+  '/api/timeline': ({ res, url }) => {
     const days = Math.min(Math.max(Number(url.searchParams.get('days') ?? 7) || 7, 1), 30);
     return json(res, timeline(db, { days, cores: snapshot.host?.cores ?? null }));
-  }
+  },
 
-  if (url.pathname === '/api/stream') {
+  '/api/stream': ({ req, res, url }) => {
     const glance = url.searchParams.get('view') === 'glance';
     res.writeHead(200, {
       ...SECURITY_HEADERS,
@@ -3916,9 +3869,9 @@ const server = http.createServer(safeHandler(async (req, res) => {
     }, 25000);
     req.on('close', () => { clearInterval(beat); set.delete(res); });
     return;
-  }
+  },
 
-  if (url.pathname === '/api/runner') {
+  '/api/runner': ({ res, url }) => {
     const name = url.searchParams.get('name');
     const localRunner = snapshot.runners.find((x) => x.name === name);
     const r = localRunner
@@ -3983,12 +3936,12 @@ const server = http.createServer(safeHandler(async (req, res) => {
         workKb,
       },
     });
-  }
+  },
 
   // Token-gated: a bundle is redacted and allowlisted, but it is still a dump of
   // one runner's configuration and recent history, and that is not something to
   // serve to an unauthenticated caller.
-  if (url.pathname === '/api/runner/bundle') {
+  '/api/runner/bundle': ({ req, res, url }) => {
     const auth = authorizeRequest(req);
     if (!auth.ok) return json(res, { error: auth.error }, auth.status);
     const name = url.searchParams.get('name');
@@ -4017,18 +3970,18 @@ const server = http.createServer(safeHandler(async (req, res) => {
       'cache-control': 'no-store',
     });
     return res.end(bundle.text);
-  }
+  },
 
-  if (url.pathname === '/api/history') {
+  '/api/history': ({ res, url }) => {
     const repo = url.searchParams.get('repo');
     const limit = Math.min(Number(url.searchParams.get('limit') ?? 100), 500);
     const rows = repo
       ? db.prepare(`SELECT * FROM runs WHERE repo = ? ORDER BY run_started_at DESC LIMIT ?`).all(repo, limit)
       : db.prepare(`SELECT * FROM runs ORDER BY run_started_at DESC LIMIT ?`).all(limit);
     return json(res, rows);
-  }
+  },
 
-  if (url.pathname === '/api/queue-history') {
+  '/api/queue-history': ({ res, url }) => {
     const hours = Math.min(Math.max(Number(url.searchParams.get('hours') ?? 24), 1), 24 * 90);
     const repo = url.searchParams.get('repo');
     const runIdRaw = url.searchParams.get('runId');
@@ -4058,9 +4011,9 @@ const server = http.createServer(safeHandler(async (req, res) => {
     } catch (err) {
       return json(res, { error: err.message }, 500);
     }
-  }
+  },
 
-  if (url.pathname === '/api/analytics') {
+  '/api/analytics': ({ res, url }) => {
     const days = Math.min(Math.max(Number(url.searchParams.get('days') ?? 30), 1), 365);
     // How many runners serve each repo, so the second-runner verdict can say
     // "you already have two and they cannot help" rather than only "one would".
@@ -4075,9 +4028,9 @@ const server = http.createServer(safeHandler(async (req, res) => {
       warn('analytics:', err.message);
       return json(res, { error: err.message }, 500);
     }
-  }
+  },
 
-  if (url.pathname === '/api/billing') {
+  '/api/billing': ({ res }) => {
     try {
       const latest = db.prepare(
         'SELECT ts, minutes_used, minutes_limit, storage_gb, storage_limit_gb, raw FROM billing_snapshots ORDER BY ts DESC LIMIT 1'
@@ -4103,11 +4056,11 @@ const server = http.createServer(safeHandler(async (req, res) => {
       warn('billing api:', err.message);
       return json(res, { error: err.message }, 500);
     }
-  }
+  },
 
-  if (url.pathname === '/api/billing-guard') return json(res, billingGuardResult ?? billingGuardView());
+  '/api/billing-guard': ({ res }) => json(res, billingGuardResult ?? billingGuardView()),
 
-  if (url.pathname === '/api/autoscale') {
+  '/api/autoscale': ({ res }) => {
     try {
       const decisions = db.prepare(
         'SELECT ts, repo, action, reason FROM autoscale_decisions ORDER BY ts DESC LIMIT 50'
@@ -4117,9 +4070,9 @@ const server = http.createServer(safeHandler(async (req, res) => {
       warn('autoscale api:', err.message);
       return json(res, { error: err.message }, 500);
     }
-  }
+  },
 
-  if (url.pathname === '/api/admission') {
+  '/api/admission': ({ res, url }) => {
     try {
       const limit = Math.min(Number(url.searchParams.get('limit') ?? 60) || 60, 500);
       return json(res, {
@@ -4130,13 +4083,13 @@ const server = http.createServer(safeHandler(async (req, res) => {
       warn('admission api:', err.message);
       return json(res, { error: err.message }, 500);
     }
-  }
+  },
 
   // The lane hooks/job-started.sh should put a job in: { class, p50Ms, p90Ms,
   // n, timeoutS }; timeoutS (the job's timeout-minutes in seconds, or null)
   // and p90Ms set how long the hook may hold it.
   // Read-only, from this database's own history; cheap and cached.
-  if (url.pathname === '/api/job-class') {
+  '/api/job-class': ({ res, url }) => {
     try {
       const cls = jobClass.lookup({
         repo: url.searchParams.get('repo'),
@@ -4152,11 +4105,11 @@ const server = http.createServer(safeHandler(async (req, res) => {
       if (!err.status) warn('job-class api:', err.message);
       return json(res, { error: err.message }, err.status ?? 500);
     }
-  }
+  },
 
   // Host load1 p50/p90 by busy runners, for tuning the heavy-lane limit
   // (`cockpit load`).
-  if (url.pathname === '/api/load-by-busy') {
+  '/api/load-by-busy': ({ res, url }) => {
     try {
       return json(res, {
         ...loadByBusy(db, { days: url.searchParams.get('days') ?? 7, hostId: CONFIG.replicaId }),
@@ -4167,20 +4120,20 @@ const server = http.createServer(safeHandler(async (req, res) => {
       warn('load-by-busy api:', err.message);
       return json(res, { error: err.message }, 500);
     }
-  }
+  },
 
   // Tonight's nightly dispatches and their runs (lib/nightly.js).
-  if (url.pathname === '/api/nightly') {
+  '/api/nightly': ({ res }) => {
     try {
       return json(res, nightly());
     } catch (err) {
       warn('nightly api:', err.message);
       return json(res, { error: err.message }, 500);
     }
-  }
+  },
 
   // The CI speed plan's measures over a window (lib/speed.js): `cockpit speed`.
-  if (url.pathname === '/api/speed') {
+  '/api/speed': ({ res, url }) => {
     try {
       const until = url.searchParams.get('until');
       const pins = url.searchParams.get('refresh') === '1' ? lanePins.refresh() : lanePins.current();
@@ -4195,12 +4148,12 @@ const server = http.createServer(safeHandler(async (req, res) => {
       warn('speed api:', err.message);
       return json(res, { error: err.message }, 500);
     }
-  }
+  },
 
   // GitHub's events, from the door (hook-door.mjs). Signed by GitHub, or by the
   // door for its own beat; checked here as well, since any process on this host
   // can reach this port.
-  if (url.pathname === '/api/github-event' && req.method === 'POST') {
+  'POST /api/github-event': async ({ req, res }) => {
     if (!hookSecret) return json(res, { error: 'no events here' }, 404);
     const parts = [];
     let size = 0;
@@ -4227,22 +4180,22 @@ const server = http.createServer(safeHandler(async (req, res) => {
     // While polling, the next pass is as dear as any other, so an event does not bring it forward.
     if (result === 'applied' && feed.healthy) tickSoon();
     return json(res, { result }, 202);
-  }
+  },
 
-  if (url.pathname === '/api/run-status') {
+  '/api/run-status': async ({ res, url }) => {
     try {
       return json(res, await runStatus.lookup(url.searchParams.get('repo'), url.searchParams.get('run')));
     } catch (err) {
       if (!err.status) warn('run-status api:', err.message);
       return json(res, { error: err.message }, err.status ?? 502);
     }
-  }
+  },
 
   // Whether a held job's run belongs to a PR carrying the priority label
   // (hooks/common.sh, PRIORITY LANE): { priority, pr, label }. `reserved`: the
   // tiers controller brought this runner back for a run that waited too long, so
   // the hook starts its job next (lib/tiers.js `joined`), whatever GitHub answers.
-  if (url.pathname === '/api/job-priority') {
+  '/api/job-priority': async ({ res, url }) => {
     const reserved = joinedTheLine(tiersState, url.searchParams.get('runner'), url.searchParams.get('repo'));
     try {
       const answer = await jobPriority.lookup(
@@ -4254,9 +4207,9 @@ const server = http.createServer(safeHandler(async (req, res) => {
       if (!err.status) warn('job-priority api:', err.message);
       return json(res, { error: err.message }, err.status ?? 502);
     }
-  }
+  },
 
-  if (url.pathname === '/api/repo') {
+  '/api/repo': ({ res, url }) => {
     const name = url.searchParams.get('name');
     if (!name) return json(res, { error: 'name required' }, 400);
     try {
@@ -4265,11 +4218,11 @@ const server = http.createServer(safeHandler(async (req, res) => {
       warn('repoDetail:', err.message);
       return json(res, { error: err.message }, 500);
     }
-  }
+  },
 
   // The catalogue is readable without a token: knowing which buttons exist is
   // not the same as being able to press them, and the UI needs it to render.
-  if (url.pathname === '/api/actions') {
+  '/api/actions': ({ res }) => {
     return json(res, {
       readOnly: CONFIG.readOnly,
       actions: Object.entries(ACTIONS).map(([id, a]) => ({
@@ -4279,12 +4232,12 @@ const server = http.createServer(safeHandler(async (req, res) => {
         'SELECT ts, action, args, command, exit_code, ok, output FROM action_log ORDER BY ts DESC LIMIT 25'
       ).all(),
     });
-  }
+  },
 
   // Readable without a token, like /api/actions: seeing the current thresholds
   // is how you understand why a scale-up was refused, and that is diagnosis
   // rather than control. Writing needs the token.
-  if (url.pathname === '/api/settings' && req.method === 'GET') {
+  'GET /api/settings': ({ res }) => {
     const values = settings.all();
     const meta = settings.meta();
     return json(res, {
@@ -4304,9 +4257,9 @@ const server = http.createServer(safeHandler(async (req, res) => {
         updatedAt: meta[key]?.updatedAt ?? null,
       })),
     });
-  }
+  },
 
-  if (url.pathname === '/api/settings' && req.method === 'POST') {
+  'POST /api/settings': async ({ req, res }) => {
     if (CONFIG.readOnly) return json(res, { error: 'this daemon is running read-only' }, 403);
     const auth = authorizeRequest(req);
     if (!auth.ok) return json(res, { error: auth.error }, auth.status);
@@ -4342,9 +4295,9 @@ const server = http.createServer(safeHandler(async (req, res) => {
     } catch (err) {
       return json(res, { error: err.message }, 400);
     }
-  }
+  },
 
-  if (url.pathname === '/api/action' && req.method === 'POST') {
+  'POST /api/action': async ({ req, res }) => {
     if (CONFIG.readOnly) return json(res, { error: 'this daemon is running read-only' }, 403);
 
     const auth = authorizeRequest(req);
@@ -4375,9 +4328,9 @@ const server = http.createServer(safeHandler(async (req, res) => {
       const status = err instanceof ActionError ? err.status : 500;
       return json(res, { ok: false, error: err.message }, status);
     }
-  }
+  },
 
-  if (url.pathname === '/api/lint') {
+  '/api/lint': ({ res }) => {
     // Label sets come from every runner GitHub knows about for the repo, not
     // just the ones on this host: a repo whose `release` jobs are served by a
     // runner on another machine would otherwise have a perfectly good workflow
@@ -4410,9 +4363,9 @@ const server = http.createServer(safeHandler(async (req, res) => {
       warn('lint:', err.message);
       return json(res, { error: err.message }, 500);
     }
-  }
+  },
 
-  if (url.pathname === '/api/concurrency') {
+  '/api/concurrency': ({ res }) => {
     const runnersByRepo = new Map();
     for (const r of snapshot.runners) {
       if (r.registered) {
@@ -4434,9 +4387,9 @@ const server = http.createServer(safeHandler(async (req, res) => {
       warn('concurrency-advisor:', err.message);
       return json(res, { error: err.message }, 500);
     }
-  }
+  },
 
-  if (url.pathname === '/api/queue-causes') {
+  '/api/queue-causes': ({ res }) => {
     // Classify why each queued run is not being picked up.
     const fleetRunners = buildFleetRunners(
       snapshot.runners ?? [], snapshot.elsewhere ?? [], hostState
@@ -4459,11 +4412,11 @@ const server = http.createServer(safeHandler(async (req, res) => {
       capacity: snapshot.fleetCapacity ?? snapshot.capacity,
     }, lintFindings.filter((f) => f.severity === 'critical'));
     return json(res, { causes: Object.fromEntries(causes) });
-  }
+  },
 
   // Host federation. Agents POST here; nothing polls them, so no host needs an
   // inbound port. See dashboard/agent.js.
-  if (url.pathname === '/api/host/heartbeat' && req.method === 'POST') {
+  'POST /api/host/heartbeat': async ({ req, res }) => {
     if (!bearerToken(req)) return json(res, { error: 'missing bearer token' }, 401);
     let raw = '';
     for await (const chunk of req) {
@@ -4618,9 +4571,9 @@ const server = http.createServer(safeHandler(async (req, res) => {
       ...(admissionAccepted != null ? { admissionAccepted } : {}),
       ...(testOutcomesAccepted != null ? { testOutcomesAccepted } : {}),
     });
-  }
+  },
 
-  if (url.pathname === '/api/host/results' && req.method === 'POST') {
+  'POST /api/host/results': async ({ req, res }) => {
     if (!bearerToken(req)) return json(res, { error: 'missing bearer token' }, 401);
     let raw = '';
     for await (const chunk of req) {
@@ -4690,9 +4643,9 @@ const server = http.createServer(safeHandler(async (req, res) => {
       }
     }
     return json(res, { ok: true, recorded });
-  }
+  },
 
-  if (url.pathname === '/api/hosts') {
+  '/api/hosts': async ({ res }) => {
     await syncHaHosts().catch((err) => warn('shared hosts route:', err.message));
     // The local host is included as a first-class member rather than as a special
     // case. A federated view where "this machine" is rendered differently is a
@@ -4742,13 +4695,13 @@ const server = http.createServer(safeHandler(async (req, res) => {
       recentPlacements,
       pendingCommands,
     });
-  }
+  },
 
   // Read-only, and bounded on both axes: at most 90 days of history and at most
   // 8 runners per repo in a scenario. A simulation is a replay over a table this
   // daemon already holds, but it is still the one endpoint where a caller
   // chooses how much work to do, so the limits are not optional.
-  if (url.pathname === '/api/simulate') {
+  '/api/simulate': ({ res, url }) => {
     const days = Math.min(Math.max(Number(url.searchParams.get('days') ?? 30), 1), 90);
     const since = new Date(Date.now() - days * 86400000).toISOString();
     const jobs = db.prepare(`
@@ -4805,9 +4758,9 @@ const server = http.createServer(safeHandler(async (req, res) => {
       warn('simulate:', err.message);
       return json(res, { error: err.message }, 500);
     }
-  }
+  },
 
-  if (url.pathname === '/api/forecast') {
+  '/api/forecast': ({ res, url }) => {
     const hoursAhead = Math.min(Math.max(Number(url.searchParams.get('hours') ?? 12), 1), 48);
     const days = Math.min(Math.max(Number(url.searchParams.get('days') ?? 60), 7), 180);
     const since = new Date(Date.now() - days * 86400000).toISOString();
@@ -4848,12 +4801,12 @@ const server = http.createServer(safeHandler(async (req, res) => {
       warn('forecast:', err.message);
       return json(res, { error: err.message }, 500);
     }
-  }
+  },
 
   // ------------------------------------------------------------------ pairing
   // POST /api/pair/start — authenticated call from an already-authed session.
   // Returns a 6-digit code and a URL the remote device can scan as a QR code.
-  if (url.pathname === '/api/pair/start' && req.method === 'POST') {
+  'POST /api/pair/start': async ({ req, res }) => {
     if (CONFIG.readOnly) return json(res, { error: 'read-only mode' }, 403);
     const pairAuth = authorizeRequest(req);
     if (!pairAuth.ok) return json(res, { error: pairAuth.error }, pairAuth.status);
@@ -4887,12 +4840,12 @@ const server = http.createServer(safeHandler(async (req, res) => {
       warning: target.warning,
       expiresAt: Date.now() + PAIRING_CODE_TTL_MS,
     });
-  }
+  },
 
   // POST /api/pair — the remote device submits its pairing code.
   // Rate-limited; no token, since getting one is the point. The Origin check
   // still applies so a page in another tab cannot spend guesses for someone.
-  if (url.pathname === '/api/pair' && req.method === 'POST') {
+  'POST /api/pair': async ({ req, res }) => {
     if (CONFIG.readOnly) return json(res, { error: 'read-only mode' }, 403);
     const pairOrigin = sameOrigin(req, authConfig());
     if (!pairOrigin.ok) return json(res, { error: pairOrigin.error }, pairOrigin.status);
@@ -4911,17 +4864,17 @@ const server = http.createServer(safeHandler(async (req, res) => {
     }
     log(`device paired: ${result.name} (client ${ip})`);
     return json(res, { ok: true, token: result.token, name: result.name });
-  }
+  },
 
   // GET /api/devices — list paired devices (auth required)
-  if (url.pathname === '/api/devices' && req.method === 'GET') {
+  'GET /api/devices': ({ req, res }) => {
     const devAuth = authorizeRequest(req);
     if (!devAuth.ok) return json(res, { error: devAuth.error }, devAuth.status);
     return json(res, { devices: listDevices(CONFIG.deviceTokensFile) });
-  }
+  },
 
   // POST /api/devices/revoke — revoke a device token (auth required)
-  if (url.pathname === '/api/devices/revoke' && req.method === 'POST') {
+  'POST /api/devices/revoke': async ({ req, res }) => {
     if (CONFIG.readOnly) return json(res, { error: 'read-only mode' }, 403);
     const devAuth = authorizeRequest(req);
     if (!devAuth.ok) return json(res, { error: devAuth.error }, devAuth.status);
@@ -4936,15 +4889,15 @@ const server = http.createServer(safeHandler(async (req, res) => {
     if (!revoked) return json(res, { error: 'device not found' }, 404);
     log(`device revoked: key=${parsed.key}`);
     return json(res, { ok: true });
-  }
+  },
 
-  if (url.pathname === '/api/alerts') {
+  '/api/alerts': ({ res }) => {
     if (!alerts) return json(res, { disabled: true, open: [], recent: [], channels: {} });
     if (CONFIG.databaseUrl && !ha.isLeader && snapshot.alertState) {
       return json(res, snapshot.alertState);
     }
     return json(res, alerts.snapshot());
-  }
+  },
 
   // No token from the machine the daemon runs on. Dismissing changes what this
   // page and the notifier tell you; it starts nothing and stops nothing — so a
@@ -4955,8 +4908,7 @@ const server = http.createServer(safeHandler(async (req, res) => {
   // a dashboard other people are reading is a different act. Either way the
   // Origin check runs: without a token it is the only thing standing between
   // this route and a page in another tab.
-  if ((url.pathname === '/api/alerts/dismiss' || url.pathname === '/api/alerts/restore')
-      && req.method === 'POST') {
+  'POST /api/alerts/dismiss': async ({ req, res, url }) => {
     if (!alerts) return json(res, { error: 'alerting is disabled (FLEET_ALERTS=0)' }, 409);
     if (CONFIG.readOnly) return json(res, { error: 'this daemon is running read-only' }, 403);
     const origin = sameOrigin(req, { port: CONFIG.port, host: CONFIG.host });
@@ -5000,7 +4952,7 @@ const server = http.createServer(safeHandler(async (req, res) => {
     const dismissed = alerts.dismiss(key);
     if (!dismissed) return json(res, { error: `${key} is not an open alert` }, 404);
     return json(res, { ok: true, ...dismissed });
-  }
+  },
 
   // `ok` answers "is this daemon still collecting", not "is it still serving".
   // Those came apart once: the fast loop stopped for 65 minutes while the HTTP
@@ -5011,7 +4963,7 @@ const server = http.createServer(safeHandler(async (req, res) => {
   // The status stays 200 on purpose. fleetctl.sh and the screenshot tools use
   // `curl -fsS` and `res.ok` to mean "the daemon answered", which is still true
   // and still worth distinguishing from a daemon that is down.
-  if (url.pathname === '/api/health') {
+  '/api/health': ({ res }) => {
     const ageMs = snapshot.ts ? Date.now() - snapshot.ts : null;
     const stale = ageMs !== null && ageMs > CONFIG.collectorStaleMs;
     const role = ha.isLeader ? 'leader' : 'standby';
@@ -5043,9 +4995,9 @@ const server = http.createServer(safeHandler(async (req, res) => {
         ? `collector stalled — no completed tick for ${Math.round(ageMs / 1000)}s`
         : snapshot.collector?.lastError ?? null,
     });
-  }
+  },
 
-  if (url.pathname === '/api/leader') {
+  '/api/leader': ({ res }) => {
     return json(res, {
       enabled: Boolean(CONFIG.databaseUrl),
       replicaId: CONFIG.replicaId,
@@ -5053,7 +5005,64 @@ const server = http.createServer(safeHandler(async (req, res) => {
       leaderId: ha.leaderId ?? snapshot.control?.leaderId ?? CONFIG.replicaId,
       leaderSince: ha.leaderSince,
     });
+  },
+};
+// The same checks, the same answers; the path says which way (above).
+ROUTES['POST /api/alerts/restore'] = ROUTES['POST /api/alerts/dismiss'];
+
+const server = http.createServer(safeHandler(async (req, res) => {
+  // DNS-rebinding defence: a browser request must carry a Host we recognise as
+  // our own. Agent routes are exempt — they are bearer-authenticated machine
+  // calls that a rebinding page cannot make without the token, and agents
+  // address the coordinator by whatever name their fleet.env was given.
+  const path = (req.url ?? '/').split('?')[0];
+  lastRequestPath = path;
+  if (!path.startsWith('/api/host/')) {
+    const hostCheck = await ensureHostAllowed(req);
+    if (!hostCheck.ok) {
+      logRejectedHost(String(req.headers.host ?? ''));
+      return json(res, { error: hostCheck.error }, hostCheck.status);
+    }
   }
+  const url = new URL(req.url, 'http://localhost');
+
+  if (url.pathname === ARTIFACTS_PREFIX || url.pathname.startsWith(`${ARTIFACTS_PREFIX}/`)) {
+    try {
+      return await handleArtifacts(req, res, url, {
+        root: CONFIG.artifactsRoot,
+        rootLabel: CONFIG.artifactsRoot.replace(os.homedir(), '~'),
+        githubRepo: artifactRepo,
+      });
+    } catch (err) {
+      warn('artifacts:', err.message);
+      if (!res.headersSent) return json(res, { error: 'could not read the artifact' }, 500);
+      return res.destroy();
+    }
+  }
+
+  if (url.pathname === API_PREFIX || url.pathname.startsWith(`${API_PREFIX}/`)) {
+    const v1 = { 'fleet-api-version': '1' };
+    const r = await programRequest(req, res);
+    if (r.error) return json(res, { error: r.error }, r.error.status, v1);
+    const out = await handleApi({ method: req.method, url, ...r }, API_CONTEXT);
+    if (res.destroyed) return;
+    return json(res, out.body, out.status, out.headers);
+  }
+
+  if (url.pathname === '/mcp') {
+    const r = await programRequest(req, res);
+    if (r.error) return json(res, { error: r.error }, r.error.status);
+    const out = await handleMcp({ method: req.method, headers: req.headers, ...r }, API_CONTEXT);
+    if (res.destroyed) return;
+    if (!out.body) {
+      res.writeHead(out.status, SECURITY_HEADERS);
+      return res.end();
+    }
+    return json(res, out.body, out.status, out.headers);
+  }
+
+  const route = ROUTES[`${req.method} ${url.pathname}`] ?? ROUTES[url.pathname];
+  if (route) return route({ req, res, url });
 
   return serveStatic(res, url.pathname);
 }, { warn }));
