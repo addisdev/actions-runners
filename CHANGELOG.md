@@ -10,6 +10,14 @@ version numbers (`v0.1.0`, `v0.1.1`, etc.).
 
 ### Added
 
+- **A job GitHub gave up on can be re-run by the daemon.** A runner that stops in
+  the second GitHub offers it a job loses the offer, and after two GitHub cancels
+  the job without it having run. A runner can lose one without logging it, so the
+  drain scripts cannot prevent every case. With `rerunGivenUp` on, the daemon
+  re-runs the failed jobs of such a run, only on an open pull request still at that
+  commit, only when nothing else in it failed, and never past a third attempt.
+  Pushes, releases and dispatches are left alone. Off by default: the runs are
+  listed in the action log and at `/api/reruns/given-up`.
 - **Runners for short jobs only.** A repository with long and short jobs had every
   idle runner parked when the heavy lane filled, so a job with 25 seconds of work
   waited behind builds for over an hour. A runner registered with the label
