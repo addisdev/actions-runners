@@ -39,6 +39,7 @@ import { deriveGroups } from './lib/groups.js';
 import { Backfill } from './lib/backfill.js';
 import { RunSettler } from './lib/settle.js';
 import { createPrSweep, SWEEP_ACTION, SWEEP_DRY_ACTION } from './lib/pr-sweep.js';
+import { createGivenUpRerun, RERUN_ACTION, RERUN_DRY_ACTION } from './lib/given-up.js';
 import { RunStatus } from './lib/run-status.js';
 import { JobPriority } from './lib/priority.js';
 import { createJobClass, admitLaneSettings, admitLaneOf } from './lib/job-class.js';
@@ -637,6 +638,26 @@ const prSweep = createPrSweep({
     null,
     item.ok ? 1 : 0,
     `${item.outcome}: ${item.reason}`.slice(0, 4000),
+    'fleetd',
+  ),
+  log,
+  warn,
+});
+
+// Pull request jobs GitHub cancelled because no runner took them
+// (lib/given-up.js). Lists them until the setting is on.
+const givenUpRerun = createGivenUpRerun({
+  gh,
+  config: () => ({ act: !CONFIG.readOnly && settings.get('rerunGivenUp') }),
+  record: (item) => logCallerAction.run(
+    Date.now(),
+    item.act ? RERUN_ACTION : RERUN_DRY_ACTION,
+    JSON.stringify({ repo: item.repo, runId: item.runId, attempt: item.attempt, pr: item.pr,
+      workflow: item.workflow, branch: item.branch, jobs: item.jobs }),
+    `POST repos/${item.repo}/actions/runs/${item.runId}/rerun-failed-jobs`,
+    null,
+    item.ok ? 1 : 0,
+    item.outcome.slice(0, 4000),
     'fleetd',
   ),
   log,
@@ -2408,6 +2429,8 @@ async function fastTick(progress = null) {
   // never overlaps itself and runs at most every five minutes.
   prSweep.maybeRun([...rawRunsByKey.values()], started)
     ?.catch((err) => warn('closed-PR sweep:', err.message));
+  givenUpRerun.maybeRun([...rawRunsByKey.values()], started)
+    ?.catch((err) => warn('given-up jobs:', err.message));
 
   // Only worth showing when it survived the retries inside gh.get().
   //

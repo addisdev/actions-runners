@@ -122,6 +122,12 @@ export const SCHEMA = {
   sweepClosedPrRepos: { type: 'list', default: [],
     label: 'Repos the closed-PR sweep may touch (names, e.g. northwind)' },
 
+  // ---- given-up jobs (lib/given-up.js) -------------------------------------
+  // Re-runs a pull request's failed jobs when GitHub cancelled one because no
+  // runner took it and nothing else in the run failed. Off: listed only.
+  rerunGivenUp: { type: 'bool', default: false,
+    label: 'Re-run pull request jobs GitHub gave up on before they ran' },
+
   // ---- pre-warming (forecast-driven) --------------------------------------
   // Off by default. Shadow evaluation must pass before fleetd may call
   // planPrewarm with enabled=true; the planner itself also refuses when the
