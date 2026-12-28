@@ -6,9 +6,9 @@
 // to reason about at 3am instead of two. Unlike the runner plists, ours sets
 // KeepAlive — the whole reason health.sh exists is that theirs do not.
 import http from 'node:http';
-import { readFile, writeFile } from 'node:fs/promises';
+import { writeFile } from 'node:fs/promises';
 import { existsSync, statSync, readFileSync, writeFileSync, mkdirSync, renameSync } from 'node:fs';
-import { join, dirname, extname, normalize } from 'node:path';
+import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import os from 'node:os';
 import { randomUUID } from 'node:crypto';
@@ -44,18 +44,16 @@ import { JobPriority } from './lib/priority.js';
 import { createJobClass, admitLaneSettings, admitLaneOf } from './lib/job-class.js';
 import { createJobTimeouts } from './lib/job-timeout.js';
 import { parseYaml } from './lib/yaml.js';
-import { loadByBusy } from './lib/load-table.js';
 import { StepRecorder } from './lib/steps.js';
-import { speedMeasures } from './lib/speed.js';
 import { createLanePinCheck, lanePinAlert } from './lib/lane-pins.js';
 import { nightlyReport } from './lib/nightly.js';
-import { analytics, repoDetail } from './lib/analytics.js';
 import { buildActions, ActionError, ACTION_ARGS } from './lib/actions.js';
 import { handleApi, ApiError, API_PREFIX } from './lib/api.js';
 import { handleMcp } from './lib/mcp.js';
 import { createOAuth, parsePublicUrl } from './lib/oauth.js';
 import { safeHandler } from './lib/safe-handler.js';
 import { createPublicHandler } from './lib/public.js';
+import { reportRoutes } from './lib/routes-reports.js';
 import { findOrphans, trimJob } from './lib/orphans.js';
 import { waitForChecks, parseGitHubChecks, latestRuns } from './lib/checks.js';
 import { loadOrCreateToken, authorize, bearerToken, tokenMatches } from './lib/auth.js';
@@ -71,14 +69,12 @@ import {
 import { ALL_SCOPES, scopeForAction, parseScopes } from './lib/scopes.js';
 import { issueConfirmation, consumeConfirmation } from './lib/confirm.js';
 import { Alerts, loadConfig as loadAlertConfig } from './lib/alerts.js';
-import { lintAll, isLintableRepo } from './lib/lint.js';
-import { adviseAll } from './lib/concurrency-advisor.js';
-import { classifyQueuedRuns, classifyQueueCause, queuedJobLabels, lintFindingForRun } from './lib/queue-cause.js';
+import { lintAll } from './lib/lint.js';
+import { classifyQueueCause, queuedJobLabels, lintFindingForRun } from './lib/queue-cause.js';
 import { createSettings, SCHEMA as SETTINGS_SCHEMA, ENV_ONLY } from './lib/settings.js';
 import { headroom, busyCount } from './lib/capacity.js';
 import { sizeFleet, sizingKey } from './lib/sizing.js';
 import { planScaleUp, planScaleDown } from './lib/autoscale.js';
-import { compareScenarios } from './lib/simulator.js';
 import {
   choosePlacement, mergeHostSnapshots, requiredLabelsFromPlan, STALE_HEARTBEAT_MS,
 } from './lib/placement.js';
@@ -95,6 +91,7 @@ import { annotateActiveRuns, createBaselineCache } from './lib/long-running.js';
 import { createLoopLagWatch } from './lib/loop-lag.js';
 import { createDbReadWorker } from './lib/db-read-worker.js';
 import { renderPrometheusMetrics } from './lib/metrics.js';
+import { SECURITY_HEADERS, json, serveStatic } from './lib/respond.js';
 import { classifyAnnotations, classifyCancelled, heldSeconds, HOLD_BLAME_MIN_S, workPassedFromSteps, runFailureClass } from './lib/failures.js';
 import { HaCoordinator } from './lib/ha.js';
 import { collectHostReport } from './lib/host-report.js';
@@ -104,7 +101,6 @@ import { createVerdictTracker, computeVerdict, buildGlance, loadFailureFacts, co
 import { createEtaBaselines, estimateQueue } from './lib/eta.js';
 import { createDiskForecaster } from './lib/disk-forecast.js';
 import { checkPosture } from './lib/posture.js';
-import { timeline } from './lib/timeline.js';
 import { TickGuard, stage } from './lib/tick-guard.js';
 import { decideTiers, joinedTheLine, queueEntries, tiersConfigFromEnv, tiersLaneCaps, primaryRungs, DRAIN_OWNER } from './lib/tiers.js';
 import { admissionSettings, admissionBlocker, parseEnvFile } from './lib/admit-gate.js';
@@ -115,7 +111,6 @@ import { remember as rememberHours, room as githubRoom } from './lib/room.js';
 import { nightCapConfig, nightWindow, decideNightCap, queuedJobs, NIGHT_CAP_OWNER } from './lib/night-cap.js';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
-const PUBLIC = join(HERE, 'public');
 
 // Most runners one agent host may report in a heartbeat (and name in one drain).
 const MAX_HOST_RUNNERS = 256;
@@ -3709,48 +3704,6 @@ async function slowTickSteps() {
 
 // --------------------------------------------------------------------- server
 
-const MIME = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8',
-  '.css': 'text/css; charset=utf-8', '.svg': 'image/svg+xml', '.json': 'application/json',
-  '.webmanifest': 'application/manifest+json', '.png': 'image/png', '.ico': 'image/x-icon' };
-
-// Security headers added to every response (both API and static).
-// The dashboard is intentionally loopback-only by default; these headers defend
-// the case where an operator forwards the port or binds to a LAN interface.
-const SECURITY_HEADERS = {
-  'x-content-type-options': 'nosniff',
-  'x-frame-options': 'DENY',
-  'referrer-policy': 'no-referrer',
-  // Read routes stay unauthenticated on loopback (by design), so no
-  // strict-transport-security — the dashboard is http only.
-  // Content-Security-Policy is kept permissive: the UI uses inline scripts and
-  // styles from the same origin, and tightening it would require a nonce build
-  // step we do not have. Operators who forward to LAN should add a reverse
-  // proxy that sets a stricter CSP.
-};
-
-function json(res, body, status = 200, headers = {}) {
-  const text = JSON.stringify(body);
-  res.writeHead(status, { ...SECURITY_HEADERS, 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store', ...headers });
-  res.end(text);
-}
-
-async function serveStatic(res, urlPath) {
-  const rel = normalize(urlPath === '/' ? '/index.html' : urlPath).replace(/^(\.\.[/\\])+/, '');
-  const file = join(PUBLIC, rel);
-  if (!file.startsWith(PUBLIC) || !existsSync(file)) {
-    res.writeHead(404, { ...SECURITY_HEADERS, 'content-type': 'text/plain' });
-    return res.end('not found');
-  }
-  const body = await readFile(file);
-  res.writeHead(200, {
-    ...SECURITY_HEADERS,
-    ...(rel === '/sw.js' ? { 'service-worker-allowed': '/' } : {}),
-    'content-type': MIME[extname(file)] ?? 'application/octet-stream',
-    'cache-control': 'no-cache',
-  });
-  res.end(body);
-}
-
 // owner/repo for an artifact folder's name, from the repositories the fleet
 // tracks, so a run folder can link to its run log. Null when two owners hold
 // the name or the fleet does not know it.
@@ -3794,10 +3747,19 @@ async function programRequest(req, res) {
   return { principal: who.principal, body, signal: gone.signal };
 }
 
+// What the route files (lib/routes-*.js) use of this daemon. A getter where the value is
+// replaced while it runs: a route reads it when it is asked, never when it was made.
+const ROUTE_CONTEXT = {
+  CONFIG, warn, db, settings, lanePins, nightly, admission, jobClass, jobTimeouts,
+  lintRepoFacts, stmt, hostState,
+  get snapshot() { return snapshot; },
+};
+
 // Every route that is one exact path, as a table: `path`, or `METHOD path` where the
 // method decides. What matches nothing here is a file of the front-end, or a 404.
 // Prefixes (/artifacts, /api/v1) and /mcp are answered before the table is asked.
 const ROUTES = {
+  ...reportRoutes(ROUTE_CONTEXT),
   '/api/access': ({ req, res }) => {
     const ctx = viewerContext(req);
     return json(res, {
@@ -3843,11 +3805,6 @@ const ROUTES = {
   // The closed-PR sweep's switches and what its last pass found (or, in dry
   // run, would cancel). Readable without a token, like /api/settings.
   '/api/sweeps/closed-prs': ({ res }) => json(res, prSweep.status()),
-
-  '/api/timeline': ({ res, url }) => {
-    const days = Math.min(Math.max(Number(url.searchParams.get('days') ?? 7) || 7, 1), 30);
-    return json(res, timeline(db, { days, cores: snapshot.host?.cores ?? null }));
-  },
 
   '/api/stream': ({ req, res, url }) => {
     const glance = url.searchParams.get('view') === 'glance';
@@ -3972,183 +3929,7 @@ const ROUTES = {
     return res.end(bundle.text);
   },
 
-  '/api/history': ({ res, url }) => {
-    const repo = url.searchParams.get('repo');
-    const limit = Math.min(Number(url.searchParams.get('limit') ?? 100), 500);
-    const rows = repo
-      ? db.prepare(`SELECT * FROM runs WHERE repo = ? ORDER BY run_started_at DESC LIMIT ?`).all(repo, limit)
-      : db.prepare(`SELECT * FROM runs ORDER BY run_started_at DESC LIMIT ?`).all(limit);
-    return json(res, rows);
-  },
-
-  '/api/queue-history': ({ res, url }) => {
-    const hours = Math.min(Math.max(Number(url.searchParams.get('hours') ?? 24), 1), 24 * 90);
-    const repo = url.searchParams.get('repo');
-    const runIdRaw = url.searchParams.get('runId');
-    const runId = runIdRaw == null ? null : Number(runIdRaw);
-    if (runIdRaw != null && !Number.isInteger(runId)) {
-      return json(res, { error: 'runId must be an integer' }, 400);
-    }
-    const clauses = ['ts >= ?'];
-    const args = [Date.now() - hours * 60 * 60 * 1000];
-    if (repo) {
-      clauses.push('repo = ?');
-      args.push(repo);
-    }
-    if (runId != null) {
-      clauses.push('run_id = ?');
-      args.push(runId);
-    }
-    args.push(500);
-    try {
-      const rows = db.prepare(`
-        SELECT id, ts, run_id, repo, cause, confidence, evidence, recommended, resolved_at
-        FROM queue_events
-        WHERE ${clauses.join(' AND ')}
-        ORDER BY ts DESC
-        LIMIT ?`).all(...args);
-      return json(res, { hours, repo: repo ?? null, runId, rows });
-    } catch (err) {
-      return json(res, { error: err.message }, 500);
-    }
-  },
-
-  '/api/analytics': ({ res, url }) => {
-    const days = Math.min(Math.max(Number(url.searchParams.get('days') ?? 30), 1), 365);
-    // How many runners serve each repo, so the second-runner verdict can say
-    // "you already have two and they cannot help" rather than only "one would".
-    const runnersByRepo = new Map();
-    for (const r of snapshot.runners) {
-      if (!r.registered) continue;
-      runnersByRepo.set(r.repo, (runnersByRepo.get(r.repo) ?? 0) + 1);
-    }
-    try {
-      return json(res, analytics(db, { days, runnersByRepo }));
-    } catch (err) {
-      warn('analytics:', err.message);
-      return json(res, { error: err.message }, 500);
-    }
-  },
-
-  '/api/billing': ({ res }) => {
-    try {
-      const latest = db.prepare(
-        'SELECT ts, minutes_used, minutes_limit, storage_gb, storage_limit_gb, raw FROM billing_snapshots ORDER BY ts DESC LIMIT 1'
-      ).get();
-      if (!latest) return json(res, { available: false, reason: 'no data yet' });
-      let rawParsed = null;
-      try { rawParsed = JSON.parse(latest.raw ?? 'null'); } catch { /* ignore */ }
-      if (rawParsed?.unavailable) {
-        return json(res, { available: false, reason: rawParsed.reason });
-      }
-      return json(res, {
-        available: true,
-        ts: latest.ts,
-        minutesUsed: latest.minutes_used,
-        minutesLimit: latest.minutes_limit,
-        storageGb: latest.storage_gb,
-        storageLimitGb: latest.storage_limit_gb,
-        // Usage fractions for UI meters, null when the limit is unknown.
-        minutesFrac: latest.minutes_used != null && latest.minutes_limit
-          ? latest.minutes_used / latest.minutes_limit : null,
-      });
-    } catch (err) {
-      warn('billing api:', err.message);
-      return json(res, { error: err.message }, 500);
-    }
-  },
-
   '/api/billing-guard': ({ res }) => json(res, billingGuardResult ?? billingGuardView()),
-
-  '/api/autoscale': ({ res }) => {
-    try {
-      const decisions = db.prepare(
-        'SELECT ts, repo, action, reason FROM autoscale_decisions ORDER BY ts DESC LIMIT 50'
-      ).all();
-      return json(res, { decisions, capacity: snapshot.capacity, sizing: snapshot.sizing });
-    } catch (err) {
-      warn('autoscale api:', err.message);
-      return json(res, { error: err.message }, 500);
-    }
-  },
-
-  '/api/admission': ({ res, url }) => {
-    try {
-      const limit = Math.min(Number(url.searchParams.get('limit') ?? 60) || 60, 500);
-      return json(res, {
-        ...admission.summary(),
-        recent: admission.recent(limit),
-      });
-    } catch (err) {
-      warn('admission api:', err.message);
-      return json(res, { error: err.message }, 500);
-    }
-  },
-
-  // The lane hooks/job-started.sh should put a job in: { class, p50Ms, p90Ms,
-  // n, timeoutS }; timeoutS (the job's timeout-minutes in seconds, or null)
-  // and p90Ms set how long the hook may hold it.
-  // Read-only, from this database's own history; cheap and cached.
-  '/api/job-class': ({ res, url }) => {
-    try {
-      const cls = jobClass.lookup({
-        repo: url.searchParams.get('repo'),
-        job: url.searchParams.get('job'),
-        shortS: url.searchParams.get('short_s'),
-      });
-      let timeoutS = null;
-      try {
-        timeoutS = jobTimeouts.lookup(cls.repo, cls.job, url.searchParams.get('workflow'));
-      } catch (err) { warn('job-class timeout:', err.message); }
-      return json(res, { ...cls, timeoutS });
-    } catch (err) {
-      if (!err.status) warn('job-class api:', err.message);
-      return json(res, { error: err.message }, err.status ?? 500);
-    }
-  },
-
-  // Host load1 p50/p90 by busy runners, for tuning the heavy-lane limit
-  // (`cockpit load`).
-  '/api/load-by-busy': ({ res, url }) => {
-    try {
-      return json(res, {
-        ...loadByBusy(db, { days: url.searchParams.get('days') ?? 7, hostId: CONFIG.replicaId }),
-        cores: os.cpus().length,
-        lanes: admission.summary().lanes,
-      });
-    } catch (err) {
-      warn('load-by-busy api:', err.message);
-      return json(res, { error: err.message }, 500);
-    }
-  },
-
-  // Tonight's nightly dispatches and their runs (lib/nightly.js).
-  '/api/nightly': ({ res }) => {
-    try {
-      return json(res, nightly());
-    } catch (err) {
-      warn('nightly api:', err.message);
-      return json(res, { error: err.message }, 500);
-    }
-  },
-
-  // The CI speed plan's measures over a window (lib/speed.js): `cockpit speed`.
-  '/api/speed': ({ res, url }) => {
-    try {
-      const until = url.searchParams.get('until');
-      const pins = url.searchParams.get('refresh') === '1' ? lanePins.refresh() : lanePins.current();
-      return json(res, {
-        ...speedMeasures(db, {
-          days: url.searchParams.get('days') ?? 14,
-          until: until ? (Date.parse(until) || Number(until) || Date.now()) : Date.now(),
-        }),
-        lanePins: pins,
-      });
-    } catch (err) {
-      warn('speed api:', err.message);
-      return json(res, { error: err.message }, 500);
-    }
-  },
 
   // GitHub's events, from the door (hook-door.mjs). Signed by GitHub, or by the
   // door for its own beat; checked here as well, since any process on this host
@@ -4206,17 +3987,6 @@ const ROUTES = {
       if (reserved) return json(res, { priority: false, pr: null, reserved });
       if (!err.status) warn('job-priority api:', err.message);
       return json(res, { error: err.message }, err.status ?? 502);
-    }
-  },
-
-  '/api/repo': ({ res, url }) => {
-    const name = url.searchParams.get('name');
-    if (!name) return json(res, { error: 'name required' }, 400);
-    try {
-      return json(res, repoDetail(db, name, { days: 30 }));
-    } catch (err) {
-      warn('repoDetail:', err.message);
-      return json(res, { error: err.message }, 500);
     }
   },
 
@@ -4328,90 +4098,6 @@ const ROUTES = {
       const status = err instanceof ActionError ? err.status : 500;
       return json(res, { ok: false, error: err.message }, status);
     }
-  },
-
-  '/api/lint': ({ res }) => {
-    // Label sets come from every runner GitHub knows about for the repo, not
-    // just the ones on this host: a repo whose `release` jobs are served by a
-    // runner on another machine would otherwise have a perfectly good workflow
-    // reported as unmatched.
-    const runnersByRepo = new Map();
-    const addRunner = (repo, labels) => {
-      if (!runnersByRepo.has(repo)) runnersByRepo.set(repo, []);
-      runnersByRepo.get(repo).push({ labels: (labels ?? []).map((l) => String(l).toLowerCase()) });
-    };
-    for (const r of snapshot.runners) if (r.registered) addRunner(r.repo, r.labels);
-    for (const e of snapshot.elsewhere) addRunner(e.repo, e.labels);
-
-    const repoFacts = lintRepoFacts();
-    // Archived and no-longer-owned repos are not linted, so they are not
-    // counted as checked either.
-    const files = stmt.workflowFiles.all().filter((f) => isLintableRepo(repoFacts, f.repo));
-    try {
-      const findings = lintAll({ files, runnersByRepo, repos: repoFacts });
-      return json(res, {
-        // `files` counts distinct workflow files; `checks` counts file×ref pairs
-        // actually linted. Reporting only the latter as "files" would claim 54
-        // workflows exist when there are 27 on two branches each.
-        files: new Set(files.map((f) => `${f.repo}\n${f.path}`)).size,
-        checks: files.length,
-        refs: [...new Set(files.map((f) => f.ref))].filter((r) => r && r !== '__default__').sort(),
-        repos: new Set(files.map((f) => f.repo)).size,
-        findings,
-      });
-    } catch (err) {
-      warn('lint:', err.message);
-      return json(res, { error: err.message }, 500);
-    }
-  },
-
-  '/api/concurrency': ({ res }) => {
-    const runnersByRepo = new Map();
-    for (const r of snapshot.runners) {
-      if (r.registered) {
-        if (!runnersByRepo.has(r.repo)) runnersByRepo.set(r.repo, []);
-        runnersByRepo.get(r.repo).push(r);
-      }
-    }
-    const files = stmt.workflowFiles.all();
-    const limits = settings.limits();
-    try {
-      const findings = adviseAll({
-        files,
-        runnersByRepo,
-        hostCap: limits.maxTotalRunners ?? 16,
-        perRepoCap: limits.maxInstancesPerRepo,
-      });
-      return json(res, { findings });
-    } catch (err) {
-      warn('concurrency-advisor:', err.message);
-      return json(res, { error: err.message }, 500);
-    }
-  },
-
-  '/api/queue-causes': ({ res }) => {
-    // Classify why each queued run is not being picked up.
-    const fleetRunners = buildFleetRunners(
-      snapshot.runners ?? [], snapshot.elsewhere ?? [], hostState
-    );
-    markGitHubDisagreement(fleetRunners, snapshot.active ?? []);
-    const lintFindings = (() => {
-      try {
-        const runnersByRepo = new Map();
-        for (const r of fleetRunners) if (r.registered) {
-          if (!runnersByRepo.has(r.repo)) runnersByRepo.set(r.repo, []);
-          runnersByRepo.get(r.repo).push({ labels: r.labels.map((l) => l.toLowerCase()) });
-        }
-        return lintAll({ files: stmt.workflowFiles.all(), runnersByRepo, repos: lintRepoFacts() });
-      } catch { return []; }
-    })();
-    // Whole findings, matched per run by workflow file and job labels.
-    const causes = classifyQueuedRuns({
-      ...snapshot,
-      runners: fleetRunners,
-      capacity: snapshot.fleetCapacity ?? snapshot.capacity,
-    }, lintFindings.filter((f) => f.severity === 'critical'));
-    return json(res, { causes: Object.fromEntries(causes) });
   },
 
   // Host federation. Agents POST here; nothing polls them, so no host needs an
@@ -4695,112 +4381,6 @@ const ROUTES = {
       recentPlacements,
       pendingCommands,
     });
-  },
-
-  // Read-only, and bounded on both axes: at most 90 days of history and at most
-  // 8 runners per repo in a scenario. A simulation is a replay over a table this
-  // daemon already holds, but it is still the one endpoint where a caller
-  // chooses how much work to do, so the limits are not optional.
-  '/api/simulate': ({ res, url }) => {
-    const days = Math.min(Math.max(Number(url.searchParams.get('days') ?? 30), 1), 90);
-    const since = new Date(Date.now() - days * 86400000).toISOString();
-    const jobs = db.prepare(`
-      SELECT id, repo, started_at, queued_ms, duration_ms FROM jobs
-      WHERE started_at >= ? AND queued_ms IS NOT NULL AND duration_ms IS NOT NULL
-      ORDER BY started_at`).all(since);
-
-    // Current shape, from the live fleet.
-    const current = new Map();
-    for (const r of snapshot.runners ?? []) {
-      if (!r.registered) continue;
-      current.set(r.repo, (current.get(r.repo) ?? 0) + 1);
-    }
-
-    // The proposal. `?add=repo:n` overrides one repo; with nothing given, the
-    // sizing recommendation is used, which makes the default view "what would
-    // happen if I did what the Capacity tab suggests".
-    const proposed = new Map(current);
-    const addParams = url.searchParams.getAll('add');
-    if (addParams.length) {
-      for (const spec of addParams) {
-        const idx = spec.lastIndexOf(':');
-        if (idx < 1) continue;
-        const repo = spec.slice(0, idx);
-        const n = Number(spec.slice(idx + 1));
-        if (!current.has(repo) || !Number.isInteger(n)) continue;
-        proposed.set(repo, Math.min(Math.max(n, 0), 8));
-      }
-    } else {
-      for (const row of snapshot.sizing ?? []) {
-        if (row.delta > 0) proposed.set(row.repo, Math.min(row.want, 8));
-      }
-    }
-
-    const limits = settings.limits();
-    try {
-      const out = compareScenarios(jobs, current, proposed, {
-        hostCap: limits.maxTotalRunners ?? 16,
-        idleTtlMs: limits.idleTtlMs,
-      });
-      return json(res, {
-        days,
-        jobsConsidered: jobs.length,
-        currentCounts: Object.fromEntries(current),
-        proposedCounts: Object.fromEntries(proposed),
-        ...out,
-        // Said explicitly because the numbers look identical to the measured
-        // ones on the Analytics tab and they are not the same thing: these come
-        // from replaying real arrivals against a fleet shape that never existed.
-        note: 'Replay of real job arrivals and durations against a hypothetical runner count. '
-          + 'Queue waits are simulated; job durations are measured.',
-      });
-    } catch (err) {
-      warn('simulate:', err.message);
-      return json(res, { error: err.message }, 500);
-    }
-  },
-
-  '/api/forecast': ({ res, url }) => {
-    const hoursAhead = Math.min(Math.max(Number(url.searchParams.get('hours') ?? 12), 1), 48);
-    const days = Math.min(Math.max(Number(url.searchParams.get('days') ?? 60), 7), 180);
-    const since = new Date(Date.now() - days * 86400000).toISOString();
-    try {
-      const jobs = db.prepare(`
-        SELECT id, repo, started_at, queued_ms, duration_ms FROM jobs
-        WHERE started_at >= ? AND duration_ms IS NOT NULL
-        ORDER BY started_at`).all(since);
-
-      const baseline = buildBaseline(jobs);
-      const schedules = extractSchedules(stmt.workflowFiles.all());
-      const predictions = forecastDemand({ baseline, schedules, hoursAhead });
-
-      // The gate, reported alongside the predictions rather than hidden. Nothing
-      // acts on a forecast until this passes, and showing the numbers is what
-      // lets the operator decide whether to believe them.
-      const evals = db.prepare(
-        'SELECT predicted_peak, actual_peak, false_positive FROM forecast_evals ORDER BY ts DESC LIMIT 500'
-      ).all();
-      const gate = evaluateGate(evals);
-
-      return json(res, {
-        hoursAhead,
-        historyDays: days,
-        weeksCovered: baseline.weeksCovered,
-        bucketsLearned: baseline.buckets.size,
-        schedulesFound: schedules.length,
-        predictions,
-        gate,
-        shadowMode: !settings.get('prewarm'),
-        prewarmEnabled: settings.get('prewarm'),
-        note: settings.get('prewarm')
-          ? 'Pre-warming is enabled, but acts only after this evidence gate passes and every planner guard succeeds.'
-          : 'Forecasts are shadow-only: they are recorded and scored, and nothing acts on them. '
-            + 'Pre-warming stays locked until the gate below passes.',
-      });
-    } catch (err) {
-      warn('forecast:', err.message);
-      return json(res, { error: err.message }, 500);
-    }
   },
 
   // ------------------------------------------------------------------ pairing
