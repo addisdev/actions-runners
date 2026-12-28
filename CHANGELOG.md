@@ -54,6 +54,14 @@ version numbers (`v0.1.0`, `v0.1.1`, etc.).
 
 ### Fixed
 
+- **A queued job is no longer dropped until GitHub gives it up.** A runner stopped
+  at the end of its job often drops the next one, which GitHub has already sent.
+  After two or three drops GitHub ended the job as cancelled without it ever having
+  run. Now a drop is noted for its repository, and the next runner there that the
+  tiers controller stops keeps the job it is offered and stops after that one.
+- **A drain no longer stops a runner that has just accepted a job while its last one
+  was closing.** The listener's newest log line was then about the old job, and the
+  runner read as idle.
 - **A one-minute dip in macOS's purgeable figure closed the disk floor.** The
   figure drops out and comes back while `df` stays flat (ultra, 2026-12-27: 42 to
   9 GB for 55 seconds, about 20 times a day), and a failed probe left `df` alone

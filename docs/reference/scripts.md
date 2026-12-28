@@ -721,6 +721,17 @@ So the listener is frozen (`SIGSTOP`), its newest `_diag/Runner_*.log` is read
 for a job accepted in the last two minutes and not finished, and the service is
 stopped only if there is none. Otherwise the runner keeps its `.drain-stop` flag
 and stops after that job. The listener is let go again in every case.
+GitHub can offer the next job before the listener has closed the last one, so a
+job it acknowledged counts until it is received or could not be acquired, whatever
+the log says about the last one in between.
+
+**A dropped job is noted.** GitHub hands a runner its next job in the second its
+last one ends, so a stop at that moment often drops one. GitHub offers the job
+again, but after two or three drops it ends the job as cancelled, with no runner
+("not acquired by Runner of type self-hosted even after multiple attempts"). A
+stop that dropped a job leaves an empty file named after the repository in
+`.drain-drops/`, beside the runner folders. It counts for a day, and
+`drain-stop-when-idle.sh` acts on it. Deleting the folder is safe.
 
 Every freeze takes a lock first (`.drain-freeze.lock` in the runner's
 directory), because `drain-stop-when-idle.sh` may be holding the listener frozen
@@ -771,7 +782,17 @@ runner busy and cannot have offered it anything), it freezes the listener with
 still frozen, so it wakes only to exit. The worker needs nothing from the
 listener to finish: on the broker flow it reports the job itself, and the
 listener's own report after the worker exits is skipped for those jobs. A job
-GitHub offered in between was never acknowledged, and goes to another runner.
+GitHub offered in between is dropped, and goes to another runner.
+
+**After one drop, the next runner keeps its job.** GitHub gives a job up after
+two or three drops, and with jobs queued nearly every stop at the end of a job
+drops one. So if a job of this repository was dropped and no runner has made up
+for it, a runner the tiers controller drained (`by=tiers`) is let go instead. It
+has 10 seconds to be offered a job. If it is, it runs that job, keeps its
+`.drain-stop` flag and stops after it, and the note is cleared. If it is not, it
+is stopped idle and the note waits for the next runner. A lane therefore empties
+at most one job later for each drop. A drain by an operator, or of the whole host,
+takes nothing.
 
 **It settles the runner's process group before it freezes anything.** macOS
 sends SIGHUP to every member of a process group that becomes orphaned while one
