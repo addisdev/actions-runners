@@ -110,7 +110,7 @@ up at most 20 branches per pass, oldest runs first.
 | `sweepClosedPrRepos` | empty | Repos it may touch, by name (`northwind`) or `owner/name`. Empty touches nothing |
 
 Change them on the dashboard's Settings panel (**Closed-PR sweep**) or with
-`PUT /api/settings`; they apply on the next pass, without a restart.
+`POST /api/settings`; they apply on the next pass, without a restart.
 
 Each cancel, and each run a dry run would cancel (once per run, not every
 pass), is a row in the action log (`sweep.closedPrRun`, or
@@ -121,6 +121,32 @@ switches and what the last pass found.
 
 To turn it on: set `sweepClosedPrRepos`, turn `sweepClosedPr` on, read what the
 dry run lists, then turn `sweepClosedPrDryRun` off.
+
+### Jobs GitHub gave up on
+
+A runner that stops in the second GitHub offers it a job loses that offer. After
+the second lost offer GitHub cancels the job without it ever having run ("The job
+was not acquired by Runner of type self-hosted even after multiple attempts"),
+and the pull request is red with nothing wrong in it. The drain scripts keep this
+rare but cannot rule it out: a runner can stop before it has logged the offer.
+
+So once a minute the daemon (`dashboard/lib/given-up.js`) looks for finished
+`pull_request` runs of the last two hours with such a job, and re-runs their
+failed jobs when all of these hold:
+
+- nothing in the run failed by itself. A job that became ready within five
+  minutes after the given-up one ended is a gate reacting to it;
+- the pull request is open and still at the run's commit, and no newer run of
+  the workflow exists for the branch;
+- the run has had fewer than three attempts, and nobody re-ran it meanwhile.
+
+Runs of a push, a release or a dispatch are never re-run: they may deploy. Nor is
+a job GitHub had no machine of its own for ("of type hosted").
+
+The setting `rerunGivenUp` (Settings panel, **Given-up jobs**, or
+`POST /api/settings`; applies without a restart) is off by default. Off, each
+run it would re-run is listed once in the action log as
+`rerun.givenUp (listed only)`; on, each re-run is logged as `rerun.givenUp`.
 
 ## Collector stalled
 

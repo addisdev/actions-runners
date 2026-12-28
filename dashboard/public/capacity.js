@@ -585,6 +585,9 @@ function settingsPanel() {
     h('h4', { text: 'Closed-PR sweep' }),
     group(['sweepClosedPr', 'sweepClosedPrDryRun', 'sweepClosedPrRepos']).map(field),
 
+    h('h4', { text: 'Given-up jobs' }),
+    group(['rerunGivenUp']).map(field),
+
     h('h4', { text: 'Grouping' }),
     group(['groupsEnabled', 'groupMin', 'groupIgnore', 'projects']).map(field),
 
