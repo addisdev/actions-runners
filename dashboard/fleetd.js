@@ -97,6 +97,7 @@ import { SECURITY_HEADERS, json, serveStatic } from './lib/respond.js';
 import { classifyAnnotations, classifyCancelled, heldSeconds, HOLD_BLAME_MIN_S, workPassedFromSteps, runFailureClass } from './lib/failures.js';
 import { HaCoordinator } from './lib/ha.js';
 import { collectHostReport } from './lib/host-report.js';
+import { startCoreSampler, storeCoreSamples } from './lib/core-samples.js';
 import { createShmSampler, lowFreeFromEnv } from './lib/shm.js';
 import { createXcodeFacts, xcodeLabelDrift, DEFAULT_CHECK_MS as XCODE_CHECK_MS } from './lib/xcode-label.js';
 import { createVerdictTracker, computeVerdict, buildGlance, loadFailureFacts, compactRun } from './lib/verdict.js';
@@ -183,6 +184,8 @@ const CONFIG = {
   // Stop a drained runner on this host that is running anyway, which is what
   // every drained runner does after a reboot (lib/host-switch.js).
   holdDrains: process.env.FLEET_HOLD_DRAINS !== '0',
+  // Cores in use and slots held, once a minute (lib/core-samples.js).
+  coreSamples: process.env.FLEET_CORE_SAMPLES === '1',
   // Capability labels for the coordinator host itself. Placement uses these to
   // determine which jobs this host can serve — Xcode version, OS release, etc.
   // Set FLEET_HOST_LABELS=xcode-16,macos-15 in fleet.env on the coordinator.
@@ -4385,6 +4388,11 @@ async function main() {
 
   refreshJobTable();
   setInterval(() => { refreshJobTable(); }, JOB_TABLE_MS).unref();
+
+  if (CONFIG.coreSamples) {
+    log('core samples: on (FLEET_CORE_SAMPLES)');
+    startCoreSampler({ root: CONFIG.root, warn, onSample: (s) => storeCoreSamples(db, LOCAL_HOST_ID, [s]) });
+  }
 
   if (CONFIG.databaseUrl) {
     pollSelfCommands().catch((e) => warn('self command poll:', e.message));

@@ -1671,6 +1671,18 @@ Source: [`dashboard/scripts/mirror-plan.mjs`](https://github.com/addisdev/action
 node dashboard/scripts/mirror-plan.mjs --coordinator http://coordinator-mac:7878 --root ~/actions-runners
 ```
 
+### `dashboard/scripts/core-budget.mjs`
+
+Would admitting heavy jobs by the cores they use, instead of by count, run more of
+them? Reads `fleet.db` and changes nothing. See
+[Would a core budget admit more?](../admission-and-scaling.md#would-a-core-budget-admit-more).
+
+Source: [`dashboard/scripts/core-budget.mjs`](https://github.com/addisdev/actions-runners/blob/main/dashboard/scripts/core-budget.mjs).
+
+```bash
+node dashboard/scripts/core-budget.mjs --days 7 --budget 16   # --json for all of it
+```
+
 ### `dashboard/scripts/make-glance-fixtures.mjs`
 
 Writes one `/api/glance` payload per scenario in

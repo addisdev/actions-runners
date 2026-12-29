@@ -104,6 +104,21 @@ CREATE INDEX IF NOT EXISTS idx_test_outcomes_repo ON test_outcomes(repo, ts DESC
 CREATE INDEX IF NOT EXISTS idx_test_outcomes_flaky ON test_outcomes(flaky, ts DESC);
 `;
 
+// Cores in use and the jobs holding a slot, one row a minute per host, only
+// where FLEET_CORE_SAMPLES=1 (lib/core-samples.js). `slots` is JSON:
+// [["owner/repo:job", lane], ...].
+const CORE_SAMPLES_DDL = `
+CREATE TABLE IF NOT EXISTS core_samples (
+  host_id     TEXT NOT NULL,
+  ts          INTEGER NOT NULL,
+  interval_s  REAL NOT NULL,
+  cores_used  REAL NOT NULL,
+  cores_total INTEGER NOT NULL,
+  slots       TEXT NOT NULL,
+  PRIMARY KEY (host_id, ts)
+);
+`;
+
 const SCHEMA = `
 PRAGMA journal_mode = WAL;
 PRAGMA synchronous = NORMAL;
@@ -337,6 +352,7 @@ CREATE TABLE IF NOT EXISTS settings (
 );
 
 ${TEST_OUTCOMES_DDL}
+${CORE_SAMPLES_DDL}
 `;
 
 // CREATE TABLE IF NOT EXISTS does nothing to a table that already exists, so
@@ -384,6 +400,7 @@ export function openDb(path) {
   try {
     db.exec(`DELETE FROM test_outcomes WHERE ts < ${Date.now() - 90 * 86400000}`);
   } catch { /* ignore on old schema — table may not exist yet */ }
+  db.prepare('DELETE FROM core_samples WHERE ts < ?').run(Date.now() - 90 * 86400000);
   // Swap level turned out to be an accumulator rather than a pressure signal,
   // so these are what the host tiles and alerts read now.
   addColumn(db, 'host_samples', 'mem_free_pct', 'INTEGER');

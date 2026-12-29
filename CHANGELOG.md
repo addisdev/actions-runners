@@ -10,6 +10,13 @@ version numbers (`v0.1.0`, `v0.1.1`, etc.).
 
 ### Added
 
+- **Would a budget of cores run more heavy jobs than a count?** With
+  `FLEET_CORE_SAMPLES=1` a host records once a minute how many cores it uses and
+  which jobs hold its slots. `dashboard/scripts/core-budget.mjs` works out the cores
+  each heavy job class uses and replays the slot log under a core budget (16 by
+  default) beside the count that was in force: jobs a day, hours waited, slot
+  length, and the classes that gain and lose. Off by default, and it only measures:
+  the hooks admit exactly as before. See `docs/admission-and-scaling.md`.
 - **A job GitHub gave up on can be re-run by the daemon.** A runner that stops in
   the second GitHub offers it a job loses the offer, and after two GitHub cancels
   the job without it having run. A runner can lose one without logging it, so the

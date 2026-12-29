@@ -4,6 +4,7 @@
 // back on its heartbeat, so no host needs an inbound port. See dashboard/agent.js.
 // fleetd.js puts these in its table of routes.
 import { bearerToken } from './auth.js';
+import { storeCoreSamples } from './core-samples.js';
 import { getMeta } from './db.js';
 import { hostDrainState } from './local.js';
 import { mergeHostSnapshots, STALE_HEARTBEAT_MS } from './placement.js';
@@ -169,11 +170,22 @@ export function hostRoutes(ctx) {
       }
     }
 
+    // Cores in use on that host, where its FLEET_CORE_SAMPLES is on.
+    let coreSamplesAccepted;
+    if (Array.isArray(body.coreSamples)) {
+      try {
+        coreSamplesAccepted = storeCoreSamples(db, hostId, body.coreSamples);
+      } catch (err) {
+        warn(`core samples from ${hostId}:`, err.message);
+      }
+    }
+
     return json(res, {
       ok: true,
       commands,
       ...(admissionAccepted != null ? { admissionAccepted } : {}),
       ...(testOutcomesAccepted != null ? { testOutcomesAccepted } : {}),
+      ...(coreSamplesAccepted != null ? { coreSamplesAccepted } : {}),
     });
   },
 

@@ -118,6 +118,7 @@ them up.
   after 90 days — this is the only long-term record)
 - **runner_state**: one row per runner, updated each fast loop
 - **host_samples**: 1-minute host vitals (load, memory, swap, disk)
+- **core_samples**: 1-minute cores in use and jobs holding a slot, per host (`FLEET_CORE_SAMPLES`)
 - **queue_events**: queue-cause transitions per queued run
 - **forecast_evals**, **autoscale_decisions**, **admission_log**: decision records
 - **hosts**, **host_heartbeats**, **host_commands**: federation
