@@ -28,7 +28,10 @@ commands:
                       to re-tune the admission lanes' heavy limit
   speed               the CI speed plan's measures (--days N, default 14; --until YYYY-MM-DD):
                       heavy slot-hours, hours waited and wait p90 (slot log, deduplicated),
-                      scheduled job-hours in the Eastern day, push job-hours, tag-push release runs
+                      scheduled job-hours in the Eastern day, push job-hours, tag-push release runs,
+                      and the share of pull request commits whose first CI run was green
+  hosts               each host's vitals by day (--history N days, default 7): free memory,
+                      swap-ins, swap used, disk free, busy runners
   sentinel            check the host out of band (SSH, GitHub, the other machine) —
                       what the app does when the dashboard does not answer
   brief               a markdown incident brief of the current state
@@ -470,6 +473,15 @@ case "speed":
     link.close()
     if opts.json { printRaw(raw); exit(0) }
     do { print(try SpeedTable.decode(raw).text()) } catch { fail("the dashboard's answer did not parse: \(error)", code: 3) }
+case "hosts":
+    if opts.fixture != nil { fail("hosts asks the live dashboard", code: 64) }
+    let days = opts.flags["history"].flatMap(Int.init) ?? 7
+    let (client, link) = await connect(opts)
+    let raw: Data
+    do { raw = try await client.get("/api/hosts/history", query: ["days": String(days)]) } catch { link.close(); fail(error) }
+    link.close()
+    if opts.json { printRaw(raw); exit(0) }
+    do { print(try HostHistory.decode(raw).text()) } catch { fail("the dashboard's answer did not parse: \(error)", code: 3) }
 case "brief":
     let src = await obtain(opts)
     print(IncidentBrief.markdown(verdict: src.verdict, glance: src.glance, route: src.route, connection: "cli"))

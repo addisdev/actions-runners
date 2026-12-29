@@ -66,6 +66,29 @@ public struct SpeedTable: Codable, Sendable, Equatable {
         public var byLabels: [ByLabels]
     }
 
+    /// Pull request commits whose first CI run ended green
+    /// (dashboard/lib/first-push.js has the definition).
+    public struct FirstPush: Codable, Sendable, Equatable {
+        public struct Repo: Codable, Sendable, Equatable {
+            public var repo: String
+            public var commits: Int
+            public var green: Int
+            public var red: Int
+            public var greenPct: Double?
+            public var replaced: Int
+        }
+        public var commits: Int
+        public var green: Int
+        public var red: Int
+        public var greenPct: Double?
+        public var replaced: Int
+        public var notTheCode: Int
+        public var unfinished: Int
+        public var noFirstResult: Int
+        public var failedThenCancelled: Int
+        public var byRepo: [Repo]
+    }
+
     public var days: Int
     public var since: Double
     public var until: Double
@@ -75,6 +98,7 @@ public struct SpeedTable: Codable, Sendable, Equatable {
     public var notes: [String]?
     public var lanePins: LanePins?
     public var runnerQueue: RunnerQueue?
+    public var firstPush: FirstPush?
 
     public static func decode(_ data: Data) throws -> SpeedTable {
         try JSONDecoder().decode(SpeedTable.self, from: data)
@@ -101,6 +125,15 @@ public struct SpeedTable: Codable, Sendable, Equatable {
             var line = mark + " " + padR(m.label, 50) + pad(num(m.value) + unit, 9) + pad(num(m.target) + unit, 9)
             if let d = m.detail { line += "  (\(d))" }
             out.append(line)
+        }
+        if let fp = firstPush, fp.commits > 0 {
+            out.append("first push green: \(num(fp.greenPct))% (\(fp.green) of \(fp.green + fp.red)); outside the share: \(fp.replaced) replaced before a result, \(fp.notTheCode) not the code, \(fp.unfinished) unfinished, \(fp.noFirstResult) no first result")
+            if fp.failedThenCancelled > 0 {
+                out.append("  \(fp.failedThenCancelled) commit(s) not counted red had a job fail in a run that was then cancelled")
+            }
+            for r in fp.byRepo {
+                out.append("  \(r.repo): \(num(r.greenPct))% (\(r.green) of \(r.green + r.red)), \(r.replaced) replaced, \(r.commits) commits")
+            }
         }
         for name in ["heavy", "light"] {
             guard let l = lanes[name] else { continue }

@@ -539,7 +539,11 @@ the same by host and by trigger) from `admission_events_dedup`,
 `jobHoursByTrigger`, `scheduled` (job-hours by Eastern start hour),
 `releaseTagRuns`, `runnerQueue` (self-hosted jobs' `queued_ms`, created to taken
 by a runner: `jobs`, `queueHours`, `runHours`, `p90Min`, and the six label sets
-that queued longest in `byLabels`), and `lanePins`: the weekly lane-pin check (`heavyShort`,
+that queued longest in `byLabels`), `firstPush` (pull request commits whose first
+CI run was green: `commits`, `green`, `red`, `greenPct`, and outside the share
+`replaced`, `notTheCode`, `unfinished`, `noFirstResult`; `failedThenCancelled`; the
+same for the five repositories with the most commits in `byRepo`; defined in
+`dashboard/lib/first-push.js`), and `lanePins`: the weekly lane-pin check (`heavyShort`,
 heavy jobs whose p90 run is under 90 s over 20 or more runs; `lightLong`, light
 jobs whose median is over 3 min), re-run at once with `refresh=1`.
 `cockpit speed` prints it. No GitHub call.
@@ -573,6 +577,16 @@ host takes no new runners (paused or off), `off` when it is switched off, and
 taking jobs. `impact` is what switching it off would do:
 `{ runners, active, busy: [runner names], stranded: [repos no other host serves] }`.
 The same object per host ID is `hostImpact` on `/api/state`.
+
+### `GET /api/hosts/history?days=7`
+
+Each host's vitals by calendar day (1–90 days, today included, in the
+coordinator's time zone): `{ "days", "since", "until", "hosts": [{ "id", "days":
+[{ "day", "samples", "memFreePctP10", "swapSamples", "swapinsPerSecP50",
+"swapinsPerSecP90", "swapUsedMbP50", "diskFreeGbP10", "busyAvg" }] }] }`. Agent
+hosts come from `host_heartbeats`, the coordinator from `host_samples`. A figure
+is null when no row of that day has it; `swapSamples` counts the rows with a
+swap-in rate. `cockpit hosts --history` prints it. No GitHub call.
 
 ### `GET /api/health`
 

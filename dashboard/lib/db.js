@@ -391,6 +391,14 @@ export const UPSERT_REPO = `
       workflows=COALESCE(excluded.workflows, repos.workflows),
       has_runner=excluded.has_runner, updated_at=excluded.updated_at`;
 
+// One heartbeat of one host: scalars only, the full report lives on the hosts row.
+// Every host adds a row every 30 seconds.
+export const INSERT_HEARTBEAT = `
+    INSERT INTO host_heartbeats (host_id, ts, load1, mem_free_pct, disk_free_gb,
+                                 runner_count, busy_count, swap_used_mb, swapins_per_sec, pressure)
+    VALUES (?,?,?,?,?,?,?,?,?,?)
+    ON CONFLICT(host_id, ts) DO NOTHING`;
+
 export function openDb(path) {
   mkdirSync(dirname(path), { recursive: true });
   const db = new DatabaseSync(path);
@@ -612,6 +620,12 @@ export function openDb(path) {
     );
     CREATE INDEX IF NOT EXISTS idx_host_heartbeats_ts ON host_heartbeats(host_id, ts DESC);
   `);
+  // Memory pressure over time, for every host: host_samples has these for the
+  // coordinator alone, so a host's swap history stopped the day it became an
+  // agent. NULL = stored before the column existed, or not sent by that agent.
+  addColumn(db, 'host_heartbeats', 'swap_used_mb', 'INTEGER');
+  addColumn(db, 'host_heartbeats', 'swapins_per_sec', 'REAL');
+  addColumn(db, 'host_heartbeats', 'pressure', 'TEXT');
 
   // The most recent full report from each host, kept on the hosts row rather than
   // in host_heartbeats.
