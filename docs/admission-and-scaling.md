@@ -358,6 +358,51 @@ the core count. Then set `FLEET_ADMIT_LANES=enforce`. Going back is
 `FLEET_ADMIT_LANES=off`; nothing restarts, because the hooks read `fleet.env`
 for every job.
 
+### Would a core budget admit more?
+
+The heavy lane counts jobs, and heavy jobs differ: a suite that runs its tests one
+at a time on one Simulator uses a few cores, a compile uses all of them. Two
+pieces answer whether a budget of cores would run more of them. Neither changes
+what the hook admits.
+
+**Samples.** With `FLEET_CORE_SAMPLES=1` the daemon (the agent, on an agent host)
+records once a minute how many cores the host used, averaged over the minute from
+the kernel's own counters, and which jobs hold a slot. The whole host is measured
+because a Simulator or a Gradle daemon is not a child of the runner that uses it.
+Rows go to `core_samples` on the coordinator and are kept for 90 days, about half
+a megabyte a day per host.
+
+**Replay.** On the coordinator:
+
+```bash
+node dashboard/scripts/core-budget.mjs --days 7 --budget 16
+node dashboard/scripts/core-budget.mjs --host mac-2 --order fifo --simulator-max 2
+```
+
+It fits cores per job class from the samples, then runs the recorded slot log
+through the lanes twice: with the heavy limit that was in force, and with heavy
+jobs admitted while their cores together stay within the budget. One heavy job may
+always run. The light, total and Simulator limits and the memory and disk holds in
+the log apply to both. It prints heavy jobs admitted a day, hours waited, slot
+length, the classes that gain and lose, and the same with a heavy line that never
+empties, which is what the lane can carry: with a recorded line, both rules admit
+every job sooner or later.
+
+It says `not enough data yet` (exit 3) under 3 days of samples, or when over 20%
+of heavy slot time is in classes seen for less than an hour.
+
+What it does not know:
+
+- When the running jobs want more cores than there are, it slows all of them
+  alike. Memory, disk and Simulator contention are not modeled, and no new memory
+  hold is guessed. Read "heavy jobs at once" against the host's memory.
+- A class marked `at least` ran mostly while the host was full, so its figure is a
+  lower bound and the budget looks better than it would be.
+- Two workflows of one repository that share a job id are one class, as in the hook.
+- The priority lane and the [timeout budget](#timeout-budget) are not replayed.
+  Compare the `recorded` and `count rule` columns first: where they differ much,
+  do not trust the change.
+
 ### Installing the hooks
 
 ```bash

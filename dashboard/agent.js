@@ -40,6 +40,7 @@ import { admissionSettings, admissionReport } from './lib/admit-gate.js';
 // Shared with buildRunners so a duplicate is numbered the same way on every host.
 import { instanceOf } from './lib/state.js';
 import { loadOffset, saveOffset, readPending, advance } from './lib/admission-ship.js';
+import { startCoreSampler, CORE_SAMPLE_BACKLOG } from './lib/core-samples.js';
 import { createShmSampler, lowFreeFromEnv } from './lib/shm.js';
 import { autonomyStep, AUTONOMY_DEFAULT_MS } from './lib/agent-autonomy.js';
 import { drainsToReassert, reassertArgs, markerStillHeld } from './lib/host-switch.js';
@@ -111,6 +112,8 @@ const CONFIG = {
   // Stop a drained runner that is running anyway (lib/host-switch.js). Local
   // markers enforced locally, so not gated on FLEET_AGENT_ALLOW_COMMANDS.
   holdDrains: process.env.FLEET_HOLD_DRAINS !== '0',
+  // Cores in use and slots held, once a minute (lib/core-samples.js).
+  coreSamples: process.env.FLEET_CORE_SAMPLES === '1',
   // Spelled exactly as headroom() reads them, because it merges this object over
   // CAPACITY_DEFAULTS and silently ignores anything it does not recognise. The
   // earlier names — maxRunners, maxLoadPerCore — were therefore dropped on the
@@ -675,6 +678,10 @@ async function postToCoordinator(path, payload) {
   throw lastError ?? new Error('no coordinator available');
 }
 
+// Samples the coordinator has not taken yet, oldest first. In memory: a restart
+// loses at most what an unreachable coordinator had not heard.
+let coreSamples = [];
+
 async function heartbeat() {
   let payload;
   try {
@@ -713,6 +720,8 @@ async function heartbeat() {
     outcomes = null;
   }
 
+  if (coreSamples.length) payload.coreSamples = [...coreSamples];
+
   try {
     const { res, base } = await postToCoordinator('/api/host/heartbeat', payload);
     lastHeartbeatOkAt = Date.now();
@@ -740,6 +749,10 @@ async function heartbeat() {
       } catch (err) {
         warn('test outcomes offset:', err.message);
       }
+    }
+    if (payload.coreSamples && body.coreSamplesAccepted > 0) {
+      const taken = new Set(payload.coreSamples.slice(0, body.coreSamplesAccepted));
+      coreSamples = coreSamples.filter((s) => !taken.has(s));
     }
     const commands = Array.isArray(body.commands) ? body.commands : [];
     if (!commands.length) return;
@@ -793,6 +806,15 @@ log(CONFIG.autonomyMs > 0
   : 'tiers autonomy disabled (FLEET_AGENT_AUTONOMY_S=0)');
 if (CONFIG.allowCommands && !CONFIG.allowRegister) {
   log('runner.register disabled — set FLEET_AGENT_ALLOW_REGISTER=1 to allow remote provisioning');
+}
+
+if (CONFIG.coreSamples) {
+  log('core samples: on (FLEET_CORE_SAMPLES)');
+  startCoreSampler({
+    root: CONFIG.root,
+    warn,
+    onSample: (s) => { coreSamples = [...coreSamples, s].slice(-CORE_SAMPLE_BACKLOG); },
+  });
 }
 
 await heartbeat();
