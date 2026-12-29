@@ -55,7 +55,21 @@ import Testing
         #expect(text.contains("  self-hosted,macOS,northwind: 290.5/70, 49.5 min over 352 jobs"))
     }
 
-    @Test func anOlderDaemonWithoutTheRunnerQueueStillDecodes() throws {
-        #expect(try SpeedTable.decode(Data(json.utf8)).runnerQueue == nil)
+    @Test func printsFirstPushGreenForTheFleetAndByRepo() throws {
+        let withFirstPush = """
+        {"days":14,"since":1764633600000,"until":1764979200000,"measures":[],"lanes":{},
+         "firstPush":{"commits":20,"green":9,"red":3,"greenPct":75,"replaced":5,"notTheCode":1,"unfinished":2,"noFirstResult":0,"failedThenCancelled":2,
+           "byRepo":[{"repo":"contoso/app","commits":12,"green":5,"red":3,"greenPct":62.5,"replaced":4,"notTheCode":0,"unfinished":0,"noFirstResult":0,"failedThenCancelled":2}]}}
+        """
+        let text = try SpeedTable.decode(Data(withFirstPush.utf8)).text()
+        #expect(text.contains("first push green: 75% (9 of 12); outside the share: 5 replaced before a result, 1 not the code, 2 unfinished, 0 no first result"))
+        #expect(text.contains("  2 commit(s) not counted red had a job fail in a run that was then cancelled"))
+        #expect(text.contains("  contoso/app: 62.5% (5 of 8), 4 replaced, 12 commits"))
+    }
+
+    @Test func anOlderDaemonWithoutTheNewerPartsStillDecodes() throws {
+        let t = try SpeedTable.decode(Data(json.utf8))
+        #expect(t.runnerQueue == nil)
+        #expect(t.firstPush == nil)
     }
 }

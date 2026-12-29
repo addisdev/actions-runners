@@ -20,6 +20,10 @@
 //     runners carry (Northwind's `northwind`, 12-02..06: 291 h queued for 70 h
 //     run) never shows there. A job behind `needs:` is created when its needs
 //     finish, so that wait is not in it.
+//   - First push green: the share of pull request commits whose first CI run
+//     ended green, defined in lib/first-push.js.
+
+import { firstPushGreen } from './first-push.js';
 
 export const TARGETS = {
   // per 14 days unless said otherwise
@@ -179,6 +183,9 @@ export function speedMeasures(db, { days = 14, until = Date.now() } = {}) {
     .filter((r) => TAG_RE.test(String(r.ref ?? '')));
   const tags = new Set(releaseRows.map((r) => `${r.repo}@${r.ref}`));
 
+  // ---- commits pushed to pull requests: was the first run green
+  const firstPush = firstPushGreen(db, { sinceIso, untilIso: endIso });
+
   const heavy = lanes.heavy ?? null;
   const scale = d / 14;
   const measures = [
@@ -192,6 +199,8 @@ export function speedMeasures(db, { days = 14, until = Date.now() } = {}) {
     // No target yet: the plan set none for it (audit A2, 12-07).
     { id: 'runnerQueueHours', label: 'Hours queued before a runner took the job', value: runnerQueue.queueHours, unit: 'h', target: null, detail: `${runnerQueue.runHours} h run, p90 ${runnerQueue.p90Min ?? '–'} min` },
     { id: 'releaseTagRuns', label: 'Release runs from a tag push', value: releaseRows.length, unit: 'runs', target: round1(TARGETS.releaseTagRuns * d / 30), detail: `${tags.size} tags` },
+    // No target: the owner watches where it goes.
+    { id: 'firstPushGreenPct', label: 'First push green (pull request commits)', value: firstPush.greenPct, unit: '%', target: null, detail: `${firstPush.green} of ${firstPush.green + firstPush.red} commits` },
   ];
   for (const m of measures) m.met = m.value == null || m.target == null ? null : m.value <= m.target;
 
@@ -211,10 +220,12 @@ export function speedMeasures(db, { days = 14, until = Date.now() } = {}) {
     },
     releaseTagRuns: { runs: releaseRows.length, tags: tags.size },
     runnerQueue,
+    firstPush,
     notes: [
       'Lane figures: slot log deduplicated (admission_events_dedup); waits include zero waits.',
       'Job-hours: GitHub job duration, admission wait inside "Set up runner" included.',
       'Runner queue: created to taken by a self-hosted runner (jobs.queued_ms), before any lane wait.',
+      'First push green: no workflow of the commit failed at its first attempt and at least one passed; host and account faults are not counted.',
       `Targets are the plan's, scaled to ${d} day(s) (release runs per 30 days).`,
     ],
   };

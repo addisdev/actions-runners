@@ -434,13 +434,21 @@ test('GET /api/load-by-busy returns rows, the window and the core count', async 
   assert.ok(body.cores > 0);
 });
 
+test('GET /api/hosts/history answers from the read thread, with the window it read', async () => {
+  const r = await fetch(url('/api/hosts/history?days=3'));
+  assert.equal(r.status, 200);
+  const d = await r.json();
+  assert.equal(d.days, 3);
+  assert.ok(Array.isArray(d.hosts));
+});
+
 test('GET /api/speed returns the plan measures for the window', async () => {
   const r = await fetch(url('/api/speed?days=7'));
   assert.equal(r.status, 200);
   const body = await r.json();
   assert.equal(body.days, 7);
   assert.deepEqual(body.measures.map((m) => m.id), ['heavySlotHours', 'heavyWaitHours', 'heavyWaitP90Min',
-    'scheduledDayJobHours', 'pushDefaultJobHours', 'runnerQueueHours', 'releaseTagRuns']);
+    'scheduledDayJobHours', 'pushDefaultJobHours', 'runnerQueueHours', 'releaseTagRuns', 'firstPushGreenPct']);
 });
 
 test('GET /api/queue-history validates run ids and returns bounded rows', async () => {
@@ -1373,6 +1381,7 @@ describe('every route, with no token', () => {
     ['POST', '/api/host/heartbeat', 401],
     ['POST', '/api/host/results', 401],
     ['GET', '/api/hosts', 200],
+    ['GET', '/api/hosts/history', 200],
     ['GET', '/api/simulate', 200],
     ['GET', '/api/forecast', 200],
     ['POST', '/api/pair/start', 401],

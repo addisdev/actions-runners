@@ -14,7 +14,7 @@ import os from 'node:os';
 import { randomUUID } from 'node:crypto';
 import { execFile } from 'node:child_process';
 
-import { openDb, setMeta, getMeta, UPSERT_JOB, UPSERT_REPO } from './lib/db.js';
+import { openDb, setMeta, getMeta, UPSERT_JOB, UPSERT_REPO, INSERT_HEARTBEAT } from './lib/db.js';
 import { reposToPrune, repoIsGone, workflowFilesFor } from './lib/workflow-cache.js';
 import { GitHub, mergeRunPages, isActiveRunStatus, newerRun } from './lib/github.js';
 import { stuckQueuedRunMs, takeStuckQueuedRuns } from './lib/stuck-runs.js';
@@ -1055,13 +1055,7 @@ const stmt = {
       hostname=excluded.hostname, platform=excluded.platform, fleet_root=excluded.fleet_root,
       last_seen=excluded.last_seen, agent_version=excluded.agent_version, reachable=1,
       labels=excluded.labels, last_payload=excluded.last_payload`),
-  // Scalars only. The full report lives on the hosts row; this is the time series,
-  // and it grows by one row per host every 30 seconds.
-  insertHeartbeat: db.prepare(`
-    INSERT INTO host_heartbeats (host_id, ts, load1, mem_free_pct, disk_free_gb,
-                                 runner_count, busy_count)
-    VALUES (?,?,?,?,?,?,?)
-    ON CONFLICT(host_id, ts) DO NOTHING`),
+  insertHeartbeat: db.prepare(INSERT_HEARTBEAT),
   // Only commands that have not been picked up. Without the status guard a host
   // that was slow to answer would receive the same command on every beat, which
   // for runner.duplicate means another runner each time.
@@ -3781,7 +3775,7 @@ const ROUTE_CONTEXT = {
   lintRepoFacts, stmt, hostState, log, ha, principalFor, authConfig, authorizeRequest,
   ACTIONS, alerts, runAction, refreshStandbySnapshot, fastTick, MAX_HOST_RUNNERS, gh,
   authorizeHost, num, LOCAL_HOST_ID, remoteHosts, syncHaHosts, claimLocalCommands,
-  recordScaleUpMeta,
+  recordScaleUpMeta, dbReadWorker,
   get snapshot() { return snapshot; },
   set lastAutoscale(value) { lastAutoscale = value; }, // a runner another host just added
 };

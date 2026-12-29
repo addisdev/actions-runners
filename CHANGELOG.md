@@ -10,6 +10,18 @@ version numbers (`v0.1.0`, `v0.1.1`, etc.).
 
 ### Added
 
+- **What share of pushes is green the first time.** `cockpit speed` and `/api/speed`
+  show how many of the commits pushed to pull requests had a green first CI run, for
+  the fleet and for the five repositories with the most commits, and how many were
+  replaced by a newer push before any result. The first attempt counts, also when a
+  re-run turned the run green, and a failure the host or the account caused is not
+  held against the commit. See `docs/cockpit/cli.md`.
+- **Every host's memory over time.** A heartbeat's swap in use, swap-ins per second
+  and memory pressure are now kept for each host; only the coordinator's were, so a
+  host's swap history ended the day it became an agent. `cockpit hosts --history
+  <days>` (`/api/hosts/history`) prints free memory, swap-ins, swap in use, free disk
+  and busy runners per host and day. Agents already send these values, so only the
+  coordinator needs the update. Rows from before it have no swap figures.
 - **Would a budget of cores run more heavy jobs than a count?** With
   `FLEET_CORE_SAMPLES=1` a host records once a minute how many cores it uses and
   which jobs hold its slots. `dashboard/scripts/core-budget.mjs` works out the cores

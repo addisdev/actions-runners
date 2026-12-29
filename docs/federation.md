@@ -162,6 +162,18 @@ An agent starting for the first time begins at the **end** of its log. To
 continue an existing history instead (a host that was the coordinator), seed the
 offset file before starting the agent; see below.
 
+## Vitals over time
+
+Each heartbeat adds one row to `host_heartbeats`: load, free memory, free disk,
+runners, busy runners, swap in use, swap-ins per second and memory pressure. The
+coordinator sends itself no heartbeat; its own vitals are in `host_samples`.
+`cockpit hosts --history 7` reads both, by host and day
+([CLI](cockpit/cli.md#cockpit-hosts)).
+
+The swap and pressure columns are filled from the first heartbeat after the
+coordinator is updated. The agent needs no update for them. A value an agent does
+not send is stored as NULL, and an older coordinator ignores what it does not know.
+
 ## Moving the coordinator to another Mac
 
 The coordinator is the one fleetd that polls GitHub and owns `fleet.db`. To hand

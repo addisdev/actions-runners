@@ -409,6 +409,58 @@ set the window; targets are scaled to it (release runs per 30 days). `--json`
 prints the daemon's answer. A job-hour is GitHub's job duration, which includes
 any wait inside "Set up runner".
 
+### First push green
+
+Of the commits pushed to pull requests in the window, the share whose first CI
+run ended green:
+
+```console
+first push green: 75% (9 of 12); outside the share: 5 replaced before a result, 1 not the code, 2 unfinished, 0 no first result
+  2 commit(s) not counted red had a job fail in a run that was then cancelled
+  owner/project-web: 62.5% (5 of 8), 4 replaced, 12 commits
+```
+
+A commit is one repository, pull request and head SHA. Each workflow counts by
+the first attempt of its first run that reached a result, so a re-run that turned
+green does not hide the failure. The commit is red when any workflow failed or
+timed out, green when none did and at least one passed. These are left out of the
+share and counted beside it:
+
+- **replaced before a result**: every run was cancelled or skipped, usually by a
+  newer push.
+- **not the code**: only runs the host or the account ended (a lost runner, a job
+  that timed out while held, a billing block).
+- **unfinished**: still running, with nothing red yet.
+- **no first result**: the first attempt is not on record, or neither passed nor
+  failed.
+
+A run cancelled after one of its jobs had failed counts as cancelled, not red. The
+second line says how many commits that is. The five repositories with the most
+commits are listed; `--json` has the same under `firstPush`.
+
+## `cockpit hosts`
+
+Each host's vitals by day (`/api/hosts/history`), from its heartbeats, and for the
+coordinator from its own per-minute samples: free memory (10th percentile),
+swap-ins per second (median and 90th percentile), swap in use (median), free disk
+(10th percentile) and busy runners (average).
+
+```console
+$ cockpit hosts --history 2
+Host vitals by day, last 2 day(s), today included
+mac-2
+  day         samples  free mem p10  swap-ins/s p50  p90  swap used p50  disk free p10  busy avg
+  2026-12-28     2880           31%               –    –              –        89.9 GB       2.4
+  2026-12-29     1200           25%             0.0 12.5        16.2 GB        92.6 GB       3.0
+```
+
+`--history N` (1 to 90, default 7) sets the days, today included, so ask for 4 to
+read three whole ones. A dash is a value the host did not record: an agent
+host's swap figures start when its coordinator was updated. Swap in use is what
+macOS has parked there, which stays long after the pressure has passed; free
+memory and swap-ins say whether the host is short now. `--json` prints the
+daemon's answer.
+
 ## `cockpit brief`
 
 A markdown incident brief of the current state: the verdict, its evidence and

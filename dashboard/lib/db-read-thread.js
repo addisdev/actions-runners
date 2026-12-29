@@ -5,6 +5,7 @@
 import { parentPort, workerData } from 'node:worker_threads';
 import { DatabaseSync } from 'node:sqlite';
 import { buildDurationBaselines } from './long-running.js';
+import { hostHistory } from './host-history.js';
 import { concurrencyByRepo, queueEffect } from './sizing.js';
 import { buildJobTable, writeJobTable } from './job-table.js';
 import { parseYaml } from './yaml.js';
@@ -23,6 +24,8 @@ const TASKS = {
   }),
   // The shadow forecast's score for one hour (fleetd scoreForecasts).
   forecastScore: (db, window) => scoreWindow(db, window),
+  // Each host's vitals by day (/api/hosts/history).
+  hostHistory: (db, opts) => hostHistory(db, opts),
   // Every job's admission answer, written for the job hooks to read
   // (lib/job-table.js). Writes here too, so the rows never cross threads.
   jobTable: (db, { path, shortJobS, now }) => {

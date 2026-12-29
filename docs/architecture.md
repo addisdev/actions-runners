@@ -117,11 +117,11 @@ them up.
 - **runs** and **jobs**: append-only; kept forever (GitHub discards run detail
   after 90 days — this is the only long-term record)
 - **runner_state**: one row per runner, updated each fast loop
-- **host_samples**: 1-minute host vitals (load, memory, swap, disk)
+- **host_samples**: 1-minute vitals of the coordinator's own host (load, memory, swap, disk)
 - **core_samples**: 1-minute cores in use and jobs holding a slot, per host (`FLEET_CORE_SAMPLES`)
 - **queue_events**: queue-cause transitions per queued run
 - **forecast_evals**, **autoscale_decisions**, **admission_log**: decision records
-- **hosts**, **host_heartbeats**, **host_commands**: federation
+- **hosts**, **host_heartbeats**, **host_commands**: federation; `host_heartbeats` is each agent host's load, memory, swap, disk and busy runners over time
 
 Schema is managed by forward-only migrations in `lib/db.js`. There is no
 downgrade path — back up `fleet.db` before upgrading.

@@ -11,11 +11,14 @@ import { mergeHostSnapshots, STALE_HEARTBEAT_MS } from './placement.js';
 import { json } from './respond.js';
 import { ingestShippedOutcomes } from './test-results.js';
 
+// What hostVitals (lib/local.js) says of memory pressure; anything else is not stored.
+const PRESSURE = new Set(['normal', 'warning', 'critical']);
+
 export function hostRoutes(ctx) {
   const {
     MAX_HOST_RUNNERS, CONFIG, warn, ha, db, gh, authorizeHost, admission, stmt, num,
     hostState, LOCAL_HOST_ID, remoteHosts, syncHaHosts, claimLocalCommands,
-    recordScaleUpMeta,
+    recordScaleUpMeta, dbReadWorker,
   } = ctx;
 
   return {
@@ -84,7 +87,10 @@ export function hostRoutes(ctx) {
         hostId, now,
         num(hostVitalsIn.load1), num(hostVitalsIn.memFreePct), num(hostVitalsIn.diskFreeGb),
         body.runners.length,
-        body.runners.filter((r) => r?.ghBusy || r?.workingLocally).length
+        body.runners.filter((r) => r?.ghBusy || r?.workingLocally).length,
+        Number.isFinite(hostVitalsIn.swapUsedMb) ? Math.round(hostVitalsIn.swapUsedMb) : null,
+        num(hostVitalsIn.swapinsPerSec),
+        PRESSURE.has(hostVitalsIn.memPressure) ? hostVitalsIn.memPressure : null
       );
       hostState.set(hostId, {
         id: hostId,
@@ -259,6 +265,17 @@ export function hostRoutes(ctx) {
       }
     }
     return json(res, { ok: true, recorded });
+  },
+
+  // Every host's vitals by day (lib/host-history.js): `cockpit hosts --history N`.
+  // On the read thread: 90 days of heartbeats is 260,000 rows a host.
+  '/api/hosts/history': async ({ res, url }) => {
+    try {
+      return json(res, await dbReadWorker.run('hostHistory', { days: Number(url.searchParams.get('days') ?? 7) }));
+    } catch (err) {
+      warn('hosts history api:', err.message);
+      return json(res, { error: err.message }, 500);
+    }
   },
 
   '/api/hosts': async ({ res }) => {
