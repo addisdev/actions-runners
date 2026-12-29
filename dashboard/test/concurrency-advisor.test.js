@@ -146,17 +146,18 @@ describe('uncertain input produces a note, never a confident patch', () => {
   });
 
   test('a partially readable file reports low confidence', () => {
-    const withAnchor = `
+    const withMergeKey = `
 name: CI
 on: [push]
 jobs:
-  base: &base
+  base:
+    <<: *defaults
     runs-on: [self-hosted, macos, arm64]
     timeout-minutes: 10
     steps:
       - run: echo base
 `;
-    const found = advise([file(withAnchor)]);
+    const found = advise([file(withMergeKey)]);
     const note = found.find((f) => f.rule === 'parse-partial');
     assert.ok(note, `got ${rules(found)}`);
     assert.equal(note.confidence, 'low');
