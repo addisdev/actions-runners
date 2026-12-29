@@ -1323,3 +1323,91 @@ test('POST /api/github-event takes signed events once, and a fresh beat turns ev
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+// Every route's answer to a caller with no token, so that moving a route's code
+// can neither lose it nor open it. Written against the daemon before the route
+// table (2026-12-28). A new route gets a line here.
+describe('every route, with no token', () => {
+  let d;
+  before(async () => { d = await startDaemon(); });
+  after(() => d?.kill());
+
+  const ANSWERS = [
+    ['GET', '/', 200],
+    ['GET', '/nothing-here', 404],
+    ['GET', '/artifacts', 200],
+    ['GET', '/api/v1/status', 200],
+    ['POST', '/mcp', 400],
+    ['GET', '/api/access', 200],
+    ['GET', '/api/state', 200],
+    ['GET', '/metrics', 200],
+    ['GET', '/api/glance', 200],
+    ['GET', '/api/posture', 200],
+    ['GET', '/api/sweeps/closed-prs', 200],
+    ['GET', '/api/timeline', 200],
+    ['GET', '/api/stream', 200],
+    ['GET', '/api/runner', 404],
+    ['GET', '/api/runner/bundle', 401],
+    ['GET', '/api/history', 200],
+    ['GET', '/api/queue-history', 200],
+    ['GET', '/api/analytics', 200],
+    ['GET', '/api/billing', 200],
+    ['GET', '/api/billing-guard', 200],
+    ['GET', '/api/autoscale', 200],
+    ['GET', '/api/admission', 200],
+    ['GET', '/api/job-class', 400],
+    ['GET', '/api/load-by-busy', 200],
+    ['GET', '/api/nightly', 200],
+    ['GET', '/api/speed', 200],
+    ['POST', '/api/github-event', 404],
+    ['GET', '/api/run-status', 400],
+    ['GET', '/api/job-priority', 400],
+    ['GET', '/api/repo', 400],
+    ['GET', '/api/actions', 200],
+    ['GET', '/api/settings', 200],
+    ['POST', '/api/settings', 401],
+    ['POST', '/api/action', 401],
+    ['GET', '/api/lint', 200],
+    ['GET', '/api/concurrency', 200],
+    ['GET', '/api/queue-causes', 200],
+    ['POST', '/api/host/heartbeat', 401],
+    ['POST', '/api/host/results', 401],
+    ['GET', '/api/hosts', 200],
+    ['GET', '/api/simulate', 200],
+    ['GET', '/api/forecast', 200],
+    ['POST', '/api/pair/start', 401],
+    ['POST', '/api/pair', 403],
+    ['GET', '/api/devices', 401],
+    ['POST', '/api/devices/revoke', 401],
+    ['GET', '/api/alerts', 200],
+    ['POST', '/api/alerts/dismiss', 409],
+    ['POST', '/api/alerts/restore', 409],
+    ['GET', '/api/health', 200],
+    ['GET', '/api/leader', 200],
+    // The method is part of these: any other one is a file that is not there.
+    ['GET', '/api/github-event', 404],
+    ['PUT', '/api/settings', 404],
+    ['GET', '/api/action', 404],
+    ['GET', '/api/host/heartbeat', 404],
+    ['GET', '/api/host/results', 404],
+    ['GET', '/api/pair/start', 404],
+    ['GET', '/api/pair', 404],
+    ['POST', '/api/devices', 404],
+    ['GET', '/api/devices/revoke', 404],
+    ['GET', '/api/alerts/dismiss', 404],
+    ['GET', '/api/alerts/restore', 404],
+  ];
+
+  test('each answers as it always has', async () => {
+    const got = [];
+    for (const [method, path] of ANSWERS) {
+      const stop = new AbortController();
+      const r = await fetch(`http://127.0.0.1:${d.port}${path}`, {
+        method, signal: stop.signal, ...(method === 'GET' ? {} : { body: '{}' }),
+      });
+      got.push([method, path, r.status]);
+      stop.abort(); // the stream never ends by itself
+    }
+    assert.deepEqual(got, ANSWERS);
+  });
+});
