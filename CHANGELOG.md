@@ -62,6 +62,14 @@ version numbers (`v0.1.0`, `v0.1.1`, etc.).
 
 ### Fixed
 
+- **A job after an anchored list of steps has its timeout again.** The kit's
+  `android-ci.yml` names its steps once (`steps: &android_ci_steps`) and its
+  second job uses them (`steps: *android_ci_steps`). The workflow parser stopped
+  at the name, so `instrumentation` had no timeout in the eight repos that call
+  the file, and a hold on it had no budget: on ultra 2026-12-28 one was
+  held 59 of its 60 minutes and cancelled a minute after it started (run
+  52401513034). `lib/yaml.js` now reads an anchor or an alias that is a key's
+  whole value; any other use is still a warning.
 - **A queued job is no longer dropped until GitHub gives it up.** A runner stopped
   at the end of its job often drops the next one, which GitHub has already sent.
   After two or three drops GitHub ended the job as cancelled without it ever having

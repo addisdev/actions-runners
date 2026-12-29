@@ -4,7 +4,9 @@
 // the daemon, but the real reason it is safe to do is that the input is narrow:
 // measured across all 22 workflow files in these repos, they use block maps,
 // block sequences, flow sequences, plain and quoted scalars, and block scalars.
-// No anchors, no aliases, no merge keys, no multi-document files, no tabs.
+// No merge keys, no multi-document files, no tabs. The kit's android-ci.yml has
+// one anchor, `steps: &name`, and one alias, `steps: *name`: both are read when
+// they are a key's whole value, and any other use is a warning.
 //
 // The one construct that MUST be handled correctly is the block scalar. There
 // are 79 of them, nearly all `run: |` shell scripts, and their contents are
@@ -17,7 +19,6 @@
 // "I could not read this file" instead of inventing an answer about it.
 
 const UNSUPPORTED = [
-  [/^\s*\w[\w.-]*\s*:\s*[&*]\S/, 'anchors or aliases'],
   [/^\s*<<\s*:/, 'merge keys'],
   [/^\?\s/, 'explicit complex keys'],
 ];
@@ -178,6 +179,7 @@ function parseYamlText(text) {
   }
 
   let pos = 0;
+  const anchors = new Map();
 
   function parseBlock(minIndent) {
     if (pos >= lines.length) return null;
@@ -205,7 +207,7 @@ function parseYamlText(text) {
       const kv = rest.match(/^([\w.$"'-][^:]*?)\s*:\s*(.*)$/);
       if (kv) {
         const map = {};
-        applyKv(map, unquote(kv[1]), kv[2], l.indent + 2);
+        applyKv(map, unquote(kv[1]), kv[2], l.indent + 2, l.line);
         const nested = parseMapInto(map, l.indent + 2);
         out.push(nested);
       } else {
@@ -231,17 +233,24 @@ function parseYamlText(text) {
       const kv = l.text.match(/^([\w.$"'-][^:]*?)\s*:\s*(.*)$/);
       if (!kv) { pos++; continue; }
       pos++;
-      applyKv(map, unquote(kv[1]), kv[2], indent);
+      applyKv(map, unquote(kv[1]), kv[2], indent, l.line);
     }
     return map;
   }
 
-  function applyKv(map, key, rawValue, indent) {
+  function applyKv(map, key, rawValue, indent, line) {
     const value = rawValue.trim();
-    if (value === '') {
+    const anchor = value.match(/^&([\w-]+)$/)?.[1];
+    if (value === '' || anchor) {
       const child = pos < lines.length && lines[pos].indent > indent ? parseBlock(indent + 1) : null;
       map[key] = child ?? null;
+      if (anchor) anchors.set(anchor, map[key]);
       return;
+    }
+    if (/^[&*]\S/.test(value)) {
+      const name = value.match(/^\*([\w-]+)$/)?.[1];
+      if (anchors.has(name)) { map[key] = anchors.get(name); return; }
+      warnings.push(`line ${line}: this anchor or alias is not supported by this parser`);
     }
     const flow = parseFlow(value);
     map[key] = flow ?? scalar(value);

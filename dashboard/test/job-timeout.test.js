@@ -166,3 +166,50 @@ describe('the workflow a job ran under', () => {
     assert.equal(workflowPathOf(null), null);
   });
 });
+
+// The kit's android-ci.yml, cut down: `build` names its steps and
+// `instrumentation` uses them again. Until 2026-12-28 the parser stopped at the
+// name, so the second job had no timeout here, and was held 59 min of its 60.
+describe('a job after an anchored list of steps', () => {
+  const KIT = `on:
+  workflow_call:
+jobs:
+  build:
+    timeout-minutes: 100
+    steps: &android_ci_steps
+      - uses: actions/checkout@v7
+      - name: Test
+        run: |
+          ./gradlew test
+  instrumentation:
+    timeout-minutes: 60
+    env:
+      EMU: '1'
+    steps: *android_ci_steps
+  after:
+    timeout-minutes: 7
+`;
+
+  test('it and every job after it have their timeouts', () => {
+    const jobs = jobTimeouts([
+      file('o/kit', '.github/workflows/android-ci.yml', KIT),
+      file('o/app', '.github/workflows/ci.yml', 'jobs:\n  devices:\n    uses: o/kit/.github/workflows/android-ci.yml@v1\n'),
+    ], parseYaml).get('o/app');
+    assert.deepEqual(Object.fromEntries(jobs), { build: 6000, instrumentation: 3600, after: 420 });
+  });
+
+  test('the second job has the first one\'s steps, and the file is read whole', () => {
+    const { doc, partial } = parseYaml(KIT);
+    assert.equal(partial, false);
+    assert.equal(doc.jobs.build.steps.length, 2);
+    assert.deepEqual(doc.jobs.instrumentation.steps, doc.jobs.build.steps);
+  });
+
+  test('an anchor on a value, or an alias to nothing, is still a warning', () => {
+    for (const text of ['env: &base value\n', 'env: *base\n']) {
+      const { partial, warnings } = parseYaml(text);
+      assert.equal(partial, true, text);
+      assert.match(warnings[0], /line 1: .*anchor or alias/);
+    }
+  });
+});
