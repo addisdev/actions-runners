@@ -84,7 +84,12 @@ let W = 0,
   hover = null,
   intro = still ? 0 : 2.2,
   hero = null,
-  P = { L: 43, Z: 45, dl: 13.5, dr: 8, nx: -18.6 },
+  P = { L: 43, Z: 45, dl: 13.5, dr: 10.4, nx: -18.6, re: 9, rf: 7 },
+  fans = new Map(),
+  day = [],
+  per = 10,
+  col = null,
+  ptr = null,
   feed = [],
   feedNew = false;
 function size() {
@@ -95,7 +100,7 @@ function size() {
   top2.height = H * r;
   g.setTransform(r, 0, 0, r, 0, 0);
   if (G) {
-    G.resize(W, H, pool.querySelector('header').offsetHeight - (W < 640 ? 22 : 26), W < 640 ? 158 : W < 1100 ? 118 : 78);
+    G.resize(W, H, pool.querySelector('header').offsetHeight - (W < 640 ? 22 : 46), W < 640 ? 110 : 52);
     P = G.P;
   }
 }
@@ -116,6 +121,7 @@ function slot(L, j) {
 }
 function snap() {
   views.clear();
+  fans.clear();
   for (const L of lanes) L.slots = [];
   tick(0, true);
   for (const L of lanes) L.hh = L.want;
@@ -292,12 +298,15 @@ function tick(dt, jump) {
       views.delete(j);
       L.flash = 1;
       L.fr = j.r;
+      L.when = A;
+      if (j.kind === 3 && j.r === 's') G?.wave();
       if (G) G.splash(P.L - 0.7, v.z, j.r === 'f' ? 0.9 : 0.5);
       feed.unshift(j);
       feed.length = Math.min(feed.length, 30);
       feedNew = true;
     }
   }
+  seat(dt, jump);
   let r = 0,
     h = 0,
     q = 0;
@@ -307,6 +316,92 @@ function tick(dt, jump) {
     q += L.q.length;
   }
   st = { r, h, q, lw, dn, fl };
+}
+/* ---------- the seats ---------- */
+// Behind the finish each lane has its own section, and the people in it are its last
+// finishers, newest in the front row, still wearing the cap they swam in. Passed sits
+// up, failed has its head in its hands. They get up when a teammate touches the wall.
+let turn = 0;
+function seat(dt, jump) {
+  if (!G) return;
+  turn++;
+  const k = jump || still ? 1 : 1 - Math.exp(-dt * 3.2),
+    km = jump || still ? 1 : 1 - Math.exp(-dt * 7);
+  for (const L of lanes) {
+    const wide = Math.max(1, Math.floor((L.h - 0.35) / 0.6)),
+      mid = L.z + L.h / 2,
+      since = A - (L.when ?? -99);
+    const close = L.slots.some((j) => j && j.e != null && j.e > T && j.e - T < 0.2 * speed);
+    for (let i = 0; i < Math.min(L.done.length, wide * P.re); i++) {
+      const j = L.done[i],
+        row = Math.floor(i / wide),
+        [x, y] = G.endRow(row),
+        z = mid + ((i % wide) - (wide - 1) / 2) * 0.6 + (((j.id % 7) - 3) / 3) * 0.05;
+      let f = fans.get(j);
+      if (!f) {
+        const fresh = !jump && T - j.e < Math.max(90, speed);
+        f = { j, x: fresh ? P.L + 0.4 : x, y: fresh ? 0.35 : y, z: fresh ? mid : z, a: jump ? 1 : 0, up: 0, dn: 0, lum: 1 };
+        fans.set(j, f);
+      }
+      f.turn = turn;
+      f.x = mix(f.x, x, k);
+      f.y = mix(f.y, y, k);
+      f.z = mix(f.z, z, k);
+      f.a = mix(f.a, 1, km);
+      const own = (j.id % 13) / 13,
+        t = since - 0.15 - row * 0.09 - own * 0.35,
+        cheer = L.fr === 's' && t > 0 && t < 2.6 ? 1 : 0,
+        sad = L.fr === 'f' && t > 0 && t < 4 ? 0.75 : 0,
+        bad = j.r === 'f',
+        lit = hover?.j === j || (open === j && !hover);
+      f.up = mix(f.up, lit ? 1 : bad ? 0 : Math.max(cheer, close && own < 0.5 ? 0.8 : 0), km);
+      f.dn = mix(f.dn, lit ? 0 : bad ? 0.95 : sad, km);
+      f.lum = mix(f.lum, (j.on ? mix(1.1, 0.5, clamp((T - j.e) / 21600, 0, 1)) : 0.14) + (lit ? 1.7 : 0), km);
+      f.big = mix(f.big ?? 1, lit ? 1.28 : 1, km);
+    }
+  }
+  for (const [j, f] of fans) if (f.turn !== turn) fans.delete(j);
+}
+// The long stand is the half day: each column of seats is a few minutes, the oldest
+// on the left, and one person stands for `per` finished jobs. Rounding is carried
+// along the row, so the red shirts add up to the real share of failures.
+let dayKey = '';
+function fill() {
+  if (!G) return;
+  const n = G.cols(),
+    w = KEEP / n,
+    first = Math.ceil(START / w),
+    key = [Math.floor(T / (live ? 5 : w / 12)), n, J.length, pick, kind, word, P.L].join();
+  if (key === dayKey) return;
+  dayKey = key;
+  const c = Array.from({ length: n }, (_, i) => ({ id: first + i, from: (first + i) * w, to: (first + i + 1) * w, all: 0, s: 0, f: 0, c: 0, who: [], lum: 0.8 }));
+  for (const j of J)
+    if (j.e != null && j.s != null) {
+      const o = c[Math.floor(j.e / w) - first];
+      if (!o) continue;
+      o.all++;
+      if (j.e <= T && hit(j)) o[j.r || 'c']++;
+    }
+  // the scale is the whole half day's, so a replay or a filter does not change it
+  const full = c.map((o) => o.all).sort((a, b) => a - b);
+  per = Math.max(1, Math.ceil(full[Math.floor(n * 0.8)] / P.rf));
+  const left = { s: 0, f: 0, c: 0 };
+  for (const o of c) {
+    o.x = -P.dl + ((o.from + w / 2 - START) / KEEP) * (P.L + P.dl + P.dr);
+    for (const r of ['f', 'c', 's']) {
+      left[r] += o[r] / per;
+      while (left[r] >= 0.5) {
+        o.who.push(r);
+        left[r]--;
+      }
+    }
+    // not all the red ones in the front row
+    for (let i = o.who.length - 1; i > 0; i--) {
+      const k = (o.id * 7 + i * 5) % (i + 1);
+      [o.who[i], o.who[k]] = [o.who[k], o.who[i]];
+    }
+  }
+  day = c;
 }
 let fz = 0;
 function board(ms) {
@@ -386,7 +481,7 @@ const seenOn = (v) => {
   return p[2] > 0 && p[0] > 30 && p[0] < W - 30 && p[1] > 110 && p[1] < H - 90;
 };
 function star() {
-  // the one swimmer the light and the words are about
+  // the one swimmer the camera rides with and the words are about
   let b = null,
     m = -1e9;
   for (const v of views.values())
@@ -447,11 +542,12 @@ function direct(ms) {
       heroAt = ms;
     }
   }
-  for (const v of views.values()) v.hot = v === (hover || hero);
+  // The light comes in for the one being pointed at, or the one whose card is open.
+  const lit = hover || o || (open && fans.get(open)) || null;
+  for (const v of views.values()) v.hot = v === lit;
   if (!G) return;
-  const h = hover || hero;
-  if (h) G.spot(h.x + (h.k >= 3 ? -0.25 * h.sc : 0), h.z, h.k >= 3 ? 1.75 * h.sc : 1, cam === 'start' ? 0 : 1);
-  else G.spot(0, 0, 1, 0);
+  if (lit) G.spot(lit.x + (lit.k >= 3 ? -0.25 * lit.sc : 0), lit.z, lit.k >= 3 ? 1.75 * lit.sc : 0.9, 1);
+  else G.spot(null);
   if (rides()) G.hero(hero);
 }
 function paint() {
@@ -466,6 +562,23 @@ function paint() {
   g.textBaseline = 'middle';
   g.lineJoin = 'round';
   if (!near3()) {
+    // the hours, over the long stand
+    const [hz, hy] = G.farRow(P.rf - 1),
+      d = new Date(T0 + START * 1000),
+      len = P.L + P.dl + P.dr,
+      ends = G.project(-P.dl, hy, hz)[0] - G.project(P.L + P.dr, hy, hz)[0];
+    d.setMinutes(0, 0, 0);
+    g.font = '500 14px "Sofia Sans",system-ui,sans-serif';
+    g.textAlign = 'center';
+    g.fillStyle = '#b9cad0';
+    for (let i = 0; i < 13; i++) {
+      d.setHours(d.getHours() + 1);
+      const s = (d - T0) / 1000,
+        f = (s - START) / (END - START);
+      if (!G.settled() || f > 0.97 || f < 0.03 || d.getHours() % (ends > -520 ? 3 : 2)) continue;
+      const p = G.project(f * len - P.dl, hy + 1, hz - 1);
+      g.fillText(d.toLocaleTimeString([], { hour: 'numeric' }), p[0], p[1] - 7);
+    }
     g.font = '600 21px "Sofia Sans Extra Condensed","Arial Narrow",sans-serif';
     g.textAlign = 'right';
     for (const L of lanes)
@@ -531,7 +644,7 @@ let capHtml = '';
 function caption() {
   const c = $('cap'),
     v = hero,
-    on = v && !hover && !open && intro <= 0 && cam !== 'start';
+    on = v && !hover && !open && intro <= 0 && (rides() || cam === 'finish');
   c.style.opacity = on ? 1 : 0;
   c.disabled = !on;
   if (!v) return;
@@ -567,12 +680,69 @@ function near(x, y) {
     const p = G.project(v.x, v.k < 3 ? v.y + v.sc * 0.8 : 0.2, v.z);
     if (p[2] < 0) continue;
     const q = Math.hypot((p[0] - x) * (v.k >= 3 ? 0.5 : 1), p[1] - y);
-    if (q < d) {
+    if (q < d * (v === hover ? 1.7 : 1)) {
       d = q;
       b = v;
     }
   }
+  if (cam === 'under') return b;
+  if (b && d < 9) return b;
+  for (const f of fans.values()) {
+    const p = G.project(f.x, f.y + 0.75, f.z),
+      q = Math.hypot(p[0] - x, p[1] - y);
+    if (p[2] > 0 && q < d * (f === hover ? 1.7 : 1)) {
+      d = q;
+      b = f;
+    }
+  }
   return b;
+}
+function column(x, y) {
+  // the few minutes of the long stand under the pointer
+  if (!G || cam === 'under' || !day.length) return null;
+  const [z0, y0] = G.farRow(0),
+    [z1, y1] = G.farRow(P.rf - 1);
+  let b = null,
+    d = 14;
+  for (const o of day) {
+    const lo = G.project(o.x, y0, z0),
+      hi = G.project(o.x, y1 + 0.9, z1);
+    if (lo[2] < 0 || hi[2] < 0 || y > lo[1] + 3 || y < hi[1] - 3) continue;
+    const q = Math.abs(mix(lo[0], hi[0], (lo[1] - y) / Math.max(1, lo[1] - hi[1])) - x);
+    if (q < d) {
+      d = q;
+      b = o;
+    }
+  }
+  return b;
+}
+const clockAt = (s) => new Date(T0 + s * 1000).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+let tipHtml = '',
+  asked = 0;
+function point() {
+  const p = $('tip');
+  hover = ptr && !down ? near(ptr.x, ptr.y) : null;
+  const c = ptr && !down && !hover ? column(ptr.x, ptr.y) : null;
+  col = c && c.from < T ? c : null;
+  pool.style.cursor = hover || col ? 'pointer' : '';
+  if (!hover && !col) {
+    p.style.opacity = 0;
+    return;
+  }
+  let h;
+  if (hover) {
+    const j = hover.j,
+      a = at(j, T),
+      c = a === 2 ? '--hold' : !a && j.r === 'f' ? '--fail' : a === 3 || j.r === 's' ? '--run' : '--dim';
+    h = `<b>${esc(about(j))}</b><span><i style="--k:${KIND[j.kind][1]}"></i>${esc(who(j))}, ${esc(j.say)}${j.pr ? ' #' + j.pr : ''}</span><em style="color:var(${c})">${say(j)}${a ? '' : `, ${dur(T - j.e)} ago`}</em>${a === 3 ? `<u><s style="width:${(prog(j, T) * 100).toFixed(1)}%"></s></u>` : ''}`;
+  } else {
+    const n = col.s + col.f + col.c;
+    h = `<b>${clockAt(col.from)} to ${clockAt(Math.min(col.to, T))}</b><span>${n || 'No'} ${n === 1 ? 'job' : 'jobs'} finished${pick ? ` in ${esc(pick)}` : ''}</span>${col.f ? `<em style="color:var(--fail)">${col.f} failed</em>` : ''}<span class="how">One person is ${per === 1 ? 'one job' : `${per} jobs`}. Click to replay from here.</span>`;
+  }
+  if (h !== tipHtml) p.innerHTML = tipHtml = h;
+  p.style.opacity = 1;
+  p.style.left = clamp(ptr.x + 18, 4, W - p.offsetWidth - 4) + 'px';
+  p.style.top = clamp(ptr.y + 18, 4, H - p.offsetHeight - 4) + 'px';
 }
 let down = null,
   moved = false,
@@ -613,29 +783,30 @@ pool.addEventListener('pointermove', (e) => {
     G.splat(w.x, w.z, 0.45, clamp(d * 0.16, 0.01, 0.2), 0.02);
     last3 = w;
   }
-  hover = near(x, y);
-  const p = $('tip');
-  pool.style.cursor = hover ? 'pointer' : '';
-  if (!hover) {
-    p.style.opacity = 0;
-    return;
-  }
-  const j = hover.j;
-  p.innerHTML = `<b>${esc(about(j))}</b><span>${esc(who(j))}, ${esc(j.say)}${j.pr ? ' #' + j.pr : ''}<br>${say(j)}</span>`;
-  p.style.opacity = 1;
-  p.style.left = clamp(x + 16, 4, W - p.offsetWidth - 4) + 'px';
-  p.style.top = clamp(y + 16, 4, H - p.offsetHeight - 4) + 'px';
+  ptr = e.target.closest('button,a') ? null : { x, y };
+  if (!still) point();
+  else if (!asked) asked = requestAnimationFrame(() => {
+    asked = 0;
+    point();
+    frame0();
+  });
 });
 pool.addEventListener('pointerleave', () => {
-  hover = last3 = null;
-  $('tip').style.opacity = 0;
+  ptr = last3 = null;
+  point();
+  if (still) frame0();
 });
 pool.addEventListener('click', (e) => {
   if (e.target.closest('button') || moved || !G) return;
   const r = pool.getBoundingClientRect(),
     x = e.clientX - r.left,
     y = e.clientY - r.top,
-    v = near(x, y);
+    v = near(x, y),
+    c = !v && column(x, y);
+  if (c && c.from < T) {
+    go(c.from, true);
+    return;
+  }
   if (v) {
     $('tip').style.opacity = 0;
     show(v.j);
@@ -903,8 +1074,9 @@ let pv = 0,
   tt = 0,
   lt = 0,
   mt = 0,
+  ht = 0,
   cur = 0;
-const model = () => ({ lanes, views: views.values() });
+const model = () => ({ lanes, views: views.values(), fans: fans.values(), day, col: col?.x });
 function step(ms) {
   const away = ms - pv > 4000 && pv,
     dt = Math.min(0.05, (ms - pv) / 1000 || 0.016);
@@ -937,7 +1109,12 @@ function step(ms) {
         $('names').style.opacity = 1;
       }
     }
+    if (ptr && ms - ht > 90) {
+      ht = ms;
+      point();
+    }
     direct(ms);
+    fill();
     board(ms);
     G.frame(t, dt, model(), A, rate, cur);
   }
@@ -966,6 +1143,7 @@ function frame0() {
   tick(0, true);
   if (G) {
     direct(0);
+    fill();
     feedNew = true;
     fz = -1e9;
     board(0);
@@ -1050,6 +1228,7 @@ function merge(p) {
       }
     }
   for (const j of J) learn(j);
+  J.sort((a, b) => (b.e ?? Infinity) - (a.e ?? Infinity) || b.id - a.id); // the seats are filled newest first
 }
 function prune() {
   const old = (j) => j.e != null && j.e < START - 60 && j !== open;

@@ -276,6 +276,95 @@ const FOLK_F = (hold) =>
   vec3 g=vec3(dot(c,vec3(.33)));vec3 col=mix(b*mix(.55,1.,clamp(g.x,0.,1.))*${hold ? '.95' : '.8'}*min(1.,g.x*3.),c*1.25,k)*a;
   col+=${hold ? 'vec3(.42,.48,1.15)*(.20*k*g.x+pow(1.-nv,2.6)*.75*min(1.,g.x*2.))' : 'vec3(.16,.42,.46)*pow(1.-nv,3.)*.8*min(1.,g.x*3.)'};gl_FragColor=safe(col);}`;
 
+/* ---------- the crowd ---------- */
+// One low body in three poses with the same corners, so the shader can blend from
+// sitting to cheering to head in hands. `k` is what a corner belongs to: 0 skin,
+// 1 shirt, 2 cap, 3 trousers. `wv` is how far it sways when the arms are up.
+const POSE = {
+  sit: { hip: [0, 0.48], neck: [0.04, 1.02], head: [0.07, 1.19], knee: [0.42, 0.52], foot: [0.4, 0.06], el: [0.12, 0.7, 0.25], ha: [0.36, 0.58, 0.13] },
+  up: { hip: [0.16, 0.88], neck: [0.18, 1.42], head: [0.2, 1.6], knee: [0.22, 0.46], foot: [0.26, 0.06], el: [0.22, 1.62, 0.33], ha: [0.25, 1.95, 0.27] },
+  down: { hip: [0, 0.48], neck: [0.31, 0.9], head: [0.46, 0.95], knee: [0.42, 0.52], foot: [0.4, 0.06], el: [0.44, 0.62, 0.2], ha: [0.5, 0.92, 0.12] },
+};
+function sitter(q) {
+  const out = [],
+    v3 = ([x, y, z = 0], s = 1, dz = 0) => V(x, y, z * s + dz * s),
+    add = (g, k, wv = 0) => {
+      g.deleteAttribute('uv');
+      const n = g.attributes.position.count,
+        a = new Float32Array(n * 2);
+      for (let i = 0; i < n; i++) a.set([k, wv], i * 2);
+      g.setAttribute('kw', new THREE.BufferAttribute(a, 2));
+      out.push(g);
+    },
+    stick = (a, b, r, k, wv) =>
+      add(
+        tube([0, 0.08, 0.92, 1], 5, (x, t) => {
+          const e = x === 0 || x === 1 ? 0.25 : 0.5 * mix(1, 0.72, x);
+          return [x, Math.cos(t) * e, Math.sin(t) * e];
+        }).applyMatrix4(bone(a, b, r)),
+        k,
+        wv,
+      );
+  const h = v3(q.hip),
+    n = v3(q.neck);
+  add(
+    tube([0, 0.1, 0.45, 0.82, 1], 8, (x, t) => {
+      const w = [0.1, 0.155, 0.15, 0.2, 0.06][[0, 0.1, 0.45, 0.82, 1].indexOf(x)];
+      return [x, Math.cos(t) * w * 0.62, Math.sin(t) * w];
+    }).applyMatrix4(
+      new THREE.Matrix4().compose(
+        h,
+        new THREE.Quaternion().setFromUnitVectors(_x, n.clone().sub(h).normalize()),
+        V(n.distanceTo(h), 1, 1),
+      ),
+    ),
+    1,
+  );
+  const hd = v3(q.head);
+  add(new THREE.SphereGeometry(0.115, 8, 6).scale(1.08, 1.12, 0.92).translate(hd.x, hd.y, 0), 0);
+  add(new THREE.SphereGeometry(0.128, 8, 3, 0, Math.PI * 2, 0, Math.PI * 0.5).rotateZ(0.3).translate(hd.x - 0.005, hd.y + 0.015, 0), 2);
+  for (const s of [-1, 1]) {
+    const hip = v3(q.hip, s, 0.09),
+      kn = v3(q.knee, s, 0.11),
+      ft = v3(q.foot, s, 0.12),
+      sh = v3([mix(q.hip[0], q.neck[0], 0.84), mix(q.hip[1], q.neck[1], 0.84)], s, 0.18),
+      el = v3(q.el, s),
+      ha = v3(q.ha, s);
+    stick(hip, kn, 0.085, 3);
+    stick(kn, ft, 0.06, 3);
+    stick(sh, el, 0.055, 1, 0.35);
+    stick(el, ha, 0.045, 0, 1);
+  }
+  return mergeGeometries(out);
+}
+const sitterGeo = () => {
+  const g = sitter(POSE.sit),
+    up = sitter(POSE.up),
+    dn = sitter(POSE.down);
+  g.setAttribute('pU', up.attributes.position);
+  g.setAttribute('nU', up.attributes.normal);
+  g.setAttribute('pD', dn.attributes.position);
+  return g;
+};
+// mood: how far up, how far down, a number of its own, how bright. `wave` runs along
+// the long stand; `day` is the column the pointer is on.
+const SIT_V = /*glsl*/ `attribute vec3 pU,nU,pD,shirt,tone,hat;attribute vec2 kw;attribute vec4 mood;uniform float uT;uniform vec3 wave,day;varying vec3 w,n,b;varying float lum,own,h;
+void main(){vec4 o=instanceMatrix[3];float s=mood.z*6.283,up=mood.x,dn=mood.y;
+  up=max(up,wave.y*exp(-pow((o.x-wave.x)/2.1,2.)));float d=day.y*(1.-smoothstep(day.z*.5,day.z*.5+.05,abs(o.x-day.x)));up=max(up,d*.9);dn*=1.-d;
+  vec3 p=mix(mix(position,pU,up),pD,dn*(1.-up));
+  p.z+=sin(uT*(6.+mood.z*2.)+s)*.17*up*kw.y;p.x+=cos(uT*(5.+mood.z*2.)+s)*.06*up*kw.y;p.y+=abs(sin(uT*(4.6+mood.z)+s))*.075*up;
+  p.z+=sin(uT*(.5+mood.z*.5)+s)*.022*p.y;p.x+=sin(uT*(.37+mood.z*.4)+s*2.)*.026*p.y;
+  mat3 m=mat3(instanceMatrix);n=normalize(m*mix(normal,nU,up));vec4 q=instanceMatrix*vec4(p,1.);w=q.xyz;h=p.y;
+  b=kw.x<.5?tone:kw.x<1.5?shirt:kw.x<2.5?hat:shirt*.18+vec3(.012,.018,.024);lum=mood.w*(1.+d*1.2);own=max(0.,mood.w-1.2)+d*.5;
+  gl_Position=projectionMatrix*viewMatrix*q;}`;
+const SIT_F =
+  COMMON +
+  /*glsl*/ `varying vec3 w,n,b;varying float lum,own,h;void main(){vec3 N=normalize(n),v=normalize(cameraPosition-w),l=normalize(vec3(-.42,.86,-.38));
+  float D1=clamp((dot(N,l)+.35)/1.35,0.,1.),nv=clamp(dot(N,v),0.,1.);vec2 c=clamp(w.xz,vec2(0.),uP)-w.xz;vec3 tp=normalize(vec3(c.x,-1.6,c.y));
+  float pool=clamp(dot(N,tp)*.6+.4,0.,1.)*exp(-length(c)*.13);
+  vec3 a=mix(vec3(.10,.19,.21),vec3(.34,.42,.46),N.y*.5+.5)+D1*vec3(.85,.90,.95)+pool*vec3(.28,.95,1.);
+  a*=mix(.45,1.,smoothstep(.1,.75,h));vec3 col=b*a*lum+vec3(.10,.30,.34)*pow(1.-nv,3.)*.55*min(1.,lum)+b*own*.5;gl_FragColor=safe(col);}`;
+
 export function createScene({ water: canvas, still, laneCount }) {
   const renderer = new THREE.WebGLRenderer({ canvas, antialias: false, powerPreference: 'high-performance' });
   renderer.toneMapping = THREE.ACESFilmicToneMapping;
@@ -284,7 +373,7 @@ export function createScene({ water: canvas, still, laneCount }) {
   scene.background = new THREE.Color(0x04080a);
   scene.fog = new THREE.FogExp2(0x03171d, 0);
   const cam = new THREE.PerspectiveCamera(30, 1, 0.25, 320);
-  const P = { L: 43, Z: 45, dl: 13.5, dr: 8, nx: -18.6 };
+  const P = { L: 43, Z: 45, dl: 13.5, dr: 10.4, nx: -18.6, re: 9, rf: 7 };
   const u = {
     uL: { value: null },
     uH: { value: null },
@@ -444,12 +533,50 @@ export function createScene({ water: canvas, still, laneCount }) {
     };
     return o;
   };
-  const crowd = folk(stand(), false, 700),
+  const deck = folk(stand(), false, 700),
     ready = folk(crouch(), true, 160);
+  // the seats: `endRow` steps up behind the finish, `farRow` behind the board
+  const endRow = (k) => [P.L + 2.1 + k * 0.88, 0.35 + k * 0.4],
+    farRow = (k) => [-2.75 - k * 0.92, 2.75 + k * 0.5];
+  const wave = { value: V(-99, 0, 0) },
+    dayOn = { value: V(0, 0, 0.62) };
+  let waveAt = 9;
+  const seated = (max) => {
+    const g = sitterGeo(),
+      at = (n) => {
+        const a = new THREE.InstancedBufferAttribute(new Float32Array(max * n), n).setUsage(THREE.DynamicDrawUsage);
+        return a;
+      },
+      A = { shirt: at(3), tone: at(3), hat: at(3), mood: at(4) };
+    for (const k in A) g.setAttribute(k, A[k]);
+    const o = inst(g, mat(SIT_V, SIT_F, { uniforms: { wave, day: dayOn } }), max);
+    o.put = (i, x, y, z, turn, s, who, shirt, hat, up, dn, lum) => {
+      const t = TONE[who % 8];
+      o.setMatrixAt(i, _m.compose(_a.set(x, y, z), R.setFromEuler(Eu.set(0, turn + (((who * 13) % 11) - 5) * 0.035, 0)), S3.set(s, s, s)));
+      A.shirt.setXYZ(i, shirt.r, shirt.g, shirt.b);
+      A.tone.setXYZ(i, t.r, t.g, t.b);
+      A.hat.setXYZ(i, hat.r, hat.g, hat.b);
+      A.mood.setXYZW(i, up, dn, ((who * 7919) % 997) / 997, lum);
+    };
+    o.sent = (n) => {
+      o.count = n;
+      o.instanceMatrix.needsUpdate = true;
+      for (const k in A) A[k].needsUpdate = true;
+    };
+    return o;
+  };
+  const SHIRT = {
+      s: ['#1d6f78', '#2f9298', '#52b3b4', '#8fcfcf', '#1a5563', '#3b7f8c'].map((c) => new THREE.Color(c)),
+      f: ['#ff5a45', '#ff6f5c'].map((c) => new THREE.Color(c).multiplyScalar(1.5)),
+      c: ['#3b484e', '#4a585e'].map((c) => new THREE.Color(c)),
+    },
+    HAIR = ['#0d0b0a', '#1a120d', '#2a1c12', '#0a0d10', '#3a2a1e'].map((c) => new THREE.Color(c)),
+    shirtOf = (r, who) => (SHIRT[r] || SHIRT.c)[who % (SHIRT[r] || SHIRT.c).length];
   const box = new THREE.BoxGeometry(1, 1, 1),
     blocks = inst(box, std(0xffffff, 0.4), MAX),
     pads = inst(box, new THREE.MeshBasicMaterial(), MAX),
-    marks = inst(box, new THREE.MeshBasicMaterial(), MAX * 34);
+    ending = seated(900),
+    daily = seated(1000);
   const flat = new THREE.PlaneGeometry(1, 1).rotateX(-Math.PI / 2).translate(0.5, 0, 0);
   const glowM = (f) =>
     new THREE.ShaderMaterial({
@@ -638,7 +765,7 @@ export function createScene({ water: canvas, still, laneCount }) {
     m.position.set(align === 'right' ? x - W / 2 : x + W / 2, 0.4, z);
     world.add(m);
   };
-  let ropes, shafts, waterMesh, bed, lamps;
+  let ropes, shafts, waterMesh, bed, lamps, dayWas;
   function build() {
     world.traverse((o) => {
       o.geometry?.dispose();
@@ -698,8 +825,8 @@ export function createScene({ water: canvas, still, laneCount }) {
       world.add(m);
     }
     // ropes: one float every half meter, bobbing on the simulated surface
-    const step = 0.5,
-      n = Math.floor(L / step),
+    const gap = 0.5,
+      n = Math.floor(L / gap),
       ic = n * (laneCount - 1),
       cg = tube([-0.215, -0.21, -0.17, -0.12, 0.12, 0.17, 0.21, 0.215], 12, (x, a) => {
         const q = Math.abs(x),
@@ -712,7 +839,7 @@ export function createScene({ water: canvas, still, laneCount }) {
     ig.attributes.normal = cg.attributes.normal;
     const at = new Float32Array(ic * 2);
     let i = 0;
-    for (let r = 1; r < laneCount; r++) for (let k = 0; k < n; k++) at.set([(k + 0.5) * step, r], i++ * 2);
+    for (let r = 1; r < laneCount; r++) for (let k = 0; k < n; k++) at.set([(k + 0.5) * gap, r], i++ * 2);
     ig.setAttribute('a', new THREE.InstancedBufferAttribute(at, 2));
     ig.instanceCount = ic;
     ropes = new THREE.Mesh(
@@ -766,30 +893,28 @@ export function createScene({ water: canvas, still, laneCount }) {
     ww.position.set(xw, 6.4, Z / 2);
     lamps.add(lm, tm, wl, ww);
     world.add(lamps);
-    const seat = new THREE.BoxGeometry(0.52, 0.5, 0.12),
-      sp = [],
-      stp = [];
-    for (let k = 0; k < 9; k++) {
-      const y = 0.35 + k * 0.62;
-      const zz = -6 - k * 1.15;
-      stp.push(new THREE.BoxGeometry(L + P.dl + P.dr, 0.62, 1.15).translate((L + P.dr - P.dl) / 2, y + 0.02, zz));
-      for (let x = -P.dl + 0.4; x < L + P.dr; x += 0.68) if (Math.abs(((x + P.dl) % 14) - 7) > 0.7) sp.push([x, y + 0.62, zz - 0.25, 0]);
-      const xx = L + P.dr + 4 + k * 1.15;
-      stp.push(new THREE.BoxGeometry(1.15, 0.62, Z).translate(xx, y + 0.02, Z / 2));
-      for (let z = 0.4; z < Z; z += 0.68) if (Math.abs((z % 14) - 7) > 0.7) sp.push([xx + 0.25, y + 0.62, z, 1]);
+    // the seats: one stand behind the finish, one behind the board
+    const step = [],
+      lip = [],
+      stepAt = (x, y, z, w, d) => {
+        step.push(new THREE.BoxGeometry(w, y + 0.1, d).translate(x, (y - 0.1) / 2, z));
+      };
+    for (let k = 0; k < P.re; k++) {
+      const [x, y] = endRow(k);
+      stepAt(x + 0.1, y, Z / 2, 0.88, Z);
+      step.push(new THREE.BoxGeometry(0.34, 0.1, Z).translate(x + 0.12, y + 0.4, Z / 2));
+      lip.push(new THREE.BoxGeometry(0.03, 0.03, Z).translate(x - 0.34, y + 0.01, Z / 2));
     }
-    const st = new THREE.Mesh(mergeGeometries(stp), std(0x10181c, 0.8));
-    world.add(st);
-    const se = new THREE.InstancedMesh(seat, std(0xffffff, 0.6), sp.length),
-      sc = new THREE.Color();
-    sp.forEach(([x, y, z, o], i) => {
-      _m.makeRotationY(o ? Math.PI / 2 : 0).setPosition(x, y, z);
-      se.setMatrixAt(i, _m);
-      const v = 0.6 + 0.4 * (((i * 7919) % 97) / 97);
-      se.setColorAt(i, sc.setRGB(0.028 * v, 0.062 * v, 0.078 * v));
-    });
-    se.frustumCulled = false;
-    world.add(se);
+    for (let k = 0; k < P.rf; k++) {
+      const [z, y] = farRow(k);
+      stepAt((x0 + x1) / 2, y, z - 0.1, ribW, 0.92);
+      step.push(new THREE.BoxGeometry(ribW, 0.1, 0.34).translate((x0 + x1) / 2, y + 0.4, z - 0.12));
+      lip.push(new THREE.BoxGeometry(ribW, 0.03, 0.03).translate((x0 + x1) / 2, y + 0.01, z + 0.36));
+    }
+    world.add(new THREE.Mesh(mergeGeometries(step), std(0x121b20, 0.75)));
+    world.add(new THREE.Mesh(mergeGeometries(lip), new THREE.MeshBasicMaterial({ color: new THREE.Color(0.035, 0.13, 0.15) })));
+    dayOn.value.z = ribW / Math.floor(ribW / 0.62);
+    dayWas = null;
     // underwater light shafts
     const sg = [];
     for (let k = 0; k < 16; k++)
@@ -819,7 +944,7 @@ export function createScene({ water: canvas, still, laneCount }) {
   }
 
   /* camera */
-  const PI0 = () => (W < 640 ? 1.08 : W / H < 1.15 ? 1.12 : 0.79);
+  const PI0 = () => (W < 640 ? 1.08 : W / H < 1.15 ? 1.06 : 0.66);
   let shot = 'stands',
     W = 1,
     H = 1,
@@ -828,7 +953,7 @@ export function createScene({ water: canvas, still, laneCount }) {
     focus = 20,
     sweep = 0,
     yaw = 0,
-    pitch = 0.7,
+    pitch = 0.66,
     hero = null,
     fitKey = '',
     fitted = null;
@@ -861,6 +986,8 @@ export function createScene({ water: canvas, still, laneCount }) {
         [0, P.Z + 2.7],
       ])
         c.push(V(x, y, z));
+    for (const x of [-P.dl, P.L + P.dr]) c.push(V(x, farRow(P.rf - 1)[1] + 0.7, farRow(P.rf - 1)[0]));
+    c.push(V(P.L + P.dr, endRow(P.re - 1)[1] + 1, P.Z));
     for (let i = 0; i < 50; i++) {
       probe.position.copy(t).addScaledVector(dir, d);
       probe.up.set(0, 1, 0);
@@ -1001,10 +1128,10 @@ export function createScene({ water: canvas, still, laneCount }) {
     Object.assign(
       P,
       small
-        ? { L: 22, Z: 54, dl: 7.6, dr: 3.2, nx: -14.6 }
+        ? { L: 22, Z: 61, dl: 7.6, dr: 5.6, nx: -14.6, re: 4, rf: 4 }
         : w < 1000
-          ? { L: 36, Z: W / H < 1.15 ? 56 : 46, dl: 12.5, dr: 6.5, nx: -18.8 }
-          : { L: 43, Z: 45, dl: 13.5, dr: 8, nx: -18.6 },
+          ? { L: 36, Z: W / H < 1.15 ? 56 : 46, dl: 12.5, dr: 8.7, nx: -18.8, re: 7, rf: 6 }
+          : { L: 43, Z: 45, dl: 13.5, dr: 10.4, nx: -18.6, re: 9, rf: 7 },
     );
     pr = Math.min(devicePixelRatio || 1, 1.6);
     renderer.setPixelRatio(pr);
@@ -1251,8 +1378,7 @@ export function createScene({ water: canvas, still, laneCount }) {
     lt.needsUpdate = true;
     li = ti = pi = bi2 = su = 0;
     let cr = 0,
-      rd = 0,
-      mk = 0;
+      rd = 0;
     for (const v of model.views) {
       const dim = v.on ? 1 : 0.13;
       if (v.k >= 3) {
@@ -1267,12 +1393,12 @@ export function createScene({ water: canvas, still, laneCount }) {
           ready.setColorAt(rd++, C.setRGB(0.66 * dim, 0.7 * dim, 1.15 * dim));
         } else if (cr < 700) {
           const o = v.old;
-          crowd.setMatrixAt(
+          deck.setMatrixAt(
             cr,
             _m.compose(_a.set(v.x, v.y, v.z), R.setFromEuler(Eu.set(0, sway + ((v.j.id % 9) - 4) * 0.09, 0)), S3.set(s, s * (1 + b), s)),
           );
-          crowd.who(cr, v.j);
-          crowd.setColorAt(cr++, C.setRGB(mix(0.3, 1.05, o) * dim, mix(0.4, 1.12, o) * dim, mix(0.46, 1.16, o) * dim));
+          deck.who(cr, v.j);
+          deck.setColorAt(cr++, C.setRGB(mix(0.3, 1.05, o) * dim, mix(0.4, 1.12, o) * dim, mix(0.46, 1.16, o) * dim));
         }
       }
     }
@@ -1288,37 +1414,39 @@ export function createScene({ water: canvas, still, laneCount }) {
       const bf = f * f;
       beams.setMatrixAt(i, _m.compose(_a.set(P.L + 0.5, 0.3, c), R.identity(), S3.set(1, 5.5, w)));
       beams.setColorAt(i, C.setRGB(k[0] * bf * 0.22, k[1] * bf * 0.22, k[2] * bf * 0.22));
-      const st = 0.36,
-        N = Math.min(34, Math.floor((P.dr - 1.4) / st)),
-        ww = Math.min(L.h * 0.5, 1.5);
-      for (let j = 0; j < Math.min(N, L.done.length); j++) {
-        const d = L.done[j],
-          bad = d.r === 'f',
-          h = bad ? 1.15 : d.r === 'c' ? 0.16 : 0.36,
-          o = (d.on ? 1 : 0.12) * (1 - (j / N) * 0.6);
-        marks.setMatrixAt(mk, _m.compose(_a.set(P.L + 1.35 + j * st, 0.35 + h / 2, c), R.identity(), S3.set(bad ? 0.24 : 0.17, h, ww)));
-        marks.setColorAt(
-          mk++,
-          bad
-            ? C.setRGB(1.5 * o, 0.26 * o, 0.18 * o)
-            : d.r === 'c'
-              ? C.setRGB(0.1 * o, 0.14 * o, 0.16 * o)
-              : C.setRGB(0.1 * o, 0.5 * o, 0.52 * o),
-        );
-      }
     });
+    let en = 0;
+    for (const f of model.fans)
+      if (en < 900 && f.a > 0.02)
+        ending.put(en++, f.x, f.y, f.z, Math.PI, 0.98 * f.a * (f.big ?? 1), f.j.id % 997, shirtOf(f.j.r, f.j.id % 997), KC[f.j.kind], f.up, f.dn, f.lum);
+    ending.sent(en);
+    if (model.day !== dayWas) {
+      dayWas = model.day;
+      let i = 0;
+      for (const c of dayWas)
+        for (let k = 0; k < c.who.length && k < P.rf; k++)
+          if (i < 1000) {
+            const [z, y] = farRow(k),
+              id = ((c.id * 31 + k * 101) % 997) + 1;
+            daily.put(i++, c.x + (((id * 17) % 9) - 4) * 0.012, y, z, -Math.PI / 2, 0.98, id, shirtOf(c.who[k], id), HAIR[id % 5], c.up || 0, c.who[k] === 'f' ? 0.9 : 0, c.lum);
+          }
+      daily.sent(i);
+    }
+    waveAt += ds;
+    wave.value.set(-P.dl - 5 + waveAt * 17, waveAt < 6 ? 1 : 0, 0);
+    dayOn.value.y = mix(dayOn.value.y, model.col == null ? 0 : 1, still ? 1 : 1 - Math.exp(-dt * 12));
+    if (model.col != null) dayOn.value.x = model.col;
     limbs.count = li;
     paddles.count = pi;
     briefs.count = bi2;
     suits.count = su;
     torsos.count = faces.count = caps.count = goggles.count = trails.count = halos.count = ti;
     beams.count = n;
-    crowd.sent();
+    deck.sent();
     ready.sent();
-    crowd.count = cr;
+    deck.count = cr;
     ready.count = rd;
     blocks.count = pads.count = n;
-    marks.count = mk;
     for (const o of [
       limbs,
       torsos,
@@ -1331,11 +1459,10 @@ export function createScene({ water: canvas, still, laneCount }) {
       beams,
       trails,
       halos,
-      crowd,
+      deck,
       ready,
       blocks,
       pads,
-      marks,
     ]) {
       o.instanceMatrix.needsUpdate = true;
       o.instanceColor.needsUpdate = true;
@@ -1393,6 +1520,11 @@ export function createScene({ water: canvas, still, laneCount }) {
     pick,
     splash,
     splat,
+    endRow,
+    farRow,
+    wave: () => (waveAt = still ? 9 : 0),
+    settled: () => pos.distanceTo(gp) < 5,
+    cols: () => Math.floor(ribW / 0.62),
     ribbon,
     ribW: () => ribW,
     ribPx: () => rib.width,
@@ -1403,6 +1535,10 @@ export function createScene({ water: canvas, still, laneCount }) {
       wake = Math.max(wake, v);
     },
     spot(x, z, r, on) {
+      if (x == null) {
+        spot.on = 0;
+        return;
+      }
       if (sx == null || (Math.abs(x - sx) + Math.abs(z - sz) > 12 && spot.w < 0.05)) {
         sx = x;
         sz = z;
