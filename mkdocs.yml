@@ -1,6 +1,6 @@
 site_name: Actions Runners
 site_description: Many self-hosted GitHub Actions runners on one Mac, and the page that says whether any of them is broken.
-site_url: https://addisdev.github.io/actions-runners/
+site_url: https://runners.taylab.tech/
 repo_url: https://github.com/addisdev/actions-runners
 repo_name: addisdev/actions-runners
 edit_uri: edit/main/docs/

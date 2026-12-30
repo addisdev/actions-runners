@@ -1,7 +1,7 @@
 # Actions Runners
 
 [![CI](https://github.com/addisdev/actions-runners/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/addisdev/actions-runners/actions/workflows/ci.yml)
-[![Docs](https://github.com/addisdev/actions-runners/actions/workflows/docs.yml/badge.svg?branch=main)](https://addisdev.github.io/actions-runners/)
+[![Docs](https://github.com/addisdev/actions-runners/actions/workflows/docs.yml/badge.svg?branch=main)](https://runners.taylab.tech/)
 [![Release](https://img.shields.io/github/v/release/addisdev/actions-runners?display_name=tag&sort=semver)](https://github.com/addisdev/actions-runners/releases)
 [![License](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 
@@ -48,7 +48,7 @@ work, failure modeling, operational safety, and pragmatic system design.
 
 - **More than one Mac.** `scripts/join-host.sh` joins a second host in one
   command, mirroring the coordinator's runners one per label set.
-  [Standby tiers](https://addisdev.github.io/actions-runners/design/tiers/) run
+  [Standby tiers](https://runners.taylab.tech/design/tiers/) run
   CI on a primary host first and wake the standby only when the primary is
   full, stuck or unfit.
 - **A host on/off switch.** Take a whole Mac out of CI from the dashboard or
@@ -121,13 +121,13 @@ a run queued for two, or is unfit, and drain again after ten quiet minutes.
 
 ## Documentation
 
-**[addisdev.github.io/actions-runners](https://addisdev.github.io/actions-runners/)**
+**[runners.taylab.tech](https://runners.taylab.tech/)**
 
 | | |
 |---|---|
-| **[Get started](https://addisdev.github.io/actions-runners/getting-started/)** | A runner registered, the dashboard up, and a real workflow job running on your own Mac. |
-| **[Concepts](https://addisdev.github.io/actions-runners/concepts/)** | What a runner is here, what launchd will not do for it, what drift means, and why a job is queued. |
-| **[Design notes](https://addisdev.github.io/actions-runners/design/)** | Why it is shaped this way. Every argument is grounded in something that went wrong on a real fleet. |
+| **[Get started](https://runners.taylab.tech/getting-started/)** | A runner registered, the dashboard up, and a real workflow job running on your own Mac. |
+| **[Concepts](https://runners.taylab.tech/concepts/)** | What a runner is here, what launchd will not do for it, what drift means, and why a job is queued. |
+| **[Design notes](https://runners.taylab.tech/design/)** | Why it is shaped this way. Every argument is grounded in something that went wrong on a real fleet. |
 
 ## Five-minute quick start
 
@@ -188,7 +188,7 @@ The other question the fleet has to answer is why a job is sitting in a queue.
 That used to be one check — *is a runner idle* — which separated the wrong pair,
 because "every runner is busy" and "the host is saturated" both look like *no
 runner is idle*, and only the first is fixed by adding a runner. It is now
-[ten classified causes](https://addisdev.github.io/actions-runners/concepts/#why-a-job-is-queued),
+[ten classified causes](https://runners.taylab.tech/concepts/#why-a-job-is-queued),
 each carrying the evidence it used, and only three of them — no runner for the
 repo, none for the job's role, or every runner busy with headroom to spare — are
 fixed by adding one.
@@ -244,7 +244,7 @@ Every script is documented with its flags and what it refuses to do in the
 ## Things learned the hard way
 
 Each of these changed the design, and each is written up properly in the
-[design notes](https://addisdev.github.io/actions-runners/design/).
+[design notes](https://runners.taylab.tech/design/).
 
 - **Swap used on macOS is an accumulator, not a gauge.** The host tile once led
   with it and showed orange on a perfectly healthy machine: 4.3 GB of swap
