@@ -328,7 +328,10 @@ const MOVED_MS = 6 * 60 * 60_000;
 const REPO_PATH = /^https:\/\/api\.github\.com\/repos\/([^/?]+\/[^/?]+)/;
 
 export class GitHub {
-  constructor({ log, cacheMax = ETAG_CACHE_MAX, app = null }) {
+  constructor({ log, cacheMax = ETAG_CACHE_MAX, app = null, watchOwners = [] }) {
+    // Organizations whose public repositories are read beside the owner's, and never served runners.
+    this.watchOwners = watchOwners;
+    this.watched = new Map(); // organization -> its repositories, as last listed
     this.token = null; // the login's
     this.log = log;
     this.app = app; // lib/app-token.js, or null
@@ -840,7 +843,35 @@ export class GitHub {
     return data.token;
   }
 
+  /** Is this repository only read: in an organization from FLEET_WATCH_OWNERS? */
+  watchOnly(repo) {
+    const owner = String(repo ?? '').split('/')[0].toLowerCase();
+    return this.watchOwners.some((o) => o.toLowerCase() === owner);
+  }
+
+  // The owner's repositories, then the watched organizations'. An organization that does not
+  // answer keeps the list it gave last, and never costs the owner's own.
   async ownedRepos() {
+    const own = await this.accountRepos();
+    for (const org of this.watchOwners) {
+      try {
+        const list = [];
+        for (let page = 1; page <= 4; page++) {
+          const { data } = await this.get(`orgs/${org}/repos?type=public&sort=pushed&per_page=100&page=${page}`);
+          if (!Array.isArray(data)) break;
+          list.push(...data);
+          if (data.length < 100) break;
+        }
+        this.watched.set(org, list);
+      } catch (err) {
+        this.log?.(`could not list ${org}'s repositories: ${err.message}`);
+      }
+    }
+    const seen = new Set(own.map((r) => r.full_name));
+    return [...own, ...[...this.watched.values()].flat().filter((r) => !seen.has(r.full_name))];
+  }
+
+  async accountRepos() {
     const out = [];
     if ((await this.authFor('installation/repositories')).who === 'app') {
       // An App has no `user/repos`: it lists what it is installed on. Newest push first, as below.
