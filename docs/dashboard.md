@@ -169,10 +169,18 @@ name. On a single host the switch sits above the runner grid. Capacity separates
 **Swim lanes** in the header (`/lanes`) shows the same jobs as a pool, with one
 lane per app. Queued jobs stand on the deck and jobs held by the admission hook
 crouch on the starting blocks. Running jobs swim: how far they are across is how
-much of their usual time has passed. A finished job leaves a mark on the far
-side, red when it failed. A light picks out one swimmer at a time and the line
-under the pool says what the change is, which job it is and about how long is
-left. Point at any other to see the same, or click it for its details.
+much of their usual time has passed. Point at one and a light comes in, with what
+the change is, which job it is and about how long is left; click for its details.
+
+The seats are the finished jobs. Behind the finish each lane has its own section:
+its latest finishers, newest in the front row, still in the cap of their kind of
+job. One that failed wears red and has its head in its hands. The section gets up
+when a teammate passes. The long stand is the last 12 hours, oldest on the left:
+each column is a few minutes and one person stands for several jobs, so a full
+column was a busy time and red shirts are the share that failed. Point at a column
+for its numbers, or click it to replay from there. A release that passes sends a
+wave along it. **Finish** looks at the swimmers coming in with the seats
+behind them.
 
 The page is live: it is told of every collector tick and asks
 [`GET /api/lanes`](api.md) for what changed. It keeps the last 12 hours, so the

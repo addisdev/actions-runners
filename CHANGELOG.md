@@ -10,6 +10,13 @@ version numbers (`v0.1.0`, `v0.1.1`, etc.).
 
 ### Added
 
+- **A full standby host stops taking jobs it can only hold.** The controller drains the
+  primary's idle runners while its heavy lane is full, so jobs wait in GitHub's queue and
+  not against their own timeout. The standby host had no such rule: its runners stayed
+  online and took jobs that then timed out in the admission hook. With
+  `FLEET_TIERS_STANDBY_LANES=enforce` it is treated the same way, and its runners come
+  back one per free slot. Off by default; `observe` logs what it would do. See
+  `docs/design/tiers.md`.
 - **Repositories you publish under an organization stay in the picture.** Name the
   organization in `FLEET_WATCH_OWNERS` and its public repositories are listed, polled and
   kept in history beside your own, so moving one there does not end its CI history. They
@@ -17,8 +24,10 @@ version numbers (`v0.1.0`, `v0.1.1`, etc.).
   account, leaves them out. Empty by default. See `docs/configuration.md`.
 - **Swim lanes: every job as a swimmer, live.** `/lanes` on the dashboard draws the
   fleet as a pool with a lane per app. A queued job stands on the deck, a held one
-  crouches on the block, a running one swims, and the distance swum is the time done;
-  finished jobs leave a mark on the far side, red when they failed. It follows the
+  crouches on the block, a running one swims, and the distance swum is the time done.
+  Whoever finishes takes a seat behind their lane, in a red shirt when the job failed,
+  and the long stand is the last 12 hours: each column of seats is a few minutes, and a
+  click replays from there. It follows the
   collector tick by tick, and the last 12 hours can be replayed. `FLEET_LANE_NAMES`
   names the lanes. New: `GET /api/lanes` and `GET /api/stream?view=beat`. three.js and
   its font are bundled, so the page asks no other site for anything.

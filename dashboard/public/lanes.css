@@ -313,11 +313,12 @@ dd {
   background: #060b0df2;
   border: 1px solid var(--line);
   border-radius: 6px;
-  padding: 6px 10px;
+  padding: 8px 12px;
   font-size: 14px;
   line-height: 1.35;
   max-width: 300px;
   opacity: 0;
+  transition: opacity 0.18s;
   z-index: 3;
 }
 #tip b {
@@ -325,7 +326,37 @@ dd {
   font-weight: 600;
 }
 #tip span {
+  display: block;
+  color: #b4c5cb;
+}
+#tip i {
+  display: inline-block;
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: var(--k);
+  margin-right: 7px;
+}
+#tip em {
+  display: block;
+  font-style: normal;
+}
+#tip .how {
   color: var(--dim);
+  font-size: 13px;
+}
+#tip u {
+  display: block;
+  height: 4px;
+  margin: 6px 0 3px;
+  border-radius: 2px;
+  background: #ffffff26;
+  overflow: hidden;
+}
+#tip s {
+  display: block;
+  height: 100%;
+  background: var(--run);
 }
 #time {
   display: grid;
