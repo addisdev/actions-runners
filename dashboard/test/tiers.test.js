@@ -2267,6 +2267,22 @@ describe('the standby lane rule (FLEET_TIERS_STANDBY_LANES)', () => {
     assert.match(r.decision.actions.find((a) => a.action === 'resume' && a.hostId === 'studio').reason, /free for queued run 12/);
   });
 
+  // Live 12-30: a free light slot woke 27 runners that were handed a long job, and held it.
+  test('a free light slot wakes a runner only when GitHub has no long job to hand it', () => {
+    const runners = fleet({ ...FULL_PRIMARY, ...FULL_STANDBY, ...drained });
+    const light = (id, age) => queued(id, 'o/app-web', age, ['ci'], ['light']);
+    // The primary has no slot left in total, so the run is the standby host's to take.
+    const config = { caps: { build: 2, heavy: 2, light: 4, total: 2, simulator: 1 } };
+    const slotted = (queue, over = {}) => Object.values(step({ runners, queue, state: held, config, ...over }).decision.standbyLane.slotted);
+    assert.deepEqual(slotted([light(31, 5)]), [31]);
+    assert.deepEqual(slotted([queued(32, 'o/app-web', 5, ['ci'], ['light', 'heavy'])]), [], 'its own long job');
+    assert.deepEqual(slotted([light(31, 5), queued(33, 'o/app-web', 2, ['ci'])]), [], "another run's long job, though newer");
+    assert.deepEqual(slotted([light(31, 5), queued(34, 'o/app-ios', 9)]), [31], "another repo's long job is no matter");
+    // With a heavy slot free the wake takes that one, once.
+    const room = fleet({ ...FULL_PRIMARY, 'studio-app-api': working(), 'studio-app-web': owned(), ...drained });
+    assert.deepEqual(slotted([queued(32, 'o/app-web', 5, ['ci'], ['light', 'heavy']), light(31, 4)], { runners: room }), [32]);
+  });
+
   test('a run the primary has a slot for is left to the primary', () => {
     const runners = fleet({ 'laptop-app-api': working(), 'studio-app-api': working(), 'studio-app-web': owned(), ...drained });
     const r = step({ runners, queue: [queued(12, 'o/app-web', 9, ['ci'])], state: held });

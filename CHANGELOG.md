@@ -106,6 +106,11 @@ version numbers (`v0.1.0`, `v0.1.1`, etc.).
 
 ### Fixed
 
+- **A free light slot no longer wakes a standby runner that would be handed a heavy job.**
+  GitHub picks the job a runner gets. With the heavy lane full, the standby lane rule
+  still brought a runner back for a run's light job, and GitHub gave it the repository's
+  heavy one, which the host could only hold. A wake now costs a heavy slot whenever a
+  heavy job that runner fits is queued.
 - **The standby lane rule also stops busy runners from refilling the held line.** GitHub hands a
   runner its next job seconds after the last one, before the controller sees it idle, so a
   standby host with only its idle runners drained kept taking jobs to hold. While it holds
