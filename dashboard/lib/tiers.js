@@ -1002,7 +1002,9 @@ export function decideTiers({ config, now, state = null, primary, standby = [], 
   if (!off && laneMode !== 'off') {
     for (const h of standby) {
       if (!h?.id || !(h.caps?.heavy > 0) || !(h.caps?.light > 0)) continue;
-      const mine = standbyRunners.filter((r) => r.hostId === h.id && busy(r));
+      // By name: a runner of a renamed repo is listed under both names, and its
+      // one job takes one slot.
+      const mine = [...new Map(standbyRunners.filter((r) => r.hostId === h.id && busy(r)).map((r) => [r.name, r])).values()];
       const heavyN = mine.filter((r) => jobLane(r) === 'heavy').length;
       const lightN = mine.length - heavyN;
       const full = heavyN >= h.caps.heavy;
@@ -1077,6 +1079,7 @@ export function decideTiers({ config, now, state = null, primary, standby = [], 
     }
   }
   const laneWould = [];
+  const laneRuled = new Set();
   // True when the rule decided this runner (enforce), as nightRules is.
   const laneRules = (r, tier) => {
     if (!laneCovers(r)) return false;
@@ -1093,10 +1096,13 @@ export function decideTiers({ config, now, state = null, primary, standby = [], 
       n = { action: 'drain', why: `standby lane: ${h.name} heavy lane ${h.running}/${h.cap}${h.held ? ` +${h.held} held` : ''}, so its jobs wait in GitHub's queue, not against their timeout` };
     }
     if (!n) return false;
+    const again = laneRuled.has(r.name);
+    laneRuled.add(r.name);
     if (laneEnforced) {
-      want(r, n.action, tier, n.why);
+      if (!again) want(r, n.action, tier, n.why);
       return true;
     }
+    if (again) return false;
     if (n.action === 'drain' ? !r.drainState : r.drainState) laneWould.push({ hostId: r.hostId, name: r.name, action: n.action, tier, reason: n.why });
     return false;
   };
