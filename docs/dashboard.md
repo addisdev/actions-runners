@@ -179,7 +179,8 @@ when a teammate passes. The long stand is the last 12 hours, oldest on the left:
 each column is a few minutes and one person stands for several jobs, so a full
 column was a busy time and red shirts are the share that failed. Point at a column
 for its numbers, or click it to replay from there. A release that passes sends a
-wave along it.
+wave along it. **Finish** looks at the swimmers coming in with the seats
+behind them.
 
 The page is live: it is told of every collector tick and asks
 [`GET /api/lanes`](api.md) for what changed. It keeps the last 12 hours, so the
