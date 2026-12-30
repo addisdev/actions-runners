@@ -563,7 +563,9 @@ the controller reads from that host's hook log:
   current job. GitHub hands a runner its next job within seconds of the last one, before
   a step sees it idle, so without this the held line refills itself;
 - each free slot brings back one runner, for the oldest queued run the primary has no
-  slot for;
+  slot for. GitHub picks the job a runner gets, so a wake costs a heavy slot whenever a
+  heavy job that runner fits is queued: a free light slot alone wakes a runner only for a
+  repo with nothing but light jobs waiting;
 - a run only that host can take, queued past `FLEET_TIERS_STARVE_AFTER_S`, reserves the
   host: its busy runners stop after their current job until the run has a slot;
 - a runner on such a host is no twin, so the primary's runner is parked and released by

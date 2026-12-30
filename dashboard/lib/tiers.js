@@ -1043,6 +1043,16 @@ export function decideTiers({ config, now, state = null, primary, standby = [], 
       if (ks) for (const k of ks) free[k] -= 1;
       return Boolean(ks);
     };
+    // GitHub picks the job, not this rule: a runner woken for a run's short job
+    // is handed any queued job it fits. So a wake costs the slot of the longest
+    // one. Live 12-30: 26 of 27 wakes that ended in a hold had one in sight.
+    const takeWake = (free, r) => {
+      const long = servable.some((o) => jobFits(o, r) && laneKeys(o).some((k) => k !== 'light'));
+      const ks = laneSpend(r, long ? 'heavy' : 'light');
+      if (!ks.every((k) => free[k] > 0)) return false;
+      for (const k of ks) free[k] -= 1;
+      return true;
+    };
     const ready = (r) => !operatorDrained(r) && !busy(r) && (own(r) || (online(r) && !r.drainState));
     const awake = (r) => online(r) && !r.drainState;
     for (const q of lineUp(servable, laneKeys, 'total')) {
@@ -1059,7 +1069,7 @@ export function decideTiers({ config, now, state = null, primary, standby = [], 
         ...fit.filter((r) => r.drainState && pending[r.name]?.action === 'resume'),
         ...fit.filter((r) => r.drainState && pending[r.name]?.action !== 'resume'),
       ];
-      const r = inOrder.find((x) => takeSlot(laneHosts[x.hostId].slots, q, x));
+      const r = inOrder.find((x) => takeWake(laneHosts[x.hostId].slots, x));
       if (r) {
         laneSlot.set(r.name, q.id);
         laneSlotKeys.add(keyOf(q));
