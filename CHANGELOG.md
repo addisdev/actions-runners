@@ -12,8 +12,10 @@ version numbers (`v0.1.0`, `v0.1.1`, etc.).
 
 - **Swim lanes: every job as a swimmer, live.** `/lanes` on the dashboard draws the
   fleet as a pool with a lane per app. A queued job stands on the deck, a held one
-  crouches on the block, a running one swims, and the distance swum is the time done;
-  finished jobs leave a mark on the far side, red when they failed. It follows the
+  crouches on the block, a running one swims, and the distance swum is the time done.
+  Whoever finishes takes a seat behind their lane, in a red shirt when the job failed,
+  and the long stand is the last 12 hours: each column of seats is a few minutes, and a
+  click replays from there. It follows the
   collector tick by tick, and the last 12 hours can be replayed. `FLEET_LANE_NAMES`
   names the lanes. New: `GET /api/lanes` and `GET /api/stream?view=beat`. three.js and
   its font are bundled, so the page asks no other site for anything.
