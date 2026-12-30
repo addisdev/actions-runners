@@ -104,6 +104,11 @@ version numbers (`v0.1.0`, `v0.1.1`, etc.).
 
 ### Fixed
 
+- **The standby lane rule also stops busy runners from refilling the held line.** GitHub hands a
+  runner its next job seconds after the last one, before the controller sees it idle, so a
+  standby host with only its idle runners drained kept taking jobs to hold. While it holds
+  one over its heavy cap, its busy runners now stop after their current job. No running or
+  held job is stopped.
 - **A runner that was just woken is not "offline".** The tiers controller wakes parked
   runners all day, and GitHub lists one as offline until its session opens, so each
   wake-up drew a critical row, and three at once "host unreachable or saturated". A
