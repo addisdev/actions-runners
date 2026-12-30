@@ -88,6 +88,15 @@ version numbers (`v0.1.0`, `v0.1.1`, etc.).
 
 ### Fixed
 
+- **A runner that was just woken is not "offline".** The tiers controller wakes parked
+  runners all day, and GitHub lists one as offline until its session opens, so each
+  wake-up drew a critical row, and three at once "host unreachable or saturated". A
+  listener now has three minutes to connect first.
+- **A runner on a machine the fleet does not watch gets advice that can work.** Work
+  queued behind one said "run health.sh --repair", which cannot reach it. The row, the
+  alert and the verdict now say to start it on its own machine.
+- **A renamed repository's queued run is one row, not two.** It was listed under the
+  old name and the new one.
 - **A job after an anchored list of steps has its timeout again.** The kit's
   `android-ci.yml` names its steps once (`steps: &android_ci_steps`) and its
   second job uses them (`steps: *android_ci_steps`). The workflow parser stopped

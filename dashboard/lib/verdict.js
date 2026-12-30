@@ -492,7 +492,21 @@ export function computeVerdict(snapshot, facts = {}, opts = {}) {
     const evidence = dead.slice(0, 6).map((r) => `${r.name}: ${r.detail}`);
     if (dead.length > 6) evidence.push(`and ${dead.length - 6} more`);
     for (const q of downQueued.slice(0, 3)) evidence.push(`${short(q.repo)} · ${q.workflowName} queued ${minutes(q.queuedSinceMs ?? 0)} behind a down runner`);
-    push('dead-service', {
+    // Work behind a runner on a machine the fleet does not watch is still stuck,
+    // but no repair here can start it.
+    const outOfReach = !dead.length && downQueued.every((q) => {
+      const own = states.filter((r) => r.repo === q.repo);
+      return own.length > 0 && own.every((r) => r.unattributed);
+    });
+    if (outOfReach) {
+      const names = [...new Set(states.filter((r) => downQueued.some((q) => q.repo === r.repo)).map((r) => r.name))];
+      push('dead-service', {
+        title: 'A runner is down and work is queued',
+        sentence: 'The runner is on a machine the fleet does not watch. Its repo queues until someone starts it there.',
+        evidence: [...evidence, `Start it on its own machine: ${names.slice(0, 3).join(', ')}`],
+        next: { label: 'Start the runner on its own machine', kind: 'none' },
+      });
+    } else push('dead-service', {
       title: dead.length === 1 ? `Runner service is down: ${dead[0].name}` : dead.length ? `${dead.length} runner services are down` : 'A runner is down and work is queued',
       sentence: 'launchd will not revive a dead runner service; its repo queues until it is repaired.',
       evidence,

@@ -223,6 +223,9 @@ export function classifyQueueCause({ run, runners, capacity, api = {}, collector
         evidence.push(`${r.name} is ${r.drainState} by the tiers controller: parked until a host slot frees, so the job waits here and not against its timeout`);
       } else if (r.drainState) {
         evidence.push(`${r.name} is ${r.drainState}`);
+      } else if (r.unattributed) {
+        // Its launchdState is a guess from GitHub's `offline` (lib/fleet.js).
+        evidence.push(`${r.name} is offline on GitHub, on a machine the fleet does not watch`);
       } else if (r.launchdState !== 'running') {
         evidence.push(`${r.name} launchd state: ${r.launchdState}`);
       } else {
@@ -244,6 +247,14 @@ export function classifyQueueCause({ run, runners, capacity, api = {}, collector
     if (downRunners.some((r) => r.drainState && r.drainBy === 'tiers' && !r.hostOff)) {
       return result(CAUSES.HOST_SATURATION, 'high', evidence, false, {
         recommended: 'Nothing to do: the tiers controller resumes a parked runner for this run when a build-lane slot frees.',
+      });
+    }
+    // No host here has the runner's directory, so health.sh and the dashboard's
+    // restart cannot touch it, and naming them sends someone to a repair that
+    // finds nothing wrong.
+    if (downRunners.every((r) => r.unattributed)) {
+      return result(CAUSES.RUNNER_DOWN, 'high', evidence, false, {
+        recommended: 'Start the runner on its own machine. The fleet does not watch that machine, so health.sh --repair cannot reach it.',
       });
     }
     return result(CAUSES.RUNNER_DOWN, 'high', evidence, false);

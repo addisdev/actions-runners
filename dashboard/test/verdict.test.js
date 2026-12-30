@@ -103,6 +103,17 @@ describe('a GitHub-only registration offline', () => {
     assert.ok(!r.verdict.open.some((o) => o.id === 'dead-service'));
   });
 
+  test('work queued behind it is still critical, but offers no repair that cannot reach it', () => {
+    const s = SCENARIOS.quiet();
+    s.snapshot.fleetRunners = [...(s.snapshot.fleetRunners ?? []), ghOnly()];
+    s.snapshot.queue = [{ repo: 'acme/woodgrove-suite', workflowName: 'CI', cause: 'runner-down', queuedSinceMs: 90 * 60_000 }];
+    const r = after(s.snapshot, s.now);
+    assert.equal(r.verdict.id, 'dead-service');
+    assert.equal(r.verdict.tone, 'critical');
+    assert.equal(r.verdict.next.kind, 'none');
+    assert.ok(r.verdict.evidence.some((e) => /OLDMAC01-woodgrove-suite/.test(e)));
+  });
+
   test('a runner that lives on the host and died still opens it', () => {
     const s = SCENARIOS.quiet();
     s.snapshot.fleetRunners = [...(s.snapshot.fleetRunners ?? []), ghOnly({ name: 'forge-woodgrove-suite', unattributed: false, hostId: 'forge' })];

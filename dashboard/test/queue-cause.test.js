@@ -240,6 +240,17 @@ describe('runner-down', () => {
     assert.equal(r.actionEligible, false);
   });
 
+  test('a runner on a machine the fleet does not watch: the advice names that machine, not health.sh', () => {
+    const far = makeRunner({ name: 'OLDMAC01-woodgrove-suite', ghStatus: 'offline', launchdState: 'dead', unattributed: true });
+    const r = classifyQueueCause({ run: makeActiveRun(), runners: [far], capacity: goodCapacity });
+    assert.equal(r.cause, CAUSES.RUNNER_DOWN);
+    assert.match(r.recommended, /Start the runner on its own machine/);
+    assert.ok(!r.evidence.some((e) => /launchd state/.test(e)), 'its launchd state is a guess');
+    const near = makeRunner({ ghStatus: 'offline', launchdState: 'dead' });
+    const both = classifyQueueCause({ run: makeActiveRun(), runners: [far, near], capacity: goodCapacity });
+    assert.match(both.recommended, /health\.sh --repair/);
+  });
+
   test('runner draining', () => {
     const r = classifyQueueCause({ run: makeActiveRun(), runners: [makeRunner({ drainState: 'drained' })], capacity: goodCapacity });
     assert.equal(r.cause, CAUSES.RUNNER_DOWN);
