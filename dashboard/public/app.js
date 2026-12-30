@@ -1661,7 +1661,7 @@ document.querySelectorAll('#bottom-nav .bnav-btn').forEach((btn) => {
 });
 
 // More sheet secondary tab buttons
-document.querySelectorAll('.more-sheet-btn').forEach((btn) => {
+document.querySelectorAll('.more-sheet-btn[data-view]').forEach((btn) => {
   btn.addEventListener('click', () => {
     closeMoreSheet();
     setView(btn.dataset.view);

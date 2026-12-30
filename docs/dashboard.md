@@ -164,6 +164,26 @@ are grouped by Mac and then by project, with each Mac's on/off switch beside its
 name. On a single host the switch sits above the runner grid. Capacity separates **this host** from
 **fleet-wide** headroom, and Runs attributes assigned runners to their host.
 
+## Swim lanes
+
+**Swim lanes** in the header (`/lanes`) shows the same jobs as a pool, with one
+lane per app. Queued jobs stand on the deck and jobs held by the admission hook
+crouch on the starting blocks. Running jobs swim: how far they are across is how
+much of their usual time has passed. A finished job leaves a mark on the far
+side, red when it failed. A light picks out one swimmer at a time and the line
+under the pool says what the change is, which job it is and about how long is
+left. Point at any other to see the same, or click it for its details.
+
+The page is live: it is told of every collector tick and asks
+[`GET /api/lanes`](api.md) for what changed. It keeps the last 12 hours, so the
+timeline can be dragged back or replayed at 30, 120 or 600 times speed; **Live**
+returns to now. If answers stop, the line under the title says since when.
+
+Each repo has a lane of its own name, the 16 busiest first and the others
+together. `FLEET_LANE_NAMES` ([Configuration](configuration.md)) renames and
+joins them. The page needs WebGL for the pool; without it, and for screen
+readers, the lists under the pool hold every job as text.
+
 ## Queue diagnosis causes
 
 | Cause | Meaning | Autoscale eligible? |

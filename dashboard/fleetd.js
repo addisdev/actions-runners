@@ -111,6 +111,7 @@ import { switchOffImpact, drainsToReassert, reassertArgs, markerStillHeld } from
 import { handleArtifacts, ARTIFACTS_PREFIX } from './lib/artifacts.js';
 import { runBillingGuard, guardDue, guardAccount, statusEntry } from './lib/billing-guard.js';
 import { remember as rememberHours, room as githubRoom } from './lib/room.js';
+import { buildLanes, laneNamer, MAX_MINUTES as LANES_MAX_MINUTES } from './lib/lanes.js';
 import { nightCapConfig, nightWindow, decideNightCap, queuedJobs, NIGHT_CAP_OWNER } from './lib/night-cap.js';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -699,6 +700,9 @@ const clients = new Set();
 // Subscribers to the compact view. Kept apart so a phone on a tailnet is not
 // sent 130 KB every tick to draw a menu bar.
 const glanceClients = new Set();
+// Subscribers told only that something changed: the swim lanes page, which then
+// asks /api/lanes for the last few minutes.
+const beatClients = new Set();
 
 function publish() {
   const payload = `data: ${JSON.stringify(snapshot)}\n\n`;
@@ -707,6 +711,13 @@ function publish() {
       res.write(payload);
     } catch {
       clients.delete(res);
+    }
+  }
+  for (const res of beatClients) {
+    try {
+      res.write(`data: {"ts":${snapshot.ts ?? 0}}\n\n`);
+    } catch {
+      beatClients.delete(res);
     }
   }
   if (!glanceClients.size) return;
@@ -718,6 +729,23 @@ function publish() {
       glanceClients.delete(res);
     }
   }
+}
+
+// One answer per window and snapshot, shared by every open page: ten viewers
+// told of the same tick ask the database once.
+const laneOf = laneNamer(process.env.FLEET_LANE_NAMES ?? '');
+const lanesCache = new Map();
+function lanesFeed(minutes) {
+  const kept = lanesCache.get(minutes);
+  if (kept && kept.ts === snapshot.ts && Date.now() - kept.at < 15_000) return kept.answer;
+  const at = Date.now();
+  const sinceMs = at - minutes * 60_000;
+  const answer = dbReadWorker.run('lanes', { sinceMs })
+    .then((finished) => buildLanes({ snapshot, finished, sinceMs, now: Date.now(), laneOf }));
+  for (const [k, v] of lanesCache) if (at - v.at > 60_000) lanesCache.delete(k);
+  lanesCache.set(minutes, { ts: snapshot.ts, at, answer });
+  answer.catch(() => lanesCache.delete(minutes));
+  return answer;
 }
 
 // The verdict remembers one thing between ticks — when each runner went
@@ -3833,8 +3861,19 @@ const ROUTES = {
   // run, would cancel). Readable without a token, like /api/settings.
   '/api/sweeps/closed-prs': ({ res }) => json(res, prSweep.status()),
 
+  // Every job of the last `minutes` as numbers, for the swim lanes page.
+  '/api/lanes': async ({ res, url }) => {
+    const minutes = Number(url.searchParams.get('minutes') ?? 15);
+    if (!Number.isInteger(minutes) || minutes < 1 || minutes > LANES_MAX_MINUTES) {
+      return json(res, { error: `minutes must be a whole number from 1 to ${LANES_MAX_MINUTES}` }, 400);
+    }
+    return json(res, await lanesFeed(minutes));
+  },
+
   '/api/stream': ({ req, res, url }) => {
-    const glance = url.searchParams.get('view') === 'glance';
+    const view = url.searchParams.get('view');
+    const glance = view === 'glance';
+    const beat = view === 'beat';
     res.writeHead(200, {
       ...SECURITY_HEADERS,
       'content-type': 'text/event-stream',
@@ -3843,15 +3882,15 @@ const ROUTES = {
       // Tells nginx-style proxies not to buffer the stream into silence.
       'x-accel-buffering': 'no',
     });
-    res.write(`data: ${JSON.stringify(glance ? currentGlance() : snapshot)}\n\n`);
-    const set = glance ? glanceClients : clients;
+    res.write(`data: ${JSON.stringify(beat ? { ts: snapshot.ts ?? 0 } : glance ? currentGlance() : snapshot)}\n\n`);
+    const set = beat ? beatClients : glance ? glanceClients : clients;
     set.add(res);
     // Comment frames keep the connection from being reaped by anything in the
     // middle during a quiet fleet.
-    const beat = setInterval(() => {
+    const keepalive = setInterval(() => {
       try { res.write(': keepalive\n\n'); } catch { /* closed */ }
     }, 25000);
-    req.on('close', () => { clearInterval(beat); set.delete(res); });
+    req.on('close', () => { clearInterval(keepalive); set.delete(res); });
     return;
   },
 

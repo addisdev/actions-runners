@@ -10,6 +10,7 @@ import { concurrencyByRepo, queueEffect } from './sizing.js';
 import { buildJobTable, writeJobTable } from './job-table.js';
 import { parseYaml } from './yaml.js';
 import { scoreWindow } from './forecast-score.js';
+import { finishedJobs } from './lanes.js';
 
 // Each task takes the connection and plain, cloneable arguments, and returns a
 // cloneable answer (Maps are fine: postMessage copies them).
@@ -26,6 +27,8 @@ const TASKS = {
   forecastScore: (db, window) => scoreWindow(db, window),
   // Each host's vitals by day (/api/hosts/history).
   hostHistory: (db, opts) => hostHistory(db, opts),
+  // Finished jobs for the swim lanes page (/api/lanes).
+  lanes: (db, opts) => finishedJobs(db, opts),
   // Every job's admission answer, written for the job hooks to read
   // (lib/job-table.js). Writes here too, so the rows never cross threads.
   jobTable: (db, { path, shortJobS, now }) => {

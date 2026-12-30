@@ -1,0 +1,91 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <meta name="theme-color" content="#0b1215" />
+    <meta name="description" content="Every CI job as a swimmer, one lane per app, live." />
+    <title>CI lanes</title>
+    <link rel="icon" href="/assets/favicon.svg" type="image/svg+xml" />
+    <link rel="stylesheet" href="/lanes.css" />
+    <link rel="preload" href="/vendor/fonts/SofiaSansExtraCondensed-latin.woff2" as="font" type="font/woff2" crossorigin />
+    <script type="importmap">
+      { "imports": { "three": "/vendor/three-0.170.0/three.module.min.js", "three/addons/": "/vendor/three-0.170.0/addons/" } }
+    </script>
+    <link rel="modulepreload" href="/vendor/three-0.170.0/three.module.min.js" />
+  </head>
+  <body>
+    <section id="pool" aria-label="Swim lanes, one for each app. The lists under the pool hold the same jobs as text.">
+      <header>
+        <div>
+          <h1>CI lanes</h1>
+          <p id="when">Loading the day’s jobs</p>
+          <a href="/">Runner dashboard</a>
+        </div>
+        <dl>
+          <div class="r">
+            <dt>Running</dt>
+            <dd id="nR">0</dd>
+          </div>
+          <div class="h">
+            <dt>Holding for a slot</dt>
+            <dd id="nH">0</dd>
+          </div>
+          <div>
+            <dt>Queued</dt>
+            <dd id="nQ">0</dd>
+          </div>
+          <div>
+            <dt>Longest wait</dt>
+            <dd id="nW">0</dd>
+          </div>
+          <div>
+            <dt>Finished, last hour</dt>
+            <dd id="nD">0</dd>
+          </div>
+          <div class="f">
+            <dt>Failed, last hour</dt>
+            <dd id="nF">0</dd>
+          </div>
+        </dl>
+      </header>
+      <canvas id="water"></canvas><canvas id="top"></canvas>
+      <div id="names"></div>
+      <button id="cap" disabled></button>
+      <div id="kinds" aria-label="Cap colors, by kind of job"></div>
+      <div id="tip"></div>
+    </section>
+    <section id="time" aria-label="Replay and camera">
+      <div id="ctl">
+        <button id="now" aria-pressed="true">Live</button><button id="play">Pause</button><span id="rp">Replay</span
+        ><button data-s="30" aria-label="Replay at 30 times speed">30×</button
+        ><button data-s="120" aria-label="Replay at 120 times speed">120×</button
+        ><button data-s="600" aria-label="Replay at 600 times speed">600×</button>
+      </div>
+      <div id="track"><canvas id="chart"></canvas><input id="scrub" type="range" min="0" max="1" step="1" aria-label="Time of day" /></div>
+      <div id="cams">
+        <button data-c="stands" aria-pressed="true">Stands</button><button data-c="top">Overhead</button
+        ><button data-c="start">Blocks</button><button data-c="swim">Swim along</button><button data-c="under">Underwater</button
+        ><button data-c="tour">Tour</button>
+      </div>
+    </section>
+    <div id="bar">
+      <input id="find" type="search" placeholder="Find a job, branch or PR" aria-label="Find a job, branch or PR" /><button
+        id="only"
+        hidden
+      ></button>
+    </div>
+    <section id="lists">
+      <div>
+        <h2>Running and holding <span id="cR"></span></h2>
+        <div id="run"></div>
+      </div>
+      <div>
+        <h2>Waiting in line <span id="cQ"></span></h2>
+        <div id="wait"></div>
+      </div>
+    </section>
+    <aside id="card" hidden aria-live="polite"></aside>
+    <script src="/lanes.js" type="module"></script>
+  </body>
+</html>
