@@ -34,12 +34,12 @@ vendored source file.
 | Field | Value |
 |---|---|
 | Location | `dashboard/public/vendor/three-0.170.0/` |
-| Purpose | Draws the swim lanes page (`/lanes`) |
+| Purpose | Draws the swim lanes and track pages (`/lanes`, `/track`) |
 | License | MIT, in `LICENSE.txt` beside it |
 | Network behaviour | None |
 
 Unmodified files of the `three` npm package 0.170.0: the minified module build
-and the nine example modules the page's glow needs. No other page loads it.
+and the nine example modules the pages' glow needs. No other page loads it.
 
 ## Sofia Sans
 
@@ -50,7 +50,7 @@ and the nine example modules the page's glow needs. No other page loads it.
 | License | SIL Open Font License 1.1, in `OFL-SofiaSans.txt` beside it |
 
 Sofia Sans and Sofia Sans Extra Condensed, the latin subsets in variable-weight
-`woff2` from the Google Fonts CDN. Only the swim lanes page uses them.
+`woff2` from the Google Fonts CDN. Only the swim lanes and track pages use them.
 
 ## GitHub Actions Runner binary
 
@@ -93,7 +93,7 @@ Each licence travels with its font as `docs/figures/fonts/OFL-Inter.txt` and
 variable-weight `woff2`, taken from the Google Fonts CDN.
 
 Neither font is used by the dashboard, which renders in the system stack. Its
-swim lanes page has a face of its own (Sofia Sans, above).
+swim lanes and track pages have a face of their own (Sofia Sans, above).
 
 ---
 

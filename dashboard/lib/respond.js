@@ -33,8 +33,10 @@ export function json(res, body, status = 200, headers = {}) {
   res.end(text);
 }
 
+const PAGES = { __proto__: null, '/': '/index.html', '/lanes': '/lanes.html', '/track': '/track.html' };
+
 export async function serveStatic(res, urlPath) {
-  const page = urlPath === '/' ? '/index.html' : urlPath === '/lanes' ? '/lanes.html' : urlPath;
+  const page = PAGES[urlPath] ?? urlPath;
   const rel = normalize(page).replace(/^(\.\.[/\\])+/, '');
   const file = join(PUBLIC, rel);
   if (!file.startsWith(PUBLIC) || !existsSync(file)) {
