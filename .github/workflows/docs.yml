@@ -86,6 +86,7 @@ jobs:
             --max-concurrency 8
             --exclude '^https://github\.com/addisdev/actions-runners/(edit|tree|blob)/'
             --exclude '^https://addisdev\.github\.io/'
+            --exclude '^https://runners\.taylab\.tech/'
             --exclude '^https?://(127\.0\.0\.1|localhost|\[::1\])(:|/|$)'
             --exclude '^https?://[^/]*\.local(:|/|$)'
             --exclude '^https://github\.com/addisdev/actions-runners/(compare|releases/tag)/'

@@ -1,7 +1,7 @@
 # Documentation
 
 **The handbook is published at
-[addisdev.github.io/actions-runners](https://addisdev.github.io/actions-runners/)**,
+[runners.taylab.tech](https://runners.taylab.tech/)**,
 which is the same Markdown as this directory with search, navigation and a
 working link check over it. This index is here for anyone reading the
 repository on GitHub instead.

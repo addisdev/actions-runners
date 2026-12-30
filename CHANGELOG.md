@@ -94,6 +94,8 @@ version numbers (`v0.1.0`, `v0.1.1`, etc.).
 
 ### Changed
 
+- **The documentation has its own address, `runners.taylab.tech`.** Links to the old
+  `addisdev.github.io/actions-runners` pages are sent on to the same page there.
 - **The stuck-queue alert means a stuck queue.** It opened after five minutes, once per
   workflow and cause, so an ordinary busy hour was dozens of alerts that closed by
   themselves. A queue that clears by itself now raises one alert per repository, after

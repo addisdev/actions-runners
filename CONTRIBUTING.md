@@ -127,7 +127,7 @@ failure that produced it.
 ## Documentation
 
 The handbook in `docs/` is published at
-[addisdev.github.io/actions-runners](https://addisdev.github.io/actions-runners/).
+[runners.taylab.tech](https://runners.taylab.tech/).
 Build it the way CI does:
 
 ```bash
