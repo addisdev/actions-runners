@@ -2217,6 +2217,25 @@ describe('the standby lane rule (FLEET_TIERS_STANDBY_LANES)', () => {
     assert.equal(held.decision.standbyLane.hosts[0].slots.heavy, 0);
   });
 
+  // Live 12-30: with only the idle runners drained, 18 busy ones took 24 more jobs to hold in an hour.
+  test('while a job is held, the busy runners stop after their job; at the cap, or for light work only, they do not', () => {
+    const runners = fleet({ ...FULL_PRIMARY, ...FULL_STANDBY, 'studio-app-web-2': working() });
+    const r = step({ runners });
+    assert.deepEqual(onStudio(r, 'drain'), ['studio-app-api', 'studio-app-ios', 'studio-app-web', 'studio-app-web-2']);
+    assert.match(r.decision.actions.find((a) => a.name === 'studio-app-api').reason, /holds 1 job\(s\) over its heavy cap of 2: stops after its current job/);
+    const observed = step({ runners, config: { standbyLanes: 'observe' } });
+    assert.deepEqual(onStudio(observed), []);
+    assert.equal(names(observed.decision.standbyLane.actions, 'drain').length, 4);
+    // A light job's runner takes a long one next, so it stops too; one for light repos stays.
+    const mixed = { 'studio-app-web': working(), 'studio-app-web-2': working(), 'studio-app-ios': working(), 'studio-app-api': working('light') };
+    assert.ok(onStudio(step({ runners: fleet({ ...FULL_PRIMARY, ...mixed }) }), 'drain').includes('studio-app-api'));
+    assert.ok(!onStudio(step({ runners: fleet({ ...FULL_PRIMARY, ...mixed }), repoLanes: { 'o/app-api': { light: 99, heavy: 1 } } }), 'drain').includes('studio-app-api'));
+    // Nothing held any more: a stop still pending is taken back.
+    const stopping = { ...working(), ...owned(), drainState: 'draining' };
+    const cleared = step({ runners: fleet({ ...FULL_PRIMARY, 'studio-app-web': stopping, 'studio-app-api': stopping }) });
+    assert.deepEqual(onStudio(cleared, 'resume'), ['studio-app-api', 'studio-app-web']);
+  });
+
   // A renamed repo answers to both names, so its runners are listed twice.
   test('a runner listed under its repo\'s old and new name counts once and is drained once', () => {
     const twice = (extra) => [runner('studio', 'o/app-old', 1, extra), { ...runner('studio', 'o/app-new', 1, extra), name: 'studio-app-old', dirName: 'app-old' }];
