@@ -1,7 +1,7 @@
 import { test, describe } from 'node:test';
 import assert from 'node:assert/strict';
-import { roleLabel, deriveDrift, extraLabels, shapeRun } from '../lib/state.js';
-import { makeRunner, makeRunner2 } from './fixtures/index.js';
+import { roleLabel, deriveDrift, extraLabels, shapeRun, listenerUptimeMs } from '../lib/state.js';
+import { makeRunner, makeRunner2, makeActiveRun } from './fixtures/index.js';
 
 // ---- roleLabel ---------------------------------------------------------------
 
@@ -155,5 +155,53 @@ describe('shapeRun — the PR head', () => {
   test('a push run has no PR head', () => {
     const r = shapeRun('acme/web', { id: 4, name: 'ci', head_sha: 'abc', status: 'queued', pull_requests: [] });
     assert.equal(r.prHeadSha, null);
+  });
+});
+
+// ---- deriveDrift: a runner woken a moment ago ---------------------------------
+
+describe('deriveDrift — a listener that just started', () => {
+  const offline = (uptime) => deriveDrift({
+    runners: [runner({ launchdState: 'running', ghStatus: 'offline', uptime })], elsewhere: [], active: [], repos: [],
+  }).filter((d) => d.kind === 'offline');
+
+  test('is not called offline while GitHub has yet to list it', () => {
+    assert.equal(offline('00:20').length, 0);
+    assert.equal(offline('02:59').length, 0);
+  });
+
+  test('is called offline once it has had time to connect', () => {
+    assert.equal(offline('03:00').length, 1);
+    assert.equal(offline('01:30:00').length, 1);
+    assert.equal(offline('6-18:39:46')[0].severity, 'critical');
+  });
+
+  test('an unknown age gets no grace', () => {
+    assert.equal(offline(null).length, 1);
+  });
+
+  test('reads every shape of ps etime', () => {
+    assert.equal(listenerUptimeMs({ uptime: '01:05' }), 65_000);
+    assert.equal(listenerUptimeMs({ uptime: '01:00:00' }), 3_600_000);
+    assert.equal(listenerUptimeMs({ uptime: '2-00:00:01' }), 172_801_000);
+    assert.equal(listenerUptimeMs({ uptime: 'n/a' }), null);
+  });
+});
+
+// ---- deriveDrift: a renamed repo ----------------------------------------------
+
+describe('deriveDrift — one run listed under a repo\'s old and new name', () => {
+  const copy = (repo) => makeActiveRun({ id: 77, repo, url: 'https://github.com/acme/new-name/actions/runs/77' });
+  const rows = (active) => deriveDrift({ runners: [], elsewhere: [], active, repos: [] }).filter((d) => d.kind === 'stuck-queue');
+
+  test('is one row, under the name GitHub uses now, in either order', () => {
+    for (const order of [['acme/old-name', 'acme/new-name'], ['acme/new-name', 'acme/old-name']]) {
+      const got = rows(order.map(copy));
+      assert.deepEqual(got.map((d) => d.repo), ['acme/new-name']);
+    }
+  });
+
+  test('two different runs stay two rows', () => {
+    assert.equal(rows([copy('acme/new-name'), { ...copy('acme/new-name'), id: 78 }]).length, 2);
   });
 });

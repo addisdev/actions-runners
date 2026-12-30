@@ -102,6 +102,15 @@ version numbers (`v0.1.0`, `v0.1.1`, etc.).
 
 ### Fixed
 
+- **A runner that was just woken is not "offline".** The tiers controller wakes parked
+  runners all day, and GitHub lists one as offline until its session opens, so each
+  wake-up drew a critical row, and three at once "host unreachable or saturated". A
+  listener now has three minutes to connect first.
+- **A runner on a machine the fleet does not watch gets advice that can work.** Work
+  queued behind one said "run health.sh --repair", which cannot reach it. The row, the
+  alert and the verdict now say to start it on its own machine.
+- **A renamed repository's queued run is one row, not two.** It was listed under the
+  old name and the new one.
 - **A runner of a renamed repository counts once in the standby lane rule.** GitHub answers
   to the old and the new name, so such a runner was listed twice and its one job took two
   of the standby host's slots in the count.

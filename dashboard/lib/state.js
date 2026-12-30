@@ -215,6 +215,28 @@ export function buildRunners({ dirs, ghRunnersByRepo, launchd, processes, runner
 // heartbeat carries the same field).
 const listenerUp = (r) => r.launchdState === 'running' && r.rssMb != null;
 
+// How long a listener has been up, from ps's `etime` ([[dd-]hh:]mm:ss), or null.
+export function listenerUptimeMs(r) {
+  const m = /^(?:(?:(\d+)-)?(\d+):)?(\d+):(\d+)$/.exec(String(r?.uptime ?? '').trim());
+  if (!m) return null;
+  const [d, h, min, s] = m.slice(1).map((x) => Number(x ?? 0));
+  return (((d * 24 + h) * 60 + min) * 60 + s) * 1000;
+}
+
+// A listener this young may still read `offline` on GitHub: it needs a few
+// seconds to open its session, and the list it is judged by was read before
+// that. The tiers controller wakes parked runners all day, so without this
+// every wake-up opened a critical "listener is running locally but GitHub
+// reports it offline", and three at once opened "host unreachable or
+// saturated" (2026-12-30, three woken 02:54:50Z, the alert at 02:55:11Z). A
+// real outage is reported this much later only for a listener that just began.
+export const LISTENER_SETTLE_MS = 3 * 60 * 1000;
+
+const justStarted = (r) => {
+  const up = listenerUptimeMs(r);
+  return up != null && up < LISTENER_SETTLE_MS;
+};
+
 const offlineCandidate = (r) =>
   Boolean(r) && !r.ghUnknown && r.registered !== false && r.ghStatus === 'offline'
   && !r.drainState && r.launchdState === 'running';
@@ -314,7 +336,7 @@ export function deriveDrift({ runners, elsewhere, active, repos, now = Date.now(
     // Not when the host shows the runner alive: GitHub's list is behind, and an
     // `offline` here is a critical alert (or, three at once, `offline-host`).
     if (!intentionallyStopped && r.launchdState === 'running' && r.registered && !r.ghUnknown && r.ghStatus === 'offline'
-      && !gitHubDisagreement(r)) {
+      && !gitHubDisagreement(r) && !justStarted(r)) {
       add('critical', 'offline', r.name,
         'listener is running locally but GitHub reports it offline',
         'the listener is alive but not talking to GitHub — check network and _diag');
@@ -374,8 +396,21 @@ export function deriveDrift({ runners, elsewhere, active, repos, now = Date.now(
   // A run queued while a runner that could take it sits idle is the tell for a
   // label mismatch or a wedged listener. It is otherwise only noticed when
   // somebody wonders why a PR has been yellow for an hour.
+  //
+  // A renamed repo is listed under both names while its runners' .runner files
+  // still say the old one, so its runs come through twice with one id. One
+  // waiting run is one row: the copy whose own URL names its repo, which is the
+  // name GitHub uses now.
+  const namesItself = (run) => String(run.url ?? '').includes(`/${run.repo}/`);
+  const byRunId = new Map();
+  for (const run of active) {
+    if (run.id == null) continue;
+    const seen = byRunId.get(run.id);
+    if (!seen || (!namesItself(seen) && namesItself(run))) byRunId.set(run.id, run);
+  }
   for (const run of active) {
     if (run.status !== 'queued') continue;
+    if (run.id != null && byRunId.get(run.id) !== run) continue;
     // Queue wait is measured from the LATER of created_at and run_started_at.
     // On a re-run, GitHub keeps created_at pinned to the original attempt while
     // run_started_at moves to the new one — so measuring from created_at alone
