@@ -124,6 +124,7 @@ Used by the dashboard and `runs.sh` to group repos.
 | `FLEET_GROUP_IGNORE` | (empty) | Never infer groups for these tokens. |
 | `FLEET_GROUP_MIN` | `2` | Minimum repos sharing a prefix to form a group. |
 | `FLEET_GROUPS` | `on` | Set to `off` to disable grouping entirely. |
+| `FLEET_LANE_NAMES` | (repo names) | Lanes of the [swim lanes page](dashboard.md#swim-lanes), as `repo=Name;prefix-*=Name;*=Name`. The first match wins. |
 
 ## Dashboard daemon variables
 

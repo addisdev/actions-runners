@@ -29,6 +29,29 @@ pinned transitive dependency list and integrity hashes are in
 The copyright and complete MIT license text are retained at the top of the
 vendored source file.
 
+## three.js
+
+| Field | Value |
+|---|---|
+| Location | `dashboard/public/vendor/three-0.170.0/` |
+| Purpose | Draws the swim lanes page (`/lanes`) |
+| License | MIT, in `LICENSE.txt` beside it |
+| Network behaviour | None |
+
+Unmodified files of the `three` npm package 0.170.0: the minified module build
+and the nine example modules the page's glow needs. No other page loads it.
+
+## Sofia Sans
+
+| Field | Value |
+|---|---|
+| Source | https://github.com/lettersoup/Sofia-Sans |
+| Bundled at | `dashboard/public/vendor/fonts/` |
+| License | SIL Open Font License 1.1, in `OFL-SofiaSans.txt` beside it |
+
+Sofia Sans and Sofia Sans Extra Condensed, the latin subsets in variable-weight
+`woff2` from the Google Fonts CDN. Only the swim lanes page uses them.
+
 ## GitHub Actions Runner binary
 
 | Field | Value |
@@ -69,8 +92,8 @@ Each licence travels with its font as `docs/figures/fonts/OFL-Inter.txt` and
 `docs/figures/fonts/OFL-JetBrainsMono.txt`. Both files are the latin subset in
 variable-weight `woff2`, taken from the Google Fonts CDN.
 
-Neither font is used by the dashboard, which renders in the system stack and
-loads no font at all.
+Neither font is used by the dashboard, which renders in the system stack. Its
+swim lanes page has a face of its own (Sofia Sans, above).
 
 ---
 

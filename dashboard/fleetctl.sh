@@ -120,6 +120,7 @@ cmd_install() {
     <key>FLEET_GROUP_IGNORE</key><string>${FLEET_GROUP_IGNORE:-}</string>
     <key>FLEET_GROUP_MIN</key><string>${FLEET_GROUP_MIN:-2}</string>
     <key>FLEET_GROUPS</key><string>${FLEET_GROUPS:-on}</string>
+    <key>FLEET_LANE_NAMES</key><string>${FLEET_LANE_NAMES:-}</string>
     <key>FLEET_CEILING</key><string>${FLEET_CEILING:-3}</string>
     <!-- The hooks' admission settings, so the verdict and alerts judge holds
          against the limits the hooks actually enforce. -->

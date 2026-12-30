@@ -307,7 +307,20 @@ whenever the mode is not `off`, and `diagnose_repo` repeats it.
 
 Server-Sent Events stream. The browser subscribes to this for live updates.
 Each event is a full `GET /api/state` payload. With `?view=glance`, each event
-is a `GET /api/glance` payload instead.
+is a `GET /api/glance` payload instead. With `?view=beat`, each event is only
+`{"ts": …}`: something changed, ask for what you need.
+
+### `GET /api/lanes?minutes=15`
+
+Every job of the last `minutes` (1 to 1440) that is open or finished in that
+time, as the numbers the [swim lanes page](dashboard.md#swim-lanes) draws:
+`{ "t0", "now", "collectedAt", "runs", "jobs", "eta" }`. A run is
+`[id, lane, repo, workflow, pr, branch, title]`. A job is `[id, index in runs,
+name, queued, started, running since, finished, result, host]`, in whole seconds
+after `t0`; `started` is when a runner took it and `running since` when the
+admission hook let it work, `result` is `s`, `f` or `c` and empty while it is
+open. Every open job is in every answer, so one that is missing has ended.
+`eta` is the expected wait in seconds per queued run. No GitHub call.
 
 ### `GET /api/glance`
 

@@ -116,6 +116,15 @@
 !dashboard/public/assets/*.png
 !dashboard/public/vendor/
 !dashboard/public/vendor/*.js
+!dashboard/public/vendor/fonts/
+!dashboard/public/vendor/fonts/*.woff2
+!dashboard/public/vendor/fonts/*.txt
+!dashboard/public/vendor/three-*/
+!dashboard/public/vendor/three-*/*.js
+!dashboard/public/vendor/three-*/*.txt
+!dashboard/public/vendor/three-*/addons/
+!dashboard/public/vendor/three-*/addons/*/
+!dashboard/public/vendor/three-*/addons/*/*.js
 
 # The test suite. Un-ignored for the same reason the source is: a released
 # project whose tests are missing cannot be verified by whoever clones it, and
