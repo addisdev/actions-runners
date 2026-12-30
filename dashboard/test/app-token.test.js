@@ -130,6 +130,16 @@ describe('GitHub with an App', () => {
   test('lists what the App is installed on, newest push first', () => withGitHub({ answer: () => ({ repositories: [{ name: 'a', pushed_at: '2026-01-01T00:00:00Z' }, { name: 'b', pushed_at: '2026-02-01T00:00:00Z' }] }) }, async ({ gh, api }) => {
     assert.deepEqual((await gh.ownedRepos()).map((r) => r.name), ['b', 'a']); assert.match(api()[0].path, /^\/installation\/repositories/);
   }));
+  test('a watched organization is listed after the owner, and one that is down keeps its last list', () => {
+    let down = false; const answer = (p) => (p.startsWith('/orgs/acme/') ? [{ name: 'p', full_name: 'acme/p' }, { name: 'a', full_name: 'o/a' }] : { repositories: [{ name: 'a', full_name: 'o/a' }] });
+    return withGitHub({ answer, fail: (t, p) => (down && p.startsWith('/orgs/') ? [404, 'Not Found'] : null) }, async ({ gh, logs, api }) => {
+      const names = async () => (await gh.ownedRepos()).map((r) => r.full_name);
+      assert.deepEqual(await names(), ['o/a']); assert.ok(!api().some((c) => c.path.startsWith('/orgs/')), 'off until an organization is named');
+      gh.watchOwners = ['acme']; assert.deepEqual(await names(), ['o/a', 'acme/p']);
+      down = true; assert.deepEqual(await names(), ['o/a', 'acme/p']); assert.match(logs.at(-1), /could not list acme's/);
+      assert.deepEqual(['acme/p', 'ACME/p', 'o/a', 'acme-two/p', null].map((r) => gh.watchOnly(r)), [true, true, false, false, false]);
+    });
+  });
   test('without an App nothing changes', () => withGitHub({}, async ({ api }) => { const gh = new GitHub({}); gh.token = 'me'; await gh.get('repos/o/r'); assert.equal(api()[0].auth, 'Bearer me'); assert.equal(gh.window.spent, 1); assert.ok(!('who' in gh.windows.list[0])); }));
 });
 

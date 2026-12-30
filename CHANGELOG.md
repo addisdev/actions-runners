@@ -10,6 +10,11 @@ version numbers (`v0.1.0`, `v0.1.1`, etc.).
 
 ### Added
 
+- **Repositories you publish under an organization stay in the picture.** Name the
+  organization in `FLEET_WATCH_OWNERS` and its public repositories are listed, polled and
+  kept in history beside your own, so moving one there does not end its CI history. They
+  are read only: no runner is registered for them, and the billing guard, which checks one
+  account, leaves them out. Empty by default. See `docs/configuration.md`.
 - **Swim lanes: every job as a swimmer, live.** `/lanes` on the dashboard draws the
   fleet as a pool with a lane per app. A queued job stands on the deck, a held one
   crouches on the block, a running one swims, and the distance swum is the time done.
