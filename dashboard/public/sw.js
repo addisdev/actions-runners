@@ -101,7 +101,11 @@ self.addEventListener('fetch', (event) => {
 
   if (url.pathname.startsWith('/api/') || url.pathname === '/metrics') return;
 
-  // Every navigation is the one-page shell; the hash picks the tab.
+  // Swim lanes is a page of its own and shows only what is live, so it is never
+  // kept. Filed under '/' like other navigations, it would replace the shell.
+  if (/^\/(lanes|vendor\/three-)/.test(url.pathname)) return;
+
+  // Every other navigation is the one-page shell; the hash picks the tab.
   const key = request.mode === 'navigate' ? '/' : url.pathname;
   event.respondWith(networkFirst(request, CACHE_SHELL, key, NETWORK_TIMEOUT_MS));
 });

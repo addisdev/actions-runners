@@ -39,6 +39,8 @@ export function setSnapshotSource(fn) { getSnapshot = fn; }
 const storedToken = () => Boolean(localStorage.getItem(TOKEN_KEY));
 // "Can this browser act?" — a stored token the daemon has refused does not count.
 export const hasToken = () => storedToken() && !tokenRejected;
+// A daemon that runs read-only, or a proxy in front of it that lets nothing but reads through.
+export const readOnly = () => Boolean(catalogue?.readOnly);
 
 // For the token-gated GET endpoints — currently the diagnostic bundle — which
 // are fetched rather than linked, because an <a href> cannot carry a header.
@@ -47,7 +49,10 @@ export const authHeaders = () => {
   return token ? { authorization: `Bearer ${token}` } : {};
 };
 
+const READ_ONLY = 'this dashboard is read-only here, so its buttons do nothing';
+
 export async function act(action, args = {}) {
+  if (readOnly()) return { ok: false, error: READ_ONLY };
   const token = localStorage.getItem(TOKEN_KEY);
   if (!token) return { ok: false, error: 'this device is locked — pair it or enter the control token in the Control tab' };
   busy = action;
@@ -78,6 +83,7 @@ export async function act(action, args = {}) {
 // confirmation text, e.g. which jobs will finish first. `onStart` runs once
 // confirmed, before an action that may take a while to answer.
 export async function confirmAct(action, args = {}, { detail = null, onStart = null } = {}) {
+  if (readOnly()) return act(action, args); // says so, and asks nothing first
   const def = catalogue?.actions?.find((a) => a.id === action);
   const text = [def?.confirm, detail].filter(Boolean).join('\n\n');
   if (text && !window.confirm(`${def?.label ?? action}\n\n${text}\n\nProceed?`)) return null;

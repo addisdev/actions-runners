@@ -769,7 +769,7 @@ function renderVerdictBanner(s) {
   el.className = `verdict-banner tone-${v.tone ?? 'unknown'}`;
   const next = v.next;
   let action = null;
-  if (next?.kind === 'action' && next.action) {
+  if (next?.kind === 'action' && next.action && !control.readOnly()) {
     action = h('button', { type: 'button', class: 'verdict-next', text: next.label,
       onclick: () => control.confirmAct(next.action) });
   } else if (next?.kind === 'url' && next.url) {
@@ -1661,7 +1661,7 @@ document.querySelectorAll('#bottom-nav .bnav-btn').forEach((btn) => {
 });
 
 // More sheet secondary tab buttons
-document.querySelectorAll('.more-sheet-btn').forEach((btn) => {
+document.querySelectorAll('.more-sheet-btn[data-view]').forEach((btn) => {
   btn.addEventListener('click', () => {
     closeMoreSheet();
     setView(btn.dataset.view);
