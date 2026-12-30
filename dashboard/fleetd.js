@@ -315,7 +315,9 @@ const ha = new HaCoordinator({
 });
 const db = openDb(CONFIG.db);
 const settings = createSettings(db);
-const gh = new GitHub({ log, app: AppToken.fromEnv() });
+const gh = new GitHub({
+  log, app: AppToken.fromEnv(), watchOwners: (process.env.FLEET_WATCH_OWNERS ?? '').split(/[\s,]+/).filter(Boolean),
+});
 // GitHub's events, when a door for them is set up (hook-door.mjs). Without one the
 // feed is never healthy, everything is always due, and the fast loop polls.
 const feed = new HookFeed({ covered: (repo) => gh.installedOn?.has(repo.toLowerCase()) ?? false });
@@ -421,14 +423,15 @@ function billingGuardView() {
 
 async function maybeBillingGuard(now = Date.now()) {
   if (!settings.get('billingGuard') || billingGuardRunning || !guardDue(billingGuardResult, now)) return;
-  const account = guardAccount(settings.get('billingGuardAccount'), repoRoster);
+  const repos = repoRoster.filter((r) => !gh.watchOnly(r.fullName));
+  const account = guardAccount(settings.get('billingGuardAccount'), repos);
   if (!account) return;
   billingGuardRunning = true;
   try {
     const result = await runBillingGuard({
       gh,
       account,
-      repos: repoRoster,
+      repos,
       now,
       config: {
         exempt: settings.get('billingGuardExempt'),
@@ -2820,7 +2823,8 @@ async function fastTick(progress = null) {
     // already served by an agent runner is not recommended for another one here.
     sizing: sizeFleet({
       runners: fleetRunners,
-      active,
+      // A watched organization's queue is shown and counted; a runner is never registered for it.
+      active: active.filter((a) => !gh.watchOnly(a.repo)),
       concurrency: concurrencyCache,
       limits: settings.limits(),
       includeUnserved: settings.get('provisionUnserved'),

@@ -111,6 +111,8 @@ cmd_install() {
     <key>FLEET_GITHUB_APP_INSTALLATION_ID</key><string>${FLEET_GITHUB_APP_INSTALLATION_ID:-}</string>
     <key>FLEET_HOOK_SECRET_FILE</key><string>${FLEET_HOOK_SECRET_FILE:-}</string>
     <key>FLEET_GITHUB_APP_SHARE</key><string>${FLEET_GITHUB_APP_SHARE:-0.8}</string>
+    <!-- Organizations whose public repositories are read, never served runners. -->
+    <key>FLEET_WATCH_OWNERS</key><string>${FLEET_WATCH_OWNERS:-}</string>
     <key>FLEET_ADMISSION_LOG</key><string>${FLEET_ADMISSION_LOG:-$HERE/logs/admission.ndjson}</string>
     <key>FLEET_SHM_LOG</key><string>${FLEET_SHM_LOG:-$HERE/logs/shm.ndjson}</string>
     <key>FLEET_SHM_LOW_FREE</key><string>${FLEET_SHM_LOW_FREE:-4}</string>

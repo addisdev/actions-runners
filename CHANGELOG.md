@@ -10,6 +10,11 @@ version numbers (`v0.1.0`, `v0.1.1`, etc.).
 
 ### Added
 
+- **Repositories you publish under an organization stay in the picture.** Name the
+  organization in `FLEET_WATCH_OWNERS` and its public repositories are listed, polled and
+  kept in history beside your own, so moving one there does not end its CI history. They
+  are read only: no runner is registered for them, and the billing guard, which checks one
+  account, leaves them out. Empty by default. See `docs/configuration.md`.
 - **What share of pushes is green the first time.** `cockpit speed` and `/api/speed`
   show how many of the commits pushed to pull requests had a green first CI run, for
   the fleet and for the five repositories with the most commits, and how many were

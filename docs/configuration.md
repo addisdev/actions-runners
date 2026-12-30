@@ -167,6 +167,7 @@ that `fleetctl.sh install` writes. To change after install:
 | `FLEET_GITHUB_APP_KEY_FILE` | (empty) | The App's private key, a file only this user can read (`chmod 600`; anything looser is refused). | No |
 | `FLEET_GITHUB_APP_INSTALLATION_ID` | (empty) | Which installation, when the App has more than one. | No |
 | `FLEET_GITHUB_APP_SHARE` | `0.8` | `FLEET_GITHUB_SHARE`, for the App's allowance. | No |
+| `FLEET_WATCH_OWNERS` | (empty) | GitHub organizations, separated by spaces, whose public repositories are listed, polled and kept in history beside your own. They are read only: no runner is registered for them, and the billing guard leaves them out. For work you publish under an organization while the runners serve your account. Carried into the plist from `fleet.env` by `fleetctl.sh install`. | No |
 | `FLEET_HOOK_URL` | (empty) | The public https address GitHub sends the App's events to. With it and `FLEET_HOOK_SECRET_FILE` set, `fleetctl.sh install` also starts the door (`hook-door.mjs`), and the fast loop asks GitHub only what the events did not say. Empty means polling. See [GitHub App](github-app.md#events-instead-of-polling). | No |
 | `FLEET_HOOK_SECRET_FILE` | (empty) | The App's webhook secret, a file only this user can read. Every event is checked against it, by the door and again by the daemon. | No |
 | `FLEET_HOOK_PORT` | `7879` | The loopback port the door listens on; the tunnel's target. | No |
