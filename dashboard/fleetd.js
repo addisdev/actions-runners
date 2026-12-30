@@ -3263,7 +3263,7 @@ async function runTiers(snap, localRunners, now, causeFor) {
   const sl = decision.standbyLane;
   if (sl) {
     const verb = sl.mode === 'observe' ? 'would ' : '';
-    const what = sl.actions.length ? sl.actions.map((a) => `${verb}${a.action} ${a.name}`).join(', ') : 'no runner changes';
+    const what = sl.actions.length ? sl.actions.map((a) => `${verb}${a.action} ${a.name}`).sort().join(', ') : 'no runner changes';
     const full = sl.hosts.map((h) => `${h.name} heavy ${h.running}/${h.cap}${h.held ? ` +${h.held} held` : ''}, ${h.waiting} run(s) waiting`).join('; ') || 'no standby lane full';
     const laneSig = `${sl.mode}|${sl.hosts.map((h) => h.id).join()}|${what}`;
     if (laneSig !== tiersStandbyLaneSignature && (sl.mode !== 'off' || tiersStandbyLaneSignature)) log(`standby lane[${sl.mode}]: ${full}; ${what}`);
