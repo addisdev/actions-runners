@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url';
 import { openDb } from '../lib/db.js';
 import { createDbReadWorker } from '../lib/db-read-worker.js';
 import { buildLanes, laneNamer } from '../lib/lanes.js';
+import { serveStatic } from '../lib/respond.js';
 
 const NOW = Date.parse('2026-12-29T20:00:00Z');
 const SINCE = NOW - 15 * 60_000;
@@ -105,12 +106,24 @@ describe('the page', () => {
   const PUBLIC = join(dirname(fileURLToPath(import.meta.url)), '..', 'public');
   const read = (f) => readFileSync(join(PUBLIC, f), 'utf8');
   test('loads nothing from another site', () => {
-    for (const f of ['lanes.html', 'lanes.css', 'lanes.js', 'lanes-scene.js']) {
+    for (const f of ['lanes.html', 'track.html', 'lanes.css', 'lanes.js', 'lanes-kit.js', 'lanes-people.js', 'lanes-scene.js', 'lanes-track.js']) {
       const away = (read(f).match(/https?:\/\/[^\s"'`)]+/g) ?? []).filter((u) => !u.startsWith('https://github.com/'));
       assert.deepEqual(away, [], f);
     }
   });
-  test('the service worker does not file it as the dashboard\'s shell', () => {
-    assert.match(read('sw.js'), /\(lanes\|vendor\\\/three-\)[^\n]*return;/);
+  test('the pool and the track have the same controls', () => {
+    const ids = (f) => [...read(f).matchAll(/ (?:id|data-c|data-s)="[^"]*"/g)].map((m) => m[0]);
+    assert.deepEqual(ids('track.html'), ids('lanes.html'));
+  });
+  test('/lanes and /track are served without their extension', async () => {
+    for (const [path, title] of [['/lanes', 'CI lanes'], ['/track', 'CI track']]) {
+      let status = 0, body = '';
+      await serveStatic({ writeHead: (s) => { status = s; }, end: (b) => { body = String(b); } }, path);
+      assert.equal(status, 200, path);
+      assert.match(body, new RegExp(`<title>${title}</title>`));
+    }
+  });
+  test('the service worker does not file either page as the dashboard\'s shell', () => {
+    assert.match(read('sw.js'), /\(lanes\|track\|vendor\\\/three-\)[^\n]*return;/);
   });
 });

@@ -194,6 +194,26 @@ together. `FLEET_LANE_NAMES` ([Configuration](configuration.md)) renames and
 joins them. The page needs WebGL for the pool; without it, and for screen
 readers, the lists under the pool hold every job as text.
 
+## Track
+
+**Track** in the header (`/track`) is the other view of the same jobs: a stadium at
+night, one lane per app, the 8 busiest and the others together (6 on a phone).
+Queued jobs warm up behind the start and jobs held by the admission hook are down in
+their starting blocks. A running job runs one lap against the clock: how far
+around it is, is how much of its usual time has passed, and the dashed lines are a
+quarter, half and three quarters of it. One that runs long gets tired and slows to a
+heavier stride. The vest, the streak and the glow have the color of the kind of job,
+and the bib has the number of the pull request.
+
+The finish is on the far side, in front of the stand. Whoever is over it walks it off
+around the last bend, newest nearest the line; one that failed wears red and is bent
+over, hands on knees. The board along the stand has the latest results. The stand is
+the last 12 hours, as in the pool: point at a column for its numbers, click it to
+replay from there. **Blocks**, **Finish**, **Run along** and **Head on** go down to the
+track, and **Tour** goes round all of them.
+
+Everything else works as on the swim lanes page, and each page links to the other.
+
 ## Queue diagnosis causes
 
 | Cause | Meaning | Autoscale eligible? |

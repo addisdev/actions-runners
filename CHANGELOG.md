@@ -10,6 +10,12 @@ version numbers (`v0.1.0`, `v0.1.1`, etc.).
 
 ### Added
 
+- **Track: the same jobs as runners in a stadium.** `/track` on the dashboard is a second
+  live view beside the swim lanes. Each app has a lane, queued jobs warm up behind the
+  start, held ones are down in the blocks, and a running job runs one lap: the distance
+  run is the time done. Finishers walk it off past the line, in red when the job failed,
+  and the stand holds the last 12 hours, to replay from any column. It reads the same
+  `GET /api/lanes`. See `docs/dashboard.md`.
 - **A full standby host stops taking jobs it can only hold.** The controller drains the
   primary's idle runners while its heavy lane is full, so jobs wait in GitHub's queue and
   not against their own timeout. The standby host had no such rule: its runners stayed

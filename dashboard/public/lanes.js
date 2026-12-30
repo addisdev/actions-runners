@@ -1,13 +1,20 @@
-// The swim lanes page: every CI job as a person at a pool, one lane per app, live.
-// Queued stands on the deck, held crouches on the block, running swims, finished
-// touches the wall. /api/lanes has the jobs, /api/stream?view=beat says when to
-// ask again, and lanes-scene.js draws.
+// Every CI job as a person, one lane per app, live: swimmers in a pool on /lanes,
+// runners on a track on /track. Queued stands behind the start, held crouches at it,
+// running races, finished crosses the line. /api/lanes has the jobs, and
+// /api/stream?view=beat says when to ask again. This file decides who is where in
+// their lane; lanes-scene.js draws the pool and lanes-track.js the track.
 const $ = (i) => document.getElementById(i),
   still = matchMedia('(prefers-reduced-motion:reduce)').matches;
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => '&#' + c.charCodeAt(0) + ';');
 const clamp = (v, a, b) => Math.max(a, Math.min(b, v)),
   mix = (a, b, k) => a + (b - a) * k;
 const dur = (s) => (s < 60 ? Math.round(s) + 's' : s < 3600 ? Math.round(s / 60) + 'm' : (s / 3600).toFixed(1) + 'h');
+// What differs between the two: how many lanes fit, how high people stand and are
+// pointed at, and the words.
+const VIEW =
+  document.body.dataset.view === 'track'
+    ? { scene: '/lanes-track.js', lanes: innerWidth < 640 ? 7 : 9, deck: 0, block: 0, walk: true, hours: 2.3, hit: [0.95, 1, 0.55], fan: 1.05, ride: 'Run along', out: 'out on the track', what: 'track' }
+    : { scene: '/lanes-scene.js', lanes: 17, deck: 0.35, block: 0.82, hours: 1, hit: [0.2, 0.5, 1], fan: 0.75, ride: 'Swim along', out: 'in the water', what: 'pool' };
 const C = { run: '166,243,242', hold: '179,188,255', fail: '255,122,107', off: '111,133,140' };
 const KIND = [
   ['Tests', '#ff92dc'],
@@ -46,9 +53,9 @@ const about = (j) => {
 };
 // Times are seconds after T0. START and END are the ends of the half day the
 // page keeps, and END is always now by the server's clock. `live` means T is
-// END; otherwise the pool shows T, moving (`playing`) or stopped.
+// END; otherwise the page shows T, moving (`playing`) or stopped.
 const OTHER = 'Everything else',
-  MAX_LANES = 17,
+  MAX_LANES = VIEW.lanes,
   KEEP = 43200;
 let T0 = 0,
   skew = 0,
@@ -73,7 +80,7 @@ const nowT = () => (Date.now() + skew - T0) / 1000,
   moving = () => live || playing;
 
 let G = null;
-/* ---------- the pool: jobs become people, the scene draws them ---------- */
+/* ---------- jobs become people, the scene draws them ---------- */
 const top2 = $('top'),
   g = top2.getContext('2d'),
   pool = $('pool'),
@@ -84,7 +91,7 @@ let W = 0,
   hover = null,
   intro = still ? 0 : 2.2,
   hero = null,
-  P = { L: 43, Z: 45, dl: 13.5, dr: 10.4, nx: -18.6, re: 9, rf: 7 },
+  P = { L: 43, Z: 45, dl: 13.5, nx: -18.6, re: 9, rf: 7 },
   fans = new Map(),
   day = [],
   per = 10,
@@ -104,7 +111,7 @@ function size() {
     P = G.P;
   }
 }
-const who = (j) => (j.app === OTHER ? j.short : j.app);
+const who = (j) => (j.app === OTHER ? j.home : j.app);
 const at = (j, t) => (j.c > t || (j.e != null && j.e <= t) ? 0 : j.s == null || j.s > t ? 1 : j.h == null || j.h > t ? 2 : 3); // 1 queued, 2 holding, 3 running
 const hit = (j) => (!pick || j.app === pick) && (kind == null || j.kind === kind) && (!word || j.text.includes(word));
 function prog(j, t) {
@@ -181,7 +188,7 @@ function tick(dt, jump) {
             views.delete(j);
           }
         } else if (!v && !jump && j.s != null && (j.e > lastT || j.news)) {
-          const n = { j, k: 1, x: -1.2, y: 0.8, z: L.z + L.h / 2, a: 1, sc: 0.7 };
+          const n = { j, k: 1, x: -1.2, y: VIEW.block, z: L.z + L.h / 2, a: 1, sc: 0.7 };
           enter(n, j);
           n.k = 4;
           views.set(j, n);
@@ -200,7 +207,7 @@ function tick(dt, jump) {
     else L.n++;
     let v = views.get(j);
     if (!v) {
-      v = { j, k: a, x: -P.dl - 1, y: 0.35, z: L.z + L.h / 2, a: jump ? 1 : 0, p: 0, sc: 0.7 };
+      v = { j, k: a, x: -P.dl - 1, y: VIEW.deck, z: L.z + L.h / 2, a: jump ? 1 : 0, p: 0, sc: 0.7 };
       views.set(j, v);
       if (a === 3) {
         enter(v, j, jump);
@@ -241,7 +248,7 @@ function tick(dt, jump) {
       const v = views.get(j),
         c = Math.floor(i / hr);
       v.tx = c ? -2.5 - (c - 1) * hs : -1.1;
-      v.ty = c ? 0.35 : 0.82;
+      v.ty = c ? VIEW.deck : VIEW.block;
       v.tz = mid + ((i % hr) - (hr - 1) / 2) * 0.8;
       v.ts = 0.78;
     });
@@ -259,7 +266,7 @@ function tick(dt, jump) {
     L.q.forEach((j, i) => {
       const v = views.get(j);
       v.tx = x0 - (Math.floor(i / rows) + 0.5) * c;
-      v.ty = 0.35;
+      v.ty = VIEW.deck;
       v.tz = mid + ((i % rows) - (rows - 1) / 2) * c;
       v.ts = Math.min(0.74, c * 0.9);
     });
@@ -296,6 +303,7 @@ function tick(dt, jump) {
     if (v.k === 4 && v.p >= 1) {
       L.slots[v.s] = null;
       views.delete(j);
+      j.last = v; // where they crossed the line
       L.flash = 1;
       L.fr = j.r;
       L.when = A;
@@ -335,12 +343,16 @@ function seat(dt, jump) {
     for (let i = 0; i < Math.min(L.done.length, wide * P.re); i++) {
       const j = L.done[i],
         row = Math.floor(i / wide),
-        [x, y] = G.endRow(row),
+        spot = G.endRow(row, L);
+      if (!spot) break; // the lane is full
+      const [x, y] = spot,
         z = mid + ((i % wide) - (wide - 1) / 2) * 0.6 + (((j.id % 7) - 3) / 3) * 0.05;
       let f = fans.get(j);
       if (!f) {
         const fresh = !jump && T - j.e < Math.max(90, speed);
-        f = { j, x: fresh ? P.L + 0.4 : x, y: fresh ? 0.35 : y, z: fresh ? mid : z, a: jump ? 1 : 0, up: 0, dn: 0, lum: 1 };
+        f = { j, x: fresh ? P.L + 0.4 : x, y: fresh ? VIEW.deck : y, z: fresh ? mid : z, a: jump ? 1 : 0, up: 0, dn: 0, lum: 1 };
+        // on the track nobody appears out of nowhere: they slow down and walk on
+        if (VIEW.walk && fresh && j.last) Object.assign(f, { x: j.last.x, z: j.last.z, w: j.last.w, sc: j.last.sc, ms: 3, a: 1 });
         fans.set(j, f);
       }
       f.turn = turn;
@@ -387,7 +399,7 @@ function fill() {
   per = Math.max(1, Math.ceil(full[Math.floor(n * 0.8)] / P.rf));
   const left = { s: 0, f: 0, c: 0 };
   for (const o of c) {
-    o.x = -P.dl + ((o.from + w / 2 - START) / KEEP) * (P.L + P.dl + P.dr);
+    o.at = (o.from + w / 2 - START) / KEEP; // how far along the stand
     for (const r of ['f', 'c', 's']) {
       left[r] += o[r] / per;
       while (left[r] >= 0.5) {
@@ -548,7 +560,7 @@ function direct(ms) {
   if (!G) return;
   if (lit) G.spot(lit.x + (lit.k >= 3 ? -0.25 * lit.sc : 0), lit.z, lit.k >= 3 ? 1.75 * lit.sc : 0.9, 1);
   else G.spot(null);
-  if (rides()) G.hero(hero);
+  if (rides()) G.hero((VIEW.walk && hero && !views.has(hero.j) && fans.get(hero.j)) || hero);
 }
 function paint() {
   g.clearRect(0, 0, W, H);
@@ -563,10 +575,8 @@ function paint() {
   g.lineJoin = 'round';
   if (!near3()) {
     // the hours, over the long stand
-    const [hz, hy] = G.farRow(P.rf - 1),
-      d = new Date(T0 + START * 1000),
-      len = P.L + P.dl + P.dr,
-      ends = G.project(-P.dl, hy, hz)[0] - G.project(P.L + P.dr, hy, hz)[0];
+    const d = new Date(T0 + START * 1000),
+      wide = G.onDay(1, P.rf - 1)[0] - G.onDay(0, P.rf - 1)[0];
     d.setMinutes(0, 0, 0);
     g.font = '500 14px "Sofia Sans",system-ui,sans-serif';
     g.textAlign = 'center';
@@ -575,8 +585,8 @@ function paint() {
       d.setHours(d.getHours() + 1);
       const s = (d - T0) / 1000,
         f = (s - START) / (END - START);
-      if (!G.settled() || f > 0.97 || f < 0.03 || d.getHours() % (ends > -520 ? 3 : 2)) continue;
-      const p = G.project(f * len - P.dl, hy + 1, hz - 1);
+      if (!G.settled() || f > 0.97 || f < 0.03 || d.getHours() % (wide < 520 ? 3 : 2)) continue;
+      const p = G.onDay(f, P.rf - 1, VIEW.hours);
       g.fillText(d.toLocaleTimeString([], { hour: 'numeric' }), p[0], p[1] - 7);
     }
     g.font = '600 21px "Sofia Sans Extra Condensed","Arial Narrow",sans-serif';
@@ -653,7 +663,7 @@ function caption() {
     n = J.reduce((x, k) => x + (k !== j && k.run === j.run && at(k, T) === 3), 0),
     col = a ? (a === 2 ? '--hold' : '--run') : j.r === 'f' ? '--fail' : '--run',
     P0 = a === 3 ? v.p * 100 : a ? 0 : 100;
-  const h = `<i style="--k:${KIND[j.kind][1]}"></i><div><b>${esc(about(j))}</b><div><span>${esc(who(j))}, ${esc(j.say)}${j.pr ? ' #' + j.pr : ''}<q>. </q></span><span><em style="--s:var(${col})">${say(j)}</em>${n && a ? `. ${n} more from this run in the water` : ''}</span></div></div><u style="--s:var(${col});--p:${P0.toFixed(1)}%"></u>`;
+  const h = `<i style="--k:${KIND[j.kind][1]}"></i><div><b>${esc(about(j))}</b><div><span>${esc(who(j))}, ${esc(j.say)}${j.pr ? ' #' + j.pr : ''}<q>. </q></span><span><em style="--s:var(${col})">${say(j)}</em>${n && a ? `. ${n} more from this run ${VIEW.out}` : ''}</span></div></div><u style="--s:var(${col});--p:${P0.toFixed(1)}%"></u>`;
   if (h !== capHtml) c.innerHTML = capHtml = h;
 }
 $('cap').onclick = (e) => {
@@ -677,9 +687,9 @@ function near(x, y) {
   let b = null,
     d = near3() ? 60 : 17;
   for (const v of views.values()) {
-    const p = G.project(v.x, v.k < 3 ? v.y + v.sc * 0.8 : 0.2, v.z);
+    const p = G.project(v.x, v.k < 3 ? v.y + v.sc * 0.8 : VIEW.hit[0], v.z);
     if (p[2] < 0) continue;
-    const q = Math.hypot((p[0] - x) * (v.k >= 3 ? 0.5 : 1), p[1] - y);
+    const q = Math.hypot((p[0] - x) * (v.k >= 3 ? VIEW.hit[1] : 1), (p[1] - y) * (v.k >= 3 ? VIEW.hit[2] : 1));
     if (q < d * (v === hover ? 1.7 : 1)) {
       d = q;
       b = v;
@@ -688,7 +698,7 @@ function near(x, y) {
   if (cam === 'under') return b;
   if (b && d < 9) return b;
   for (const f of fans.values()) {
-    const p = G.project(f.x, f.y + 0.75, f.z),
+    const p = G.project(f.x, f.y + VIEW.fan, f.z),
       q = Math.hypot(p[0] - x, p[1] - y);
     if (p[2] > 0 && q < d * (f === hover ? 1.7 : 1)) {
       d = q;
@@ -700,13 +710,11 @@ function near(x, y) {
 function column(x, y) {
   // the few minutes of the long stand under the pointer
   if (!G || cam === 'under' || !day.length) return null;
-  const [z0, y0] = G.farRow(0),
-    [z1, y1] = G.farRow(P.rf - 1);
   let b = null,
     d = 14;
   for (const o of day) {
-    const lo = G.project(o.x, y0, z0),
-      hi = G.project(o.x, y1 + 0.9, z1);
+    const lo = G.onDay(o.at, 0),
+      hi = G.onDay(o.at, P.rf - 1, 0.9);
     if (lo[2] < 0 || hi[2] < 0 || y > lo[1] + 3 || y < hi[1] - 3) continue;
     const q = Math.abs(mix(lo[0], hi[0], (lo[1] - y) / Math.max(1, lo[1] - hi[1])) - x);
     if (q < d) {
@@ -839,7 +847,7 @@ function show(j, again) {
     on = j.s != null && j.s <= T,
     h = on ? Math.min(T, j.h ?? T) - j.s : 0,
     ran = on && j.h != null && j.h <= T ? Math.min(T, j.e ?? T) - j.h : 0;
-  c.innerHTML = `<button id="shut" aria-label="Close">×</button><h3>${esc(about(j))}</h3><p>${esc(who(j))}, ${esc(j.say)}</p><div class="seg"><u style="flex:${q || 0.01};background:#c9d6da"></u><u style="flex:${h || 0.01};background:var(--hold)"></u><u style="flex:${ran || 0.01};background:var(--run)"></u></div><div class="key"><span><b>${dur(q)}</b>queued</span><span><b>${dur(h)}</b>holding</span><span><b>${dur(ran)}</b>running</span></div><p style="margin:12px 0 0">${say(j)}. ${esc(j.short)}, ${esc(j.wf)}${j.pr ? `, #${j.pr}` : ''}${j.br ? `, ${esc(j.br)}` : ''}${on && j.host ? `, on ${esc(j.host)}` : ''}.</p>${at(j, T) === 3 && G ? '<button id="ride">Swim along</button>' : ''}<a href="https://github.com/${j.repo.split('/').map(encodeURIComponent).join('/')}/actions/runs/${j.run}/job/${j.id}" target="_blank" rel="noopener">Open on GitHub</a>`;
+  c.innerHTML = `<button id="shut" aria-label="Close">×</button><h3>${esc(about(j))}</h3><p>${esc(who(j))}, ${esc(j.say)}</p><div class="seg"><u style="flex:${q || 0.01};background:#c9d6da"></u><u style="flex:${h || 0.01};background:var(--hold)"></u><u style="flex:${ran || 0.01};background:var(--run)"></u></div><div class="key"><span><b>${dur(q)}</b>queued</span><span><b>${dur(h)}</b>holding</span><span><b>${dur(ran)}</b>running</span></div><p style="margin:12px 0 0">${say(j)}. ${esc(j.short)}, ${esc(j.wf)}${j.pr ? `, #${j.pr}` : ''}${j.br ? `, ${esc(j.br)}` : ''}${on && j.host ? `, on ${esc(j.host)}` : ''}.</p>${at(j, T) === 3 && G ? `<button id="ride">${VIEW.ride}</button>` : ''}<a href="https://github.com/${j.repo.split('/').map(encodeURIComponent).join('/')}/actions/runs/${j.run}/job/${j.id}" target="_blank" rel="noopener">Open on GitHub</a>`;
   c.hidden = false;
   $('shut').onclick = () => {
     c.hidden = true;
@@ -1076,7 +1084,7 @@ let pv = 0,
   mt = 0,
   ht = 0,
   cur = 0;
-const model = () => ({ lanes, views: views.values(), fans: fans.values(), day, col: col?.x });
+const model = () => ({ lanes, views: views.values(), fans: fans.values(), day, col: col?.at });
 function step(ms) {
   const away = ms - pv > 4000 && pv,
     dt = Math.min(0.05, (ms - pv) / 1000 || 0.016);
@@ -1206,6 +1214,7 @@ function merge(p) {
       };
       j.lane = laneBy[app] || laneBy[OTHER];
       j.app = j.lane?.name ?? app;
+      j.home = app === OTHER ? j.short : app; // its own app's name, also when it shares a lane
       j.news = e != null && sh(e) > t - 240;
       byId.set(id, j);
       J.push(j);
@@ -1312,12 +1321,12 @@ async function start() {
   names();
   try {
     await Promise.race([document.fonts?.load('600 40px "Sofia Sans Extra Condensed"'), new Promise((r) => setTimeout(r, 1500))]);
-    const { createScene } = await import('/lanes-scene.js');
+    const { createScene } = await import(VIEW.scene);
     G = createScene({ water: $('water'), still, laneCount: lanes.length });
   } catch (e) {
     console.error(e);
     $('names').hidden = true;
-    $('water').insertAdjacentHTML('afterend', '<p id="off">This browser could not start the 3D pool. The lists below show every job.</p>');
+    $('water').insertAdjacentHTML('afterend', `<p id="off">This browser could not start the 3D ${VIEW.what}. The lists below show every job.</p>`);
   }
   size();
   if (still) goLive(true);

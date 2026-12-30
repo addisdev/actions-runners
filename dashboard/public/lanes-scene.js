@@ -6,6 +6,7 @@ import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js'
 import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
 import { FullScreenQuad } from 'three/addons/postprocessing/Pass.js';
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
+import { TONE, KC, HAIR, shirtOf, lightBoard, calmBloom } from '/lanes-kit.js';
 
 const V = (x = 0, y = 0, z = 0) => new THREE.Vector3(x, y, z),
   clamp = (v, a, b) => Math.max(a, Math.min(b, v)),
@@ -515,8 +516,6 @@ export function createScene({ water: canvas, still, laneCount }) {
     goggles = part(goggleGeo(), SWIM),
     briefs = part(torsoGeo(0, 0.2, 1.06), SWIM),
     suits = part(torsoGeo(0, 0.5, 1.05), SWIM);
-  const TONE = [0xeab98f, 0xd99e70, 0xb9794a, 0x8f5a34, 0x623a20, 0xe8b592, 0xc98c5e, 0x4a2b1a].map((c) => new THREE.Color(c)),
-    KC = ['#ff92dc', '#a57bff', '#3fe6ee', '#5cf59b'].map((c) => new THREE.Color(c));
   const folk = (g, hold, n) => {
     const T = new THREE.InstancedBufferAttribute(new Float32Array(n * 3), 3),
       K = new THREE.InstancedBufferAttribute(new Float32Array(n * 3), 3);
@@ -566,13 +565,6 @@ export function createScene({ water: canvas, still, laneCount }) {
     };
     return o;
   };
-  const SHIRT = {
-      s: ['#1d6f78', '#2f9298', '#52b3b4', '#8fcfcf', '#1a5563', '#3b7f8c'].map((c) => new THREE.Color(c)),
-      f: ['#ff5a45', '#ff6f5c'].map((c) => new THREE.Color(c).multiplyScalar(1.5)),
-      c: ['#3b484e', '#4a585e'].map((c) => new THREE.Color(c)),
-    },
-    HAIR = ['#0d0b0a', '#1a120d', '#2a1c12', '#0a0d10', '#3a2a1e'].map((c) => new THREE.Color(c)),
-    shirtOf = (r, who) => (SHIRT[r] || SHIRT.c)[who % (SHIRT[r] || SHIRT.c).length];
   const box = new THREE.BoxGeometry(1, 1, 1),
     blocks = inst(box, std(0xffffff, 0.4), MAX),
     pads = inst(box, new THREE.MeshBasicMaterial(), MAX),
@@ -696,44 +688,10 @@ export function createScene({ water: canvas, still, laneCount }) {
   }
 
   /* the light ribbon along the far side: latest finishes */
-  const rib = document.createElement('canvas');
-  const rx = rib.getContext('2d'),
-    ribT = new THREE.CanvasTexture(rib);
-  ribT.colorSpace = THREE.SRGBColorSpace;
-  ribT.anisotropy = 8;
-  ribT.wrapS = THREE.ClampToEdgeWrapping;
+  const { canvas: rib, texture: ribT, write: ribbon } = lightBoard();
   u.uRib.value = ribT;
   let ribMesh,
     ribW = 1;
-  function ribbon(items) {
-    rx.fillStyle = '#02060a';
-    rx.fillRect(0, 0, rib.width, rib.height);
-    rx.textBaseline = 'middle';
-    let x = 26;
-    const y = rib.height * 0.53;
-    for (const it of items) {
-      const f = (w, c, t) => {
-        rx.font = `${w} ${Math.round(rib.height * 0.66)}px "Sofia Sans Extra Condensed","Arial Narrow",sans-serif`;
-        rx.fillStyle = c;
-        rx.fillText(t, x, y);
-        x += rx.measureText(t).width + 14;
-      };
-      const s = x;
-      f(700, '#ffffff', it.app);
-      f(500, '#a9c0c8', it.name);
-      f(
-        700,
-        it.r === 'f' ? '#ff6b58' : it.r === 'c' ? '#6e858d' : '#7cf0ec',
-        (it.r === 'f' ? 'failed ' : it.r === 'c' ? 'canceled ' : '') + it.time,
-      );
-      x += 46;
-      it.w = x - s;
-      if (x > rib.width) break;
-    }
-    rx.fillStyle = '#02060a';
-    rx.fillRect(rib.width - 6, 0, 6, rib.height);
-    ribT.needsUpdate = true;
-  }
 
   const paint = (text, x, z, h, align = 'left') => {
     const c = document.createElement('canvas'),
@@ -1105,12 +1063,7 @@ export function createScene({ water: canvas, still, laneCount }) {
     composer = new EffectComposer(renderer, r);
     composer.addPass(new RenderPass(scene, cam));
     bloom = new UnrealBloomPass(new THREE.Vector2(1, 1), 0.3, 0.5, 1.1);
-    const hp = bloom.materialHighPassFilter;
-    hp.fragmentShader = hp.fragmentShader.replace(
-      /vec4 texel = texture2D\(\s*tDiffuse,\s*vUv\s*\);/,
-      'vec4 texel=texture2D(tDiffuse,vUv);if(!(texel.r>=0.&&texel.r<1e4&&texel.g>=0.&&texel.g<1e4&&texel.b>=0.&&texel.b<1e4))texel=vec4(0.,0.,0.,1.);texel.rgb=min(texel.rgb,vec3(3.5));',
-    );
-    hp.needsUpdate = true;
+    calmBloom(bloom);
     composer.addPass(bloom);
     composer.addPass(new OutputPass());
     composer.setPixelRatio(pr);
@@ -1429,14 +1382,14 @@ export function createScene({ water: canvas, still, laneCount }) {
           if (i < 1000) {
             const [z, y] = farRow(k),
               id = ((c.id * 31 + k * 101) % 997) + 1;
-            daily.put(i++, c.x + (((id * 17) % 9) - 4) * 0.012, y, z, -Math.PI / 2, 0.98, id, shirtOf(c.who[k], id), HAIR[id % 5], c.up || 0, c.who[k] === 'f' ? 0.9 : 0, c.lum);
+            daily.put(i++, c.at * ribW - P.dl + (((id * 17) % 9) - 4) * 0.012, y, z, -Math.PI / 2, 0.98, id, shirtOf(c.who[k], id), HAIR[id % 5], c.up || 0, c.who[k] === 'f' ? 0.9 : 0, c.lum);
           }
       daily.sent(i);
     }
     waveAt += ds;
     wave.value.set(-P.dl - 5 + waveAt * 17, waveAt < 6 ? 1 : 0, 0);
     dayOn.value.y = mix(dayOn.value.y, model.col == null ? 0 : 1, still ? 1 : 1 - Math.exp(-dt * 12));
-    if (model.col != null) dayOn.value.x = model.col;
+    if (model.col != null) dayOn.value.x = model.col * ribW - P.dl;
     limbs.count = li;
     paddles.count = pi;
     briefs.count = bi2;
@@ -1522,7 +1475,11 @@ export function createScene({ water: canvas, still, laneCount }) {
     splash,
     splat,
     endRow,
-    farRow,
+    // a point in the long stand: how far along it, which row, how far above the seat
+    onDay: (f, k, up = 0) => {
+      const [z, y] = farRow(k);
+      return project(f * ribW - P.dl, y + up, z - up);
+    },
     wave: () => (waveAt = still ? 9 : 0),
     settled: () => pos.distanceTo(gp) < 5,
     cols: () => Math.floor(ribW / 0.62),
