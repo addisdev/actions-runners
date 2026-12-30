@@ -2217,6 +2217,17 @@ describe('the standby lane rule (FLEET_TIERS_STANDBY_LANES)', () => {
     assert.equal(held.decision.standbyLane.hosts[0].slots.heavy, 0);
   });
 
+  // A renamed repo answers to both names, so its runners are listed twice.
+  test('a runner listed under its repo\'s old and new name counts once and is drained once', () => {
+    const twice = (extra) => [runner('studio', 'o/app-old', 1, extra), { ...runner('studio', 'o/app-new', 1, extra), name: 'studio-app-old', dirName: 'app-old' }];
+    const room = step({ runners: [...fleet(FULL_PRIMARY), ...twice(working())] });
+    assert.deepEqual(room.decision.standbyLane.hosts, [], 'one job of two, not two');
+    const full = step({ runners: [...fleet({ ...FULL_PRIMARY, ...FULL_STANDBY }), ...twice({})] });
+    assert.equal(onStudio(full, 'drain').filter((n) => n === 'studio-app-old').length, 1);
+    const observed = step({ runners: [...fleet({ ...FULL_PRIMARY, ...FULL_STANDBY }), ...twice({})], config: { standbyLanes: 'observe' } });
+    assert.equal(names(observed.decision.standbyLane.actions).filter((n) => n === 'studio-app-old').length, 1);
+  });
+
   test('a runner of a light repo, or for short jobs only, stays online', () => {
     const runners = [...fleet({ ...FULL_PRIMARY, ...FULL_STANDBY }), runner('studio', 'o/app-api', 2, { labels: ['light', 'light-only'] })];
     const r = step({ runners, repoLanes: { 'o/app-web': { light: 99, heavy: 1 } } });

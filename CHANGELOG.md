@@ -111,6 +111,9 @@ version numbers (`v0.1.0`, `v0.1.1`, etc.).
   alert and the verdict now say to start it on its own machine.
 - **A renamed repository's queued run is one row, not two.** It was listed under the
   old name and the new one.
+- **A runner of a renamed repository counts once in the standby lane rule.** GitHub answers
+  to the old and the new name, so such a runner was listed twice and its one job took two
+  of the standby host's slots in the count.
 - **A job after an anchored list of steps has its timeout again.** The kit's
   `android-ci.yml` names its steps once (`steps: &android_ci_steps`) and its
   second job uses them (`steps: *android_ci_steps`). The workflow parser stopped
