@@ -169,7 +169,9 @@ name. On a single host the switch sits above the runner grid. Capacity separates
 **Swim lanes** in the header (`/lanes`) shows the same jobs as a pool, with one
 lane per app. Queued jobs stand on the deck and jobs held by the admission hook
 crouch on the starting blocks. Running jobs swim: how far they are across is how
-much of their usual time has passed. Point at one and a light comes in, with what
+much of their usual time has passed, and the pale marks on the ropes are a
+quarter, half and three quarters of it. Cap, suit and the streak behind a swimmer
+have the color of the kind of job: tests, builds, checks or releases. Point at one and a light comes in, with what
 the change is, which job it is and about how long is left; click for its details.
 
 The seats are the finished jobs. Behind the finish each lane has its own section:
