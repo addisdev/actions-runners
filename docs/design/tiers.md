@@ -559,6 +559,9 @@ the controller reads from that host's hook log:
   `FLEET_TIERS_SELF_MIN_HOLD_S` at least;
 - while it holds, the host's idle runners are drained, floor and sole ones too. Runners
   whose work is nearly all light, or that carry the light-only label, stay online;
+- while the host holds a job over its heavy cap, its busy runners stop after their
+  current job. GitHub hands a runner its next job within seconds of the last one, before
+  a step sees it idle, so without this the held line refills itself;
 - each free slot brings back one runner, for the oldest queued run the primary has no
   slot for;
 - a run only that host can take, queued past `FLEET_TIERS_STARVE_AFTER_S`, reserves the

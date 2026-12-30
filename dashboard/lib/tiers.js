@@ -65,7 +65,8 @@
 // GitHub's queue for free. With this on, a standby host whose heavy lane is
 // full (its own cap, held jobs included) keeps only its busy runners and those
 // for light work. The rest are drained and come back one per free slot, for the
-// oldest queued run the primary has no slot for.
+// oldest queued run the primary has no slot for. While it holds a job over that
+// cap, its busy runners stop after their current job, so none takes another.
 //
 // This module is pure: inputs in, decision out, timers carried in `state`.
 // fleetd gathers the inputs on every fast tick and carries out the actions.
@@ -1091,6 +1092,11 @@ export function decideTiers({ config, now, state = null, primary, standby = [], 
       const q = laneReserved.get(r.hostId);
       if (q && r.workingLocally && jobLane(r) === 'heavy') {
         n = { action: 'drain', why: `standby lane: ${h.name} is reserved for run ${q.id} (${String(q.repo).split('/').pop()}), queued ${secs(q.queuedSinceMs)}: stops after its current job` };
+      } else if (h.held && r.workingLocally) {
+        // GitHub hands a runner its next job seconds after the last one ends,
+        // before a step can see it idle, so a line of held jobs refills itself.
+        // At the cap with nothing held the next job starts at once: left alone.
+        n = { action: 'drain', why: `standby lane: ${h.name} holds ${h.held} job(s) over its heavy cap of ${h.cap}: stops after its current job` };
       }
     } else if (r.drainState || online(r)) {
       n = { action: 'drain', why: `standby lane: ${h.name} heavy lane ${h.running}/${h.cap}${h.held ? ` +${h.held} held` : ''}, so its jobs wait in GitHub's queue, not against their timeout` };
