@@ -543,6 +543,40 @@ the floor, and without the wait each crossing would drain or resume the whole
 host. An agent too old to send the block counts as able to admit. Mode `off`
 drains nothing and releases what it drained.
 
+## The standby lane rule
+
+Self-drain is for the primary alone. A standby host whose own heavy lane was full
+stayed wholly online, so GitHub kept giving it jobs it could only hold, and a hold is
+charged to the job's own `timeout-minutes`. In the 28 hours after one standby host's
+heavy cap went from 4 to 2, 276 of its holds ended in a timeout or a cancel against 19
+on the primary, and at one reading it ran 5 jobs and held 26.
+
+With `FLEET_TIERS_STANDBY_LANES=enforce`, a standby host is held to its own caps, which
+the controller reads from that host's hook log:
+
+- the rule holds from the moment the host's heavy jobs, held ones included, reach its
+  heavy cap, until the lane has had room for `FLEET_TIERS_SELF_RESUME_AFTER_S`, and for
+  `FLEET_TIERS_SELF_MIN_HOLD_S` at least;
+- while it holds, the host's idle runners are drained, floor and sole ones too. Runners
+  whose work is nearly all light, or that carry the light-only label, stay online;
+- each free slot brings back one runner, for the oldest queued run the primary has no
+  slot for;
+- a run only that host can take, queued past `FLEET_TIERS_STARVE_AFTER_S`, reserves the
+  host: its busy runners stop after their current job until the run has a slot;
+- a runner on such a host is no twin, so the primary's runner is parked and released by
+  the primary's own slots.
+
+A running or held job is never stopped. Several jobs that arrive while the lane still has
+room can still overshoot it, as on the primary. `observe` changes nothing and logs one
+line per change:
+
+```
+standby lane[observe]: studio heavy 3/3 +4 held, 6 run(s) waiting; would drain studio-app-web-2
+```
+
+The decision is `tiers.standbyLane` on `/api/state`. The setting is read from the
+coordinator's `fleet.env` on every step, and the standby agent needs nothing new.
+
 ## The night rule on standby hosts
 
 The standby host can run its own night work. On ultra the night queue

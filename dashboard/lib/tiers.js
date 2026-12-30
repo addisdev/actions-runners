@@ -58,6 +58,15 @@
 // so it stops after its current job. maxBusy 0 sends nothing to the host at
 // night. Outside the window, or with the rule off, nothing here changes.
 //
+// THE STANDBY LANE RULE (config.standbyLanes, FLEET_TIERS_STANDBY_LANES). The
+// self-drain above is for the primary alone, so a standby host whose own lane
+// was full stayed wholly online: GitHub gave it jobs it could only hold, each
+// hold charged to the job's own timeout-minutes, while the primary's waited in
+// GitHub's queue for free. With this on, a standby host whose heavy lane is
+// full (its own cap, held jobs included) keeps only its busy runners and those
+// for light work. The rest are drained and come back one per free slot, for the
+// oldest queued run the primary has no slot for.
+//
 // This module is pure: inputs in, decision out, timers carried in `state`.
 // fleetd gathers the inputs on every fast tick and carries out the actions.
 // docs/design/tiers.md explains the thresholds.
@@ -164,6 +173,8 @@ export const TIERS_DEFAULTS = {
   // How long a runner brought back to join the hook's line may take to get its
   // job (drain-runner.sh, the service, GitHub) before the place goes to the next.
   joinGraceMs: 300_000,
+  // The standby lane rule (header): off, observe or enforce.
+  standbyLanes: 'off',
   // The primary's admission caps (hooks: FLEET_ADMIT_MAX_CONCURRENT and
   // FLEET_ADMIT_SIMULATOR_MAX_CONCURRENT). A cap of 0 means no such lane.
   // With the hook's lanes enforced (tiersLaneCaps) `heavy`, `light` and
@@ -386,11 +397,14 @@ export function primaryRungs(verdict, runnerStates, { primaryId, primaryIsLocal,
  * @param {number} input.now
  * @param {object|null} input.state - the previous step's `state`, or null at start
  * @param {object} input.primary    - { id, lastHeartbeat, memPressure, rungs: [], off, cannotAdmit }
- * @param {object[]} input.standby  - [{ id, name, lastHeartbeat, memPressure, off, cannotAdmit }]
+ * @param {object[]} input.standby  - [{ id, name, lastHeartbeat, memPressure, off, cannotAdmit, caps }]
  *   `off`: the host is switched off (host-drain.sh --off). It takes no jobs,
  *   so it is never sent an action, and an off primary wakes the overflow tier.
  *   `cannotAdmit`: lib/admit-gate.js admissionBlocker() as the host reported
  *   it ({ reason, ... }), or null. Its runners are kept offline.
+ *   `caps`: that host's own lane caps, { heavy, light, total }, or null when
+ *   its hook enforces no lanes or has logged none: the standby lane rule then
+ *   leaves the host alone.
  * @param {object[]} input.runners  - fleet runners: { name, dirName, repo, hostId,
  *   local, labels, ghStatus, ghUnknown, workingLocally, ghBusy, drainState,
  *   drainBy, ephemeral, lane }
@@ -966,6 +980,127 @@ export function decideTiers({ config, now, state = null, primary, standby = [], 
     return false;
   };
 
+  // ---- the standby lane rule (header, "THE STANDBY LANE RULE") -------------------
+  // A standby host's lanes are counted as the primary's are: a busy runner is
+  // heavy unless its job is known to be light, and a held job counts, since it
+  // has the next slot. The rule holds from the moment the heavy lane is full
+  // until it has had room for selfResumeAfterMs, and selfMinHoldMs at least.
+  // While it holds, only a run the primary has no slot for now gets one here:
+  // both hosts waking a runner for the same job would leave one of the two to
+  // take the repo's next job, and hold it.
+  const laneMode = split && TIER_MODES.includes(cfg.standbyLanes) ? cfg.standbyLanes : 'off';
+  const laneEnforced = !off && laneMode === 'enforce';
+  const standbyShed = {};
+  const laneHosts = {};
+  const laneSlot = new Map();
+  const laneSlotKeys = new Set();
+  const laneReserved = new Map();
+  // Nothing holds a runner for light work back: it cannot be handed a heavy job
+  // often enough to matter (lightRepoShare), or at all (lightOnlyLabel).
+  const laneCovers = (r) => Boolean(laneHosts[r.hostId]) && memberOf(r, 'heavy');
+  const laneSpend = (r, lane) => (isSim(r) ? ['heavy', 'simulator', 'total'] : [lane, 'total']);
+  if (!off && laneMode !== 'off') {
+    for (const h of standby) {
+      if (!h?.id || !(h.caps?.heavy > 0) || !(h.caps?.light > 0)) continue;
+      const mine = standbyRunners.filter((r) => r.hostId === h.id && busy(r));
+      const heavyN = mine.filter((r) => jobLane(r) === 'heavy').length;
+      const lightN = mine.length - heavyN;
+      const full = heavyN >= h.caps.heavy;
+      const p = prev.standbyShed?.[h.id];
+      const freeAt = full ? null : clock(p?.freeSince) ?? now;
+      const holds = full || Boolean(p?.on
+        && (now - freeAt < cfg.selfResumeAfterMs || now - clock(p.since) < cfg.selfMinHoldMs));
+      standbyShed[h.id] = { on: holds, since: p?.on === holds ? clock(p.since) : now, freeSince: freeAt };
+      if (!holds || !usableHost(h.id)) continue;
+      const running = Math.min(heavyN, h.caps.heavy) + Math.min(lightN, h.caps.light);
+      laneHosts[h.id] = {
+        id: h.id,
+        name: h.name ?? h.id,
+        cap: h.caps.heavy,
+        running: Math.min(heavyN, h.caps.heavy),
+        held: Math.max(0, heavyN - h.caps.heavy),
+        since: standbyShed[h.id].since,
+        waiting: 0,
+        slots: {
+          heavy: Math.max(0, h.caps.heavy - heavyN),
+          light: Math.max(0, h.caps.light - lightN),
+          total: Math.max(0, (h.caps.total || Infinity) - running),
+          simulator: Math.max(0, (cfg.caps.simulator || Infinity) - mine.filter(isSim).length),
+        },
+      };
+    }
+  }
+  if (Object.keys(laneHosts).length) {
+    const primaryUp = !primaryBlocked && !primary.off && primaryAge <= cfg.primaryStaleMs;
+    const primaryFree = Object.fromEntries(['heavy', 'light', 'total', 'simulator']
+      .map((k) => [k, !primaryUp ? 0 : lanes[k] ? Math.max(0, lanes[k].cap - lanes[k].busy) : Infinity]));
+    // Takes a slot out of `free` for one of the run's lanes on runner r.
+    const takeSlot = (free, q, r) => {
+      const ks = laneKeys(q).map((lane) => laneSpend(r, lane)).find((x) => x.every((k) => free[k] > 0));
+      if (ks) for (const k of ks) free[k] -= 1;
+      return Boolean(ks);
+    };
+    const ready = (r) => !operatorDrained(r) && !busy(r) && (own(r) || (online(r) && !r.drainState));
+    const awake = (r) => online(r) && !r.drainState;
+    for (const q of lineUp(servable, laneKeys, 'total')) {
+      // An idle runner this rule leaves online takes it now.
+      if (standbyRunners.some((r) => jobFits(q, r) && awake(r) && !busy(r) && !laneCovers(r))) continue;
+      const onPrimary = primaryUp ? primaryRunners.filter((r) => jobFits(q, r) && !operatorDrained(r)) : [];
+      const free = onPrimary.find(ready);
+      if (free && takeSlot(primaryFree, q, free)) continue;
+      // While the overflow tier rests, only what the primary cannot run at all.
+      if (overflow !== 'active' && onPrimary.length) continue;
+      const fit = standbyRunners.filter((r) => jobFits(q, r) && laneCovers(r) && ready(r) && !laneSlot.has(r.name));
+      const inOrder = [
+        ...fit.filter((r) => !r.drainState),
+        ...fit.filter((r) => r.drainState && pending[r.name]?.action === 'resume'),
+        ...fit.filter((r) => r.drainState && pending[r.name]?.action !== 'resume'),
+      ];
+      const r = inOrder.find((x) => takeSlot(laneHosts[x.hostId].slots, q, x));
+      if (r) {
+        laneSlot.set(r.name, q.id);
+        laneSlotKeys.add(keyOf(q));
+        // Offered an awake runner and still queued: GitHub is holding it.
+        if (laneEnforced && awake(r)) slotAt[keyOf(q)] = now;
+        continue;
+      }
+      for (const id of new Set(fit.map((x) => x.hostId))) laneHosts[id].waiting += 1;
+      // Busy runners chain jobs between two steps, so a run only this host can
+      // take could wait past the day GitHub keeps it. After starveAfterMs the
+      // host's busy runners stop after their job until it has a slot. A run the
+      // primary fits has the primary's own reservation.
+      const waited = Math.min(q.queuedSinceMs ?? 0, now - (slotAt[keyOf(q)] ?? -Infinity));
+      if (fit.length && !onPrimary.length && cfg.starveAfterMs > 0 && jobKnown(q) && waited >= cfg.starveAfterMs
+        && laneKeys(q).includes('heavy') && !standbyRunners.some((x) => jobFits(q, x) && awake(x) && busy(x))) {
+        for (const x of fit) if (!laneReserved.has(x.hostId)) laneReserved.set(x.hostId, q);
+      }
+    }
+  }
+  const laneWould = [];
+  // True when the rule decided this runner (enforce), as nightRules is.
+  const laneRules = (r, tier) => {
+    if (!laneCovers(r)) return false;
+    const h = laneHosts[r.hostId];
+    let n = null;
+    if (laneSlot.has(r.name)) {
+      n = { action: 'resume', why: `standby lane: a slot on ${h.name} is free for queued run ${laneSlot.get(r.name)}` };
+    } else if (busy(r)) {
+      const q = laneReserved.get(r.hostId);
+      if (q && r.workingLocally && jobLane(r) === 'heavy') {
+        n = { action: 'drain', why: `standby lane: ${h.name} is reserved for run ${q.id} (${String(q.repo).split('/').pop()}), queued ${secs(q.queuedSinceMs)}: stops after its current job` };
+      }
+    } else if (r.drainState || online(r)) {
+      n = { action: 'drain', why: `standby lane: ${h.name} heavy lane ${h.running}/${h.cap}${h.held ? ` +${h.held} held` : ''}, so its jobs wait in GitHub's queue, not against their timeout` };
+    }
+    if (!n) return false;
+    if (laneEnforced) {
+      want(r, n.action, tier, n.why);
+      return true;
+    }
+    if (n.action === 'drain' ? !r.drainState : r.drainState) laneWould.push({ hostId: r.hostId, name: r.name, action: n.action, tier, reason: n.why });
+    return false;
+  };
+
   for (const [tier, r] of [...floorRunners.map((x) => ['floor', x]), ...soleRunners.map((x) => ['sole', x])]) {
     // Never drained by the controller, except on a host that cannot admit:
     // there a floor runner only takes jobs to hold them, and at night (the
@@ -978,6 +1113,7 @@ export function decideTiers({ config, now, state = null, primary, standby = [], 
       want(r, 'drain', tier, `${hostInfo.get(r.hostId).name} cannot start jobs: ${why}`);
       continue;
     }
+    if (laneRules(r, tier)) continue;
     if (own(r)) {
       want(r, 'resume', tier, tier === 'floor' ? 'floor runners stay online'
         : `the only runner for ${String(r.repo).split('/').pop()} with labels ${extraLabels(r).join(',') || lower(r.labels).join(',')}`);
@@ -995,6 +1131,7 @@ export function decideTiers({ config, now, state = null, primary, standby = [], 
       if (own(r)) want(r, 'resume', 'overflow', 'tiers switched off');
       continue;
     }
+    if (laneRules(r, 'overflow')) continue;
     const wantOnline = (overflow === 'active' || wake.has(r.name)) && !h?.critical && !h?.cannotAdmit;
     if (wantOnline) {
       if (own(r)) {
@@ -1020,8 +1157,10 @@ export function decideTiers({ config, now, state = null, primary, standby = [], 
   }
 
   // A standby runner that is online now and will stay online: what a primary
-  // runner needs before it may be drained.
+  // runner needs before it may be drained. One on a host the standby lane rule
+  // holds is no twin: a job sent there would only be held, or have no runner.
   const twinFor = (p) => standbyRunners.find((r) => r.repo === p.repo
+    && !(laneEnforced && laneHosts[r.hostId])
     && covers(r.labels, p.labels)
     && online(r) && !r.drainState && !drainingNow.has(r.name)
     && usableHost(r.hostId));
@@ -1175,6 +1314,7 @@ export function decideTiers({ config, now, state = null, primary, standby = [], 
     }
     for (const q of waiting) {
       if (Object.values(joinedLine).some((j) => j.key === keyOf(q))) continue;
+      if (laneEnforced && laneSlotKeys.has(keyOf(q))) continue;
       const fit = primaryRunners.filter((r) => jobFits(q, r) && parkable(r) && !slotted.has(r.name));
       const order = (xs) => xs.find((x) => !x.drainState)
         ?? xs.find((x) => pending[x.name]?.action === 'resume')
@@ -1322,6 +1462,7 @@ export function decideTiers({ config, now, state = null, primary, standby = [], 
   const nextState = {
     overflow, since, reason, entryReason, atCapSince, freeSince, quietSince, shed, admit, pending, sole: [...soleNames].sort(),
     phantomSince, disagreeSince, evidenceAt, slotAt, given, owed, joined: joinedLine, lineTurn, lightOnly: [...lightOnlyNames].sort(),
+    standbyShed,
   };
   return {
     state: nextState,
@@ -1370,6 +1511,15 @@ export function decideTiers({ config, now, state = null, primary, standby = [], 
       applied: cfg.mode === 'enforce' || (off && issued.length > 0),
       deferred,
       night: nightDecision(),
+      // The standby lane rule: hosts it holds now, the queued run each slot is
+      // for, and what it does (enforce) or would do (observe).
+      standbyLane: {
+        mode: off ? 'off' : laneMode,
+        hosts: Object.values(laneHosts),
+        slotted: Object.fromEntries(laneSlot),
+        reserved: Object.fromEntries([...laneReserved].map(([id, q]) => [id, { run: q.id, repo: q.repo, queuedForMs: q.queuedSinceMs }])),
+        actions: laneEnforced ? issued.filter((a) => String(a.reason).startsWith('standby lane')) : laneWould,
+      },
     },
   };
 

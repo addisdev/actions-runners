@@ -2168,3 +2168,124 @@ describe('a starved run joins the hook\'s line when the line never empties', () 
     assert.equal(tiersConfigFromEnv({ FLEET_TIERS_JOIN_AFTER_S: '0' }).joinAfterMs, 0);
   });
 });
+
+describe('the standby lane rule (FLEET_TIERS_STANDBY_LANES)', () => {
+  const CAPS = { heavy: 2, light: 4, total: 5 };
+  const LANE_CONFIG = {
+    ...CONFIG, park: true, floorRepos: [], primaryOnlyRepos: [], standbyLanes: 'enforce', caps: { build: 2, heavy: 2, light: 4, total: 5, simulator: 1 },
+  };
+  const ACTIVE = { overflow: 'active', since: NOW - 20 * MIN, reason: 'busy', pending: {} };
+  const working = (lane = 'heavy') => ({ workingLocally: true, lane });
+  const queued = (id, repo, ageMin, labels = [], lanes = ['heavy']) => ({ id, repo, labels: [...BASE, ...labels], queuedSinceMs: ageMin * MIN, cause: 'host-saturation', lanes });
+  const FULL_PRIMARY = { 'laptop-app-web': working(), 'laptop-app-api': working() };
+  const FULL_STANDBY = { 'studio-app-web': working(), 'studio-app-api': working() };
+  const step = ({ caps = CAPS, config = {}, now = NOW, ...over } = {}) => decideTiers(input({
+    now,
+    state: ACTIVE,
+    config: { ...LANE_CONFIG, ...config },
+    standby: [{ id: 'studio', name: 'studio', lastHeartbeat: now - 10 * SEC, memPressure: 'normal', caps }],
+    ...over,
+  }));
+  const onStudio = (r, action) => names(r.decision.actions.filter((a) => a.hostId === 'studio'), action);
+
+  test('off, or caps not known: a full standby host is left as it was', () => {
+    const runners = fleet({ ...FULL_PRIMARY, ...FULL_STANDBY });
+    for (const over of [{ config: { standbyLanes: 'off' } }, { config: { standbyLanes: 'enforec' } }, { caps: null }]) {
+      const r = step({ runners, ...over });
+      assert.deepEqual(onStudio(r), []);
+      assert.deepEqual(r.decision.standbyLane.hosts, []);
+    }
+  });
+
+  test('a full heavy lane drains the idle runners and never a working one', () => {
+    const r = step({ runners: fleet({ ...FULL_PRIMARY, ...FULL_STANDBY }) });
+    assert.deepEqual(onStudio(r), ['studio-app-ios', 'studio-app-web-2']);
+    assert.ok(r.decision.actions.filter((a) => a.hostId === 'studio').every((a) => a.action === 'drain' && /^standby lane: studio heavy lane 2\/2/.test(a.reason)));
+  });
+
+  test('observe records the same drains and does none', () => {
+    const r = step({ runners: fleet({ ...FULL_PRIMARY, ...FULL_STANDBY }), config: { standbyLanes: 'observe' } });
+    assert.deepEqual(onStudio(r), []);
+    assert.deepEqual(names(r.decision.standbyLane.actions, 'drain'), ['studio-app-ios', 'studio-app-web-2']);
+  });
+
+  test('light jobs do not fill it; held heavy jobs count past the cap', () => {
+    const light = step({ runners: fleet({ 'studio-app-web': working('light'), 'studio-app-api': working('light') }) });
+    assert.deepEqual(light.decision.standbyLane.hosts, []);
+    const held = step({ runners: fleet({ ...FULL_STANDBY, 'studio-app-web-2': working() }) });
+    assert.equal(held.decision.standbyLane.hosts[0].held, 1);
+    assert.equal(held.decision.standbyLane.hosts[0].slots.heavy, 0);
+  });
+
+  test('a runner of a light repo, or for short jobs only, stays online', () => {
+    const runners = [...fleet({ ...FULL_PRIMARY, ...FULL_STANDBY }), runner('studio', 'o/app-api', 2, { labels: ['light', 'light-only'] })];
+    const r = step({ runners, repoLanes: { 'o/app-web': { light: 99, heavy: 1 } } });
+    assert.deepEqual(onStudio(r), ['studio-app-ios']);
+  });
+
+  // The state after a step that found the lane full, a minute ago.
+  const held = { ...ACTIVE, standbyShed: { studio: { on: true, since: NOW - 5 * MIN, freeSince: null } } };
+  const drained = { 'studio-app-web-2': owned(), 'studio-app-ios': owned() };
+
+  test('one free slot brings back one runner, for the oldest run the primary has no slot for', () => {
+    const runners = fleet({ ...FULL_PRIMARY, 'studio-app-api': working(), 'studio-app-web': owned(), ...drained });
+    const queue = [queued(11, 'o/app-ios', 3), queued(12, 'o/app-web', 9, ['ci']), queued(13, 'o/app-web', 5, ['ci'])];
+    const r = step({ runners, queue, state: held });
+    assert.equal(Object.keys(r.decision.standbyLane.slotted).length, 1);
+    assert.deepEqual(Object.values(r.decision.standbyLane.slotted), [12]);
+    assert.equal(onStudio(r, 'resume').length, 1);
+    assert.match(r.decision.actions.find((a) => a.action === 'resume' && a.hostId === 'studio').reason, /free for queued run 12/);
+  });
+
+  test('a run the primary has a slot for is left to the primary', () => {
+    const runners = fleet({ 'laptop-app-api': working(), 'studio-app-api': working(), 'studio-app-web': owned(), ...drained });
+    const r = step({ runners, queue: [queued(12, 'o/app-web', 9, ['ci'])], state: held });
+    assert.deepEqual(r.decision.standbyLane.slotted, {});
+    assert.deepEqual(onStudio(r, 'resume'), []);
+  });
+
+  test('it lets go only after the lane has had room for selfResumeAfterMs', () => {
+    const runners = fleet({ 'studio-app-web': owned(), 'studio-app-api': owned(), ...drained });
+    const old = { ...held, standbyShed: { studio: { on: true, since: NOW - 60 * MIN, freeSince: null } } };
+    const first = step({ runners, state: old });
+    assert.deepEqual(onStudio(first, 'resume'), []);
+    assert.equal(first.state.standbyShed.studio.on, true);
+    const now = NOW + TIERS_DEFAULTS.selfResumeAfterMs;
+    const later = step({ runners, now, state: { ...first.state, overflow: 'active' } });
+    assert.equal(later.state.standbyShed.studio.on, false);
+    assert.deepEqual(onStudio(later, 'resume'), ['studio-app-api', 'studio-app-ios', 'studio-app-web', 'studio-app-web-2']);
+  });
+
+  test('a run only the standby host can take reserves it after the starvation wait', () => {
+    const runners = [...fleet({ ...FULL_PRIMARY, ...FULL_STANDBY, ...drained }), runner('studio', 'o/app-tv', 1, { labels: ['tv'], ...owned() })];
+    const young = step({ runners, queue: [queued(21, 'o/app-tv', 5, ['tv'])], state: held });
+    assert.deepEqual(young.decision.standbyLane.reserved, {});
+    assert.deepEqual(onStudio(young), []);
+    const old = step({ runners, queue: [queued(21, 'o/app-tv', 40, ['tv'])], state: held });
+    assert.equal(old.decision.standbyLane.reserved.studio.run, 21);
+    assert.deepEqual(onStudio(old, 'drain'), ['studio-app-api', 'studio-app-web']);
+    // The slot that frees is its own.
+    const free = step({
+      runners: [...fleet({ ...FULL_PRIMARY, 'studio-app-web': owned(), 'studio-app-api': working(), ...drained }), runner('studio', 'o/app-tv', 1, { labels: ['tv'], ...owned() })],
+      queue: [queued(21, 'o/app-tv', 41, ['tv']), queued(22, 'o/app-web', 5, ['ci'])],
+      state: held,
+    });
+    assert.deepEqual(free.decision.standbyLane.slotted, { 'studio-app-tv': 21 });
+  });
+
+  test("an operator's drain is never touched", () => {
+    const runners = fleet({ ...FULL_PRIMARY, 'studio-app-api': working(), 'studio-app-web': operator(), 'studio-app-web-2': operator() });
+    const r = step({ runners, queue: [queued(12, 'o/app-web', 9, ['ci'])], state: held });
+    assert.ok(!onStudio(r).some((n) => n.startsWith('studio-app-web')));
+  });
+
+  test('its runners are no twins: the primary releases its own for a slot of its own', () => {
+    const runners = fleet({ 'laptop-app-api': working(), 'laptop-app-web': owned(), 'laptop-app-web-2': owned(), ...FULL_STANDBY });
+    const state = { ...ACTIVE, shed: { heavy: { on: true, since: NOW - MIN } } };
+    const queue = [queued(12, 'o/app-web', 9, ['ci'])];
+    const r = step({ runners, queue, state });
+    assert.deepEqual(names(r.decision.actions.filter((a) => a.hostId === 'laptop'), 'resume'), ['laptop-app-web']);
+    const without = step({ runners, queue, state, config: { standbyLanes: 'off' } });
+    assert.deepEqual(names(without.decision.actions.filter((a) => a.hostId === 'laptop'), 'resume'), []);
+  });
+});
