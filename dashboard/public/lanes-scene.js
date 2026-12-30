@@ -26,21 +26,21 @@ float caus(vec2 p){p=mod(p,6.2831853)-250.;vec2 i=p;float c=1.;for(int n=0;n<4;n
 float hb(vec2 u){vec2 sz=vec2(textureSize(uH,0)),p=u*sz-.5,i=floor(p),f=p-i,f2=f*f,f3=f2*f;
   vec2 w0=(1.-f)*(1.-f)*(1.-f)/6.,w1=(4.-6.*f2+3.*f3)/6.,w3=f3/6.,w2=1.-w0-w1-w3,a=w0+w1,b=w2+w3,q=(i-.5+w1/a)/sz,k=(i+1.5+w3/b)/sz;
   return a.y*(a.x*texture2D(uH,vec2(q.x,q.y)).r+b.x*texture2D(uH,vec2(k.x,q.y)).r)+b.y*(a.x*texture2D(uH,vec2(q.x,k.y)).r+b.x*texture2D(uH,vec2(k.x,k.y)).r);}
-vec3 body(vec3 c,float t){t=min(t,90.);return c*exp(-t*vec3(.20,.05,.036))+vec3(.002,.040,.060)*(1.-exp(-t*.09));}
+vec3 body(vec3 c,float t){t=min(t,90.);return c*exp(-t*vec3(.20,.05,.036))+vec3(.002,.026,.066)*(1.-exp(-t*.09));}
 vec3 tile(vec3 p,vec3 N){
   vec2 q=abs(N.y)>.5?p.xz:abs(N.x)>.5?p.zy:p.xy;vec2 g=abs(fract(q/.5)-.5);
-  vec3 a=vec3(.42,.72,.80)*(.90+.20*hash(floor(q/.5)));a=mix(a,vec3(.16,.30,.36),smoothstep(.455,.49,max(g.x,g.y))*.7);
+  vec3 a=vec3(.20,.47,.70)*(.95+.10*hash(floor(q/.5)));a=mix(a,vec3(.10,.24,.38),smoothstep(.455,.49,max(g.x,g.y))*.45);
   vec4 la=texture2D(uL,vec2(p.z/uP.y,.5));float lit=la.z,m=(la.x+la.y)*.5,wd=la.y-la.x,w=clamp(wd*.09,.12,.28);
   float ln=(1.-smoothstep(w,w+.05,abs(p.z-m)))*step(2.,p.x)*step(p.x,uP.x-2.);
   ln=max(ln,(1.-smoothstep(.2,.25,abs(p.x-(uP.x-2.))))*step(abs(p.z-m),wd*.24));
   if(abs(N.x)>.5)ln=max(ln,(1.-smoothstep(w,w+.05,abs(p.z-m)))*step(p.y,-.9));
-  if(N.y>.5||abs(N.x)>.5)a=mix(a,vec3(.012,.05,.10),ln*.92);
+  if(N.y>.5||abs(N.x)>.5)a=mix(a,vec3(.02,.075,.15),ln*.62);
   vec3 L=vec3(.012,.055,.075);
   for(int s=0;s<2;s++){float d=s==0?p.x:uP.x-p.x,z=(fract(p.z/2.75)-.5)*2.75,cone=mix(exp(-z*z*2.4),.62,clamp(d/7.,0.,1.));
-    L+=vec3(.50,1.08,1.12)*cone*(1.0*exp(-d/3.6)+.21*exp(-d/15.));}
+    L+=vec3(.36,.86,1.10)*cone*(.52*exp(-d/3.6)+.23*exp(-d/17.));}
   float k=caus(p.xz*.62+p.y*.3);vec2 sd=p.xz-uS.xy;
   vec2 u=p.xz/uP,e=vec2(.0035,.0045);float h=texture2D(uH,u).r,lap=texture2D(uH,u+vec2(e.x,0)).r+texture2D(uH,u-vec2(e.x,0)).r+texture2D(uH,u+vec2(0,e.y)).r+texture2D(uH,u-vec2(0,e.y)).r-4.*h;
-  L*=mix(.42,1.12,lit);L*=.70+k*1.5+clamp(-lap*3.2,-.45,2.6);L*=1.-.66*clamp(texture2D(uH,u).a,0.,1.);L+=vec3(.62,.98,1.02)*(.55+k)*uS.w*exp(-dot(sd,sd)/(uS.z*uS.z*.8));
+  L*=mix(.42,1.12,lit);L*=mix(1.,.66,smoothstep(20.,70.,length(p-cameraPosition)));L*=.84+k*.62+clamp(-lap*1.7,-.3,1.1);L*=1.-.8*clamp(texture2D(uH,u).a,0.,1.);L+=vec3(.62,.98,1.02)*(.55+k)*uS.w*exp(-dot(sd,sd)/(uS.z*uS.z*.8));
   vec3 c=a*L;
   if(abs(N.x)>.5){vec2 z=vec2((fract(p.z/2.75)-.5)*2.75,p.y+1.25);c+=vec3(2.4,5.2,5.4)*(1.-smoothstep(.13,.2,length(z)));c+=vec3(.2,.6,.62)*exp(-dot(z,z)*1.6);}
   return c;}
@@ -78,8 +78,8 @@ void main(){vec2 u=w.xz/uP,e=vec2(.0032,.0037);vec4 c=texture2D(uH,u);
   vec3 N=normalize(vec3(-g.x,.42,-g.y)),d=normalize(w-cameraPosition),col;float t;
   if(cameraPosition.y>w.y){
     vec3 r=refract(d,N,.752);col=body(trace(w,r,t),t);vec4 sb=texture2D(uSub,gl_FragCoord.xy/uRes+N.xz*vec2(.055,-.055)*clamp(7./dc,.06,1.));col=col*(1.-sb.a)+sb.rgb;
-    vec3 f=reflect(d,normalize(vec3(-g.x*.62,.42,-g.y*.62)));f.y=abs(f.y);float F=.022+.978*pow(1.-clamp(dot(-d,N),0.,1.),5.);col=mix(col,hall(w,f,mix(1.,.16,smoothstep(18.,70.,dc))),clamp(F,0.,.92));
-    float fm=c.b,br=noise(w.xz*5.5+vec2(uT*1.1,0.))*.6+noise(w.xz*13.+vec2(uT*1.8,uT*.5))*.4;fm=smoothstep(.08,.95,fm*(.35+1.15*br));col=mix(col,vec3(.66,.86,.88),fm*.85);
+    vec3 f=reflect(d,normalize(vec3(-g.x*.62,.42,-g.y*.62)));f.y=abs(f.y);float F=.022+.978*pow(1.-clamp(dot(-d,N),0.,1.),5.);col=mix(col,hall(w,f,.2*(1.-smoothstep(16.,46.,dc))),clamp(F,0.,.92));
+    float fm=c.b,br=noise(w.xz*5.5+vec2(uT*1.1,0.))*.6+noise(w.xz*13.+vec2(uT*1.8,uT*.5))*.4;fm=smoothstep(.08,.95,fm*(.35+1.15*br));col=mix(col,vec3(.40,.62,.74),fm*mix(.62,.30,smoothstep(12.,60.,dc)));
     if(uS.w>.01&&dc>22.){float rd=abs(length(w.xz-uS.xy)-uS.z);col+=vec3(.75,1.05,1.1)*uS.w*smoothstep(.05+dc*.0011,.012,rd);}
   }else{
     vec3 M=-N,r=refract(d,M,1.33);float dist=length(w-cameraPosition);
@@ -187,10 +187,11 @@ const BODY_F = (sub) =>
   COMMON +
   /*glsl*/ `varying vec3 w,n,c;void main(){${sub ? 'if(w.y>.05)discard;' : ''}
   vec3 N=normalize(n),v=normalize(cameraPosition-w),l=normalize(vec3(-.42,.86,-.38));float D1=clamp((dot(N,l)+.3)/1.3,0.,1.),nv=clamp(dot(N,v),0.,1.),up=N.y*.5+.5;
-  vec3 a=mix(vec3(.05,.23,.26),vec3(.30,.38,.42),up)+D1*vec3(.70,.74,.77);vec2 q=w.xz-uS.xy;a+=vec3(.30,.34,.34)*uS.w*exp(-dot(q,q)/(uS.z*uS.z))*up;
+  float fw=smoothstep(14.,60.,length(w-cameraPosition));vec3 a=mix(vec3(.16,.22,.28),vec3(.46,.48,.50),up)+D1*vec3(.92,.90,.86);a*=1.+.45*fw;vec2 q=w.xz-uS.xy;a+=vec3(.30,.34,.34)*uS.w*exp(-dot(q,q)/(uS.z*uS.z))*up;
   vec3 col=c*a;
-  if(w.y<-.02){float k=caus(w.xz*.9+w.y*.4);col*=.62+k*1.5*up;col*=exp(w.y*vec3(.55,.12,.10));${sub ? '' : 'if(cameraPosition.y<0.)col=body(col,length(w-cameraPosition)*.8)+vec3(.05,.30,.32)*pow(1.-nv,3.)*.5;'}}
+  if(w.y<-.02){float k=caus(w.xz*.9+w.y*.4);col*=.86+k*.5*up;col*=exp(w.y*vec3(.34,.12,.08));${sub ? '' : 'if(cameraPosition.y<0.)col=body(col,length(w-cameraPosition)*.8)+vec3(.05,.30,.32)*pow(1.-nv,3.)*.5;'}}
   else{vec3 h=normalize(l+v);col+=vec3(.95,1.,1.)*(pow(max(dot(N,h),0.),120.)*.75+pow(max(dot(N,h),0.),16.)*.035);col+=vec3(.16,.36,.40)*pow(1.-nv,4.)*.6;}
+  col+=(c*.6+vec3(.10,.15,.19))*pow(1.-nv,2.)*fw*.9;
   gl_FragColor=safe(col);}`;
 const _x = V(1, 0, 0),
   _d = V(),
@@ -372,7 +373,7 @@ export function createScene({ water: canvas, still, laneCount }) {
   const scene = new THREE.Scene();
   scene.background = new THREE.Color(0x04080a);
   scene.fog = new THREE.FogExp2(0x03171d, 0);
-  const cam = new THREE.PerspectiveCamera(30, 1, 0.25, 320);
+  const cam = new THREE.PerspectiveCamera(30, 1, 0.25, 900);
   const P = { L: 43, Z: 45, dl: 13.5, dr: 10.4, nx: -18.6, re: 9, rf: 7 };
   const u = {
     uL: { value: null },
@@ -515,7 +516,7 @@ export function createScene({ water: canvas, still, laneCount }) {
     briefs = part(torsoGeo(0, 0.2, 1.06), SWIM),
     suits = part(torsoGeo(0, 0.5, 1.05), SWIM);
   const TONE = [0xeab98f, 0xd99e70, 0xb9794a, 0x8f5a34, 0x623a20, 0xe8b592, 0xc98c5e, 0x4a2b1a].map((c) => new THREE.Color(c)),
-    KC = ['#eef6fa', '#d765ff', '#22e0e6', '#4ff29a'].map((c) => new THREE.Color(c));
+    KC = ['#ff92dc', '#a57bff', '#3fe6ee', '#5cf59b'].map((c) => new THREE.Color(c));
   const folk = (g, hold, n) => {
     const T = new THREE.InstancedBufferAttribute(new Float32Array(n * 3), 3),
       K = new THREE.InstancedBufferAttribute(new Float32Array(n * 3), 3);
@@ -825,12 +826,12 @@ export function createScene({ water: canvas, still, laneCount }) {
       world.add(m);
     }
     // ropes: one float every half meter, bobbing on the simulated surface
-    const gap = 0.5,
+    const gap = 0.25,
       n = Math.floor(L / gap),
       ic = n * (laneCount - 1),
-      cg = tube([-0.215, -0.21, -0.17, -0.12, 0.12, 0.17, 0.21, 0.215], 12, (x, a) => {
+      cg = tube([-0.125, -0.1, -0.098, -0.07, 0, 0.07, 0.098, 0.1, 0.125], 8, (x, a) => {
         const q = Math.abs(x),
-          r = q > 0.213 ? 0.03 : q > 0.2 ? 0.085 : q > 0.15 ? 0.135 : 0.155;
+          r = q > 0.099 ? 0.018 : q > 0.09 ? 0.062 : q > 0.05 ? 0.078 : 0.07;
         return [x, Math.cos(a) * r, Math.sin(a) * r];
       }),
       ig = new THREE.InstancedBufferGeometry();
@@ -847,7 +848,7 @@ export function createScene({ water: canvas, still, laneCount }) {
       mat(
         `uniform sampler2D uH;uniform vec2 uP;uniform float E[${MAX}];attribute vec2 a;varying vec3 vN,w;varying float ax;void main(){float z=E[int(a.y+.5)];vec3 p=position+vec3(a.x,0.,z);p.y+=.03+texture2D(uH,vec2(a.x,z+.35)/uP).r*.35;vN=normal;w=p;ax=a.x;gl_Position=projectionMatrix*viewMatrix*vec4(p,1.);}`,
         COMMON +
-          `varying vec3 vN,w;varying float ax;void main(){float e=min(ax,uP.x-ax);vec3 b=e<5.?vec3(.30,.36,.95):mod(ax,5.)<2.5?vec3(.86,.93,.95):vec3(.05,.36,.46);vec3 l=normalize(vec3(-.35,.85,-.4));float df=max(dot(vN,l),0.);vec3 v=normalize(cameraPosition-w);float sp=pow(max(dot(vN,normalize(l+v)),0.),40.);vec3 c=b*(.16+.62*df)+b*vec3(.05,.42,.45)*max(-vN.y,0.)+vec3(.6)*sp;if(cameraPosition.y<0.)c=body(b*vec3(.12,.36,.4),length(w-cameraPosition));gl_FragColor=vec4(c,1.);}`,
+          `varying vec3 vN,w;varying float ax;void main(){float f=(ax-1.9)/(uP.x-2.9)*4.,m=abs(f-floor(f+.5))*(uP.x-2.9)*.25;vec3 b=f>.5&&f<3.5&&m<.4?vec3(.62,.72,.90):f>3.7?vec3(.20,.24,.62):mod(ax,2.)<1.?vec3(.035,.13,.23):vec3(.05,.19,.31);vec3 l=normalize(vec3(-.35,.85,-.4));float df=max(dot(vN,l),0.);vec3 v=normalize(cameraPosition-w);float sp=pow(max(dot(vN,normalize(l+v)),0.),40.);vec3 c=b*(.16+.62*df)+b*vec3(.05,.42,.45)*max(-vN.y,0.)+vec3(.16)*sp*(1.-smoothstep(14.,40.,length(w-cameraPosition)));if(cameraPosition.y<0.)c=body(b*vec3(.12,.36,.4),length(w-cameraPosition));gl_FragColor=vec4(c,1.);}`,
       ),
     );
     ropes.frustumCulled = false;
@@ -1212,12 +1213,12 @@ export function createScene({ water: canvas, still, laneCount }) {
       if (k > 0) o.lerp(tv.set(x, y, z), k);
     };
   function swimmer(v, dim) {
-    const s = v.sc,
+    const cy = cam.position.y,
+      far = clamp((cy - 5) / 14, 0, 1),
+      s = v.sc * mix(1, 1.22, far), // a little larger than life from the stands
       id = v.j.id % 997,
       dive = v.dv < 1,
-      q = v.dv,
-      cy = cam.position.y,
-      far = clamp((cy - 5) / 14, 0, 1);
+      q = v.dv;
     const vx = ds > 1e-4 && v.lx != null ? clamp((v.x - v.lx) / ds, 0, 60) : (v.vx ?? 2);
     v.lx = v.x;
     v.vx = ds > 1e-4 ? mix(v.vx ?? vx, vx, 0.06) : (v.vx ?? 2); // arms turn as fast as the swimmer moves
@@ -1241,7 +1242,7 @@ export function createScene({ water: canvas, still, laneCount }) {
     M.compose(_a.set(x, y, v.z), R.setFromEuler(Eu), S3.set(s, s, s));
     K.copy(KC[v.j.kind]).multiplyScalar(dim);
     SK.copy(TONE[id % 8]).multiplyScalar(dim);
-    SU.copy(KC[v.j.kind]).multiplyScalar(0.3 * dim);
+    SU.copy(KC[v.j.kind]).multiplyScalar(mix(0.62, 0.95, far) * dim);
     X.multiplyMatrices(M, _m.makeTranslation(-0.4, 0, 0));
     torsos.setMatrixAt(ti, X);
     torsos.setColorAt(ti, SK);
@@ -1268,18 +1269,18 @@ export function createScene({ water: canvas, still, laneCount }) {
     goggles.setMatrixAt(ti, X);
     goggles.setColorAt(ti, C.setRGB(0.012 * dim, 0.018 * dim, 0.03 * dim));
     const g0 = (v.hot ? 2.1 : 1) * mix(0.3, 1, far);
-    trails.setMatrixAt(ti, _m.makeScale(Math.max(0.01, x - 0.2 * s), 1, (v.hot ? 0.7 : 0.5) * s).setPosition(0, 0.07, v.z));
+    trails.setMatrixAt(ti, _m.makeScale(Math.max(0.01, x - 0.2 * s), 1, (v.hot ? 0.8 : mix(0.5, 0.62, far)) * s).setPosition(0, 0.07, v.z));
     trails.setColorAt(
       ti,
       C.copy(K)
-        .multiplyScalar(0.34 * g0 * (1 - tr * 0.6))
+        .multiplyScalar(0.46 * g0 * (1 - tr * 0.6))
         .lerp(SU, 0.0),
     );
     halos.setMatrixAt(ti, _m.makeScale(4.6 * s, 1, 2.6 * s).setPosition(x - 2.5 * s, 0.075, v.z));
     halos.setColorAt(
       ti,
-      C.setRGB(0.05 * dim, 0.24 * dim, 0.27 * dim)
-        .add(K.multiplyScalar(0.09))
+      C.setRGB(0.01 * dim, 0.03 * dim, 0.05 * dim)
+        .add(K.multiplyScalar(0.34))
         .multiplyScalar(mix(0.2, 1, far)),
     );
     ti++;

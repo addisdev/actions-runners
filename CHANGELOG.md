@@ -25,6 +25,8 @@ version numbers (`v0.1.0`, `v0.1.1`, etc.).
 - **Swim lanes: every job as a swimmer, live.** `/lanes` on the dashboard draws the
   fleet as a pool with a lane per app. A queued job stands on the deck, a held one
   crouches on the block, a running one swims, and the distance swum is the time done.
+  A swimmer's suit and streak have the color of the kind of job, and the ropes are
+  marked at each quarter.
   Whoever finishes takes a seat behind their lane, in a red shirt when the job failed,
   and the long stand is the last 12 hours: each column of seats is a few minutes, and a
   click replays from there. It follows the

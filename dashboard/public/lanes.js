@@ -10,10 +10,10 @@ const clamp = (v, a, b) => Math.max(a, Math.min(b, v)),
 const dur = (s) => (s < 60 ? Math.round(s) + 's' : s < 3600 ? Math.round(s / 60) + 'm' : (s / 3600).toFixed(1) + 'h');
 const C = { run: '166,243,242', hold: '179,188,255', fail: '255,122,107', off: '111,133,140' };
 const KIND = [
-  ['Tests', '#eef6fa'],
-  ['Builds', '#d765ff'],
-  ['Checks', '#22e0e6'],
-  ['Releases', '#4ff29a'],
+  ['Tests', '#ff92dc'],
+  ['Builds', '#a57bff'],
+  ['Checks', '#3fe6ee'],
+  ['Releases', '#5cf59b'],
 ];
 const kindOf = (n, w) =>
   /deploy|publish|release(?! has| check)|store-listing|^ship|\bpush\b/i.test(w + ' ' + n) && !/\btest|check|smoke/i.test(n)
@@ -100,7 +100,7 @@ function size() {
   top2.height = H * r;
   g.setTransform(r, 0, 0, r, 0, 0);
   if (G) {
-    G.resize(W, H, pool.querySelector('header').offsetHeight - (W < 640 ? 22 : 46), W < 640 ? 110 : 52);
+    G.resize(W, H, pool.querySelector('header').offsetHeight - (W < 640 ? -12 : 46), W < 640 ? 84 : 52);
     P = G.P;
   }
 }
