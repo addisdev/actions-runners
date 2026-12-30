@@ -142,6 +142,9 @@ export function createAdmission({ db, logPath, warn = () => {}, hostId = null })
     lastLanes: db.prepare(`
       SELECT ts, lanes, heavy_limit, light_limit, total_limit FROM admission_events
       WHERE lanes IS NOT NULL AND ${LOCAL} ORDER BY id DESC LIMIT 1`),
+    lastLanesOf: db.prepare(`
+      SELECT lanes, heavy_limit, light_limit, total_limit FROM admission_events
+      WHERE lanes IS NOT NULL AND host_id = ? ORDER BY id DESC LIMIT 1`),
     // What the lanes did, or in observe would have done, over a window.
     laneCountsSince: db.prepare(`
       SELECT event, lane, lane_would_hold AS would, COUNT(*) AS n,
@@ -448,6 +451,19 @@ export function createAdmission({ db, logPath, warn = () => {}, hostId = null })
         out.set(r.runner, { lane: r.lane, run: r.run_id ?? null, waiting: WAITING_EVENTS.includes(r.event) });
       }
       return out;
+    },
+
+    /**
+     * Another host's lane caps, as its hook last logged them: the hook reads
+     * its own fleet.env for every job, so an edit there shows with the next one.
+     * Null when it has logged none or does not enforce them.
+     * @param {string} host
+     * @returns {{ heavy: number, light: number, total: number|null } | null}
+     */
+    laneLimits(host) {
+      const r = stmt.lastLanesOf.get(host);
+      if (r?.lanes !== 'enforce' || !(r.heavy_limit > 0) || !(r.light_limit > 0)) return null;
+      return { heavy: r.heavy_limit, light: r.light_limit, total: r.total_limit || null };
     },
 
     /**

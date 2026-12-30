@@ -10,6 +10,13 @@ version numbers (`v0.1.0`, `v0.1.1`, etc.).
 
 ### Added
 
+- **A full standby host stops taking jobs it can only hold.** The controller drains the
+  primary's idle runners while its heavy lane is full, so jobs wait in GitHub's queue and
+  not against their own timeout. The standby host had no such rule: its runners stayed
+  online and took jobs that then timed out in the admission hook. With
+  `FLEET_TIERS_STANDBY_LANES=enforce` it is treated the same way, and its runners come
+  back one per free slot. Off by default; `observe` logs what it would do. See
+  `docs/design/tiers.md`.
 - **Repositories you publish under an organization stay in the picture.** Name the
   organization in `FLEET_WATCH_OWNERS` and its public repositories are listed, polled and
   kept in history beside your own, so moving one there does not end its CI history. They

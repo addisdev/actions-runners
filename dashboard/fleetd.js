@@ -835,6 +835,7 @@ const nightCapHistory = [];
 // cap's window and maximum applied to the standby hosts, under its own switch
 // FLEET_TIERS_NIGHT_MODE, also reread from fleet.env on every tick.
 let tiersNightSignature = '';
+let tiersStandbyLaneSignature = '';
 
 function diskFloorGb() {
   return CONFIG.admitMinFreeDiskGb ?? settings.limits().minFreeDiskGb ?? null;
@@ -3042,8 +3043,9 @@ async function runTiers(snap, localRunners, now, causeFor) {
         id: h.id, name: h.name, lastHeartbeat: h.lastHeartbeat, memPressure: h.host?.memPressure ?? null, off: Boolean(h.off),
         // Null from an agent too old to report it: unknown, never "blocked".
         cannotAdmit: h.admission?.blocked ?? null,
+        caps: admission.laneLimits(h.id),
       }
-      : { id, name: id, lastHeartbeat: null, memPressure: null, off: false, cannotAdmit: null };
+      : { id, name: id, lastHeartbeat: null, memPressure: null, off: false, cannotAdmit: null, caps: null };
   });
   // The hook's lanes (FLEET_ADMIT_LANES and their caps and patterns) are read
   // from fleet.env on every step, as the hook reads them for every job: they
@@ -3052,7 +3054,10 @@ async function runTiers(snap, localRunners, now, causeFor) {
   try { fleetEnv = parseEnvFile(readFileSync(join(CONFIG.root, 'fleet.env'), 'utf8')); } catch { /* none */ }
   const laneEnv = { ...process.env, ...fleetEnv };
   const laneCaps = tiersLaneCaps(laneEnv);
-  const config = laneCaps ? { ...TIERS, caps: { ...TIERS.caps, ...laneCaps } } : TIERS;
+  // Read on every step like the lanes: one edit of fleet.env turns the standby
+  // lane rule on or off.
+  const standbyLanes = String(laneEnv.FLEET_TIERS_STANDBY_LANES ?? '').trim().toLowerCase() || 'off';
+  const config = { ...TIERS, standbyLanes, ...(laneCaps ? { caps: { ...TIERS.caps, ...laneCaps } } : {}) };
   const lanePatterns = admitLaneSettings(laneEnv);
   const laneCache = new Map();
   const laneOf = (repo, job) => {
@@ -3085,9 +3090,12 @@ async function runTiers(snap, localRunners, now, causeFor) {
       if (j.runnerName && j.status !== 'completed') jobOn.set(j.runnerName, { repo: run.repo, name: j.name, runId: run.id });
     }
   }
+  // A standby host's hook lines arrive with its heartbeat.
+  const lanesByHost = new Map([[primaryId, hookLanes]]);
+  if (laneCaps && standbyLanes !== 'off') for (const h of standby) lanesByHost.set(h.id, admission.currentLanes(h.id));
   const runnerLane = (r) => {
-    if (!laneCaps || r.hostId !== primaryId || !(r.workingLocally || r.ghBusy)) return null;
-    const hook = hookLanes.get(r.name);
+    if (!laneCaps || !lanesByHost.has(r.hostId) || !(r.workingLocally || r.ghBusy)) return null;
+    const hook = lanesByHost.get(r.hostId).get(r.name);
     const gh = jobOn.get(r.name);
     if (hook && (!gh || !hook.run || String(hook.run) === String(gh.runId))) return hook.lane === 'light' ? 'light' : 'heavy';
     return gh?.name ? laneOf(gh.repo, gh.name) : null;
@@ -3249,6 +3257,17 @@ async function runTiers(snap, localRunners, now, causeFor) {
       if (nightSig !== tiersNightSignature) for (const p of nightCfg.problems) warn(`standby night: ${p}`);
       tiersNightSignature = nightSig;
     }
+  }
+
+  // The standby lane rule, one line per change.
+  const sl = decision.standbyLane;
+  if (sl) {
+    const verb = sl.mode === 'observe' ? 'would ' : '';
+    const what = sl.actions.length ? sl.actions.map((a) => `${verb}${a.action} ${a.name}`).join(', ') : 'no runner changes';
+    const full = sl.hosts.map((h) => `${h.name} heavy ${h.running}/${h.cap}${h.held ? ` +${h.held} held` : ''}, ${h.waiting} run(s) waiting`).join('; ') || 'no standby lane full';
+    const laneSig = `${sl.mode}|${sl.hosts.map((h) => h.id).join()}|${what}`;
+    if (laneSig !== tiersStandbyLaneSignature && (sl.mode !== 'off' || tiersStandbyLaneSignature)) log(`standby lane[${sl.mode}]: ${full}; ${what}`);
+    tiersStandbyLaneSignature = laneSig;
   }
 
   if (act && decision.actions.length) {

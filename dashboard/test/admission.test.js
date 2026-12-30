@@ -282,6 +282,19 @@ describe('lanes', () => {
     assert.equal(s.waiting[0].laneWouldHold, false);
   });
 
+  test('laneLimits: another host\'s caps as its hook last logged them, and null when unknown', () => {
+    const { db, admission } = fresh([]);
+    const add = db.prepare(`INSERT INTO admission_events (ts, event, runner, host_id, lanes, heavy_limit, light_limit, total_limit)
+      VALUES (?, 'admitted', 'r', ?, ?, ?, 12, 16)`);
+    assert.equal(admission.laneLimits('studio'), null);
+    add.run(1, 'studio', 'enforce', 4);
+    add.run(2, 'studio', 'enforce', 3);
+    add.run(3, 'other', 'enforce', 9);
+    assert.deepEqual(admission.laneLimits('studio'), { heavy: 3, light: 12, total: 16 });
+    add.run(4, 'studio', 'observe', 3);
+    assert.equal(admission.laneLimits('studio'), null, 'lanes that hold nothing are no cap');
+  });
+
   test('currentLanes: each runner\'s lane while its newest line is a running or waiting job', () => {
     const { admission } = fresh([
       lane({ event: 'admitted', runner: 'h1', lane: 'heavy', run: '11' }),
