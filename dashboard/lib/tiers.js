@@ -68,6 +68,12 @@
 // oldest queued run the primary has no slot for. While it holds a job over that
 // cap, its busy runners stop after their current job, so none takes another.
 //
+// THE LAST-IN-LINE RULE (config.last*, FLEET_TIERS_LAST). A run whose branch
+// matches FLEET_TIERS_LAST_BRANCHES (a dependency bot's, a rollout across many
+// repos) takes its place in line as if it had been queued lastDelayMs later. So
+// everyone else's runs go first, a slot nobody else can use is still its own, and
+// it moves up as it waits: no backlog of other work can hold it forever.
+//
 // This module is pure: inputs in, decision out, timers carried in `state`.
 // fleetd gathers the inputs on every fast tick and carries out the actions.
 // docs/design/tiers.md explains the thresholds.
@@ -176,6 +182,12 @@ export const TIERS_DEFAULTS = {
   joinGraceMs: 300_000,
   // The standby lane rule (header): off, observe or enforce.
   standbyLanes: 'off',
+  // The last-in-line rule (header): off, observe or enforce, the branches it
+  // covers, and how much later than it was queued such a run counts. Well under
+  // the 24 hours GitHub keeps a queued job, and under joinAfterMs.
+  lastMode: 'off',
+  lastBranches: ['dependabot/*', 'renovate/*'],
+  lastDelayMs: 43_200_000,
   // The primary's admission caps (hooks: FLEET_ADMIT_MAX_CONCURRENT and
   // FLEET_ADMIT_SIMULATOR_MAX_CONCURRENT). A cap of 0 means no such lane.
   // With the hook's lanes enforced (tiersLaneCaps) `heavy`, `light` and
@@ -220,6 +232,27 @@ export function tiersLaneCaps(env = {}) {
     light: atLeastOne(env.FLEET_ADMIT_LIGHT_MAX_CONCURRENT || env.FLEET_ADMIT_SHORT_MAX_CONCURRENT, 12),
     total: atLeastOne(env.FLEET_ADMIT_TOTAL_MAX_CONCURRENT, whole(env.FLEET_ADMIT_MAX_CONCURRENT, 3)),
   };
+}
+
+/**
+ * The last-in-line rule's settings. fleetd reads them from fleet.env on every
+ * step, like the lanes, so one edit turns the rule on or off.
+ * @param {object} env - the process environment with fleet.env over it
+ * @returns {{ lastMode: string, lastBranches: string[], lastDelayMs: number }}
+ */
+export function tiersLastConfig(env = {}) {
+  const mode = String(env.FLEET_TIERS_LAST ?? '').trim().toLowerCase();
+  const branches = list(env.FLEET_TIERS_LAST_BRANCHES);
+  return {
+    lastMode: TIER_MODES.includes(mode) ? mode : 'off',
+    lastBranches: branches.length ? branches : TIERS_DEFAULTS.lastBranches,
+    lastDelayMs: int(env.FLEET_TIERS_LAST_DELAY_S, TIERS_DEFAULTS.lastDelayMs / 1000) * 1000,
+  };
+}
+
+/** Whether a branch is one of the last-in-line rule's (shell-style patterns). */
+export function isLastBranch(branch, patterns) {
+  return Boolean(branch) && (patterns ?? []).some((p) => globToRegExp(p).test(String(branch)));
 }
 
 /**
@@ -318,6 +351,7 @@ const secs = (ms) => (ms >= 120_000 ? `${Math.round(ms / 60_000)}m` : `${Math.ro
 export function queueEntries(q, jobs, { laneOf = null, causeOf = null } = {}) {
   const base = {
     id: q.id, repo: q.repo, queuedSinceMs: q.queuedSinceMs ?? 0, ...(q.priority ? { priority: true, pr: q.pr ?? null } : {}),
+    ...(q.last ? { last: true } : {}),
   };
   const lanesOf = (js) => {
     const lanes = laneOf ? [...new Set(js.filter((j) => j.name).map((j) => laneOf(q.repo, j.name)))] : [];
@@ -416,6 +450,7 @@ export function primaryRungs(verdict, runnerStates, { primaryId, primaryIsLocal,
  *   `lanes`: the lanes of its queued jobs ('heavy', 'light'); missing is heavy.
  *   `key`: tells two entries of one run apart; missing is the run id.
  *   `priority`: its PR (`pr`) carries the priority label (lib/priority.js).
+ *   `last`: its branch is one of config.lastBranches (isLastBranch()).
  * @param {object|null} [input.hook] - the primary's admission hook as its log
  *   says now: { runners: { [name]: { lane, waiting } } }, each runner whose
  *   newest line admitted or is holding a job. Null: not known (the lane counts
@@ -853,7 +888,14 @@ export function decideTiers({ config, now, state = null, primary, standby = [], 
   const jobKnown = (q) => (q.labels ?? []).length > 0;
   const labeled = (q) => Boolean(q.priority) && jobKnown(q);
   const longWaitMs = cfg.starveAfterMs > 0 ? cfg.starveAfterMs : TIERS_DEFAULTS.starveAfterMs;
-  const longWaiting = (q) => !labeled(q) && jobKnown(q) && (q.queuedSinceMs ?? 0) >= longWaitMs;
+  // The last-in-line rule (header): a run's place goes by its wait less the
+  // delay, here and wherever a long wait earns something. A labeled run's does
+  // not. What GitHub does (firstAtGitHub) goes by the real wait.
+  const lastMode = !off && TIER_MODES.includes(cfg.lastMode) ? cfg.lastMode : 'off';
+  const goesLast = (q) => Boolean(q.last) && !labeled(q);
+  const delayed = (q) => (q.queuedSinceMs ?? 0) - (goesLast(q) ? cfg.lastDelayMs : 0);
+  const waitedMs = (q) => (lastMode === 'enforce' ? delayed(q) : q.queuedSinceMs ?? 0);
+  const longWaiting = (q) => !labeled(q) && jobKnown(q) && waitedMs(q) >= longWaitMs;
   const laneKeys = (q) => (split ? (q.lanes?.length ? q.lanes : ['heavy']) : ['build']);
   const nightKey = (hostId) => `night:${hostId}`;
   const slotAt = {};
@@ -888,7 +930,7 @@ export function decideTiers({ config, now, state = null, primary, standby = [], 
   // between the heads of two lanes.
   const lineUp = (qs, keysOf, tie) => {
     const sorted = [...qs].sort((a, b) => (Number(jobKnown(b)) - Number(jobKnown(a)))
-      || ((b.queuedSinceMs ?? 0) - (a.queuedSinceMs ?? 0)));
+      || (waitedMs(b) - waitedMs(a)));
     if (!sorted.some(labeled)) return sorted;
     const seen = {};
     const rank = new Map(sorted.map((q) => {
@@ -1082,7 +1124,7 @@ export function decideTiers({ config, now, state = null, primary, standby = [], 
       // take could wait past the day GitHub keeps it. After starveAfterMs the
       // host's busy runners stop after their job until it has a slot. A run the
       // primary fits has the primary's own reservation.
-      const waited = Math.min(q.queuedSinceMs ?? 0, now - (slotAt[keyOf(q)] ?? -Infinity));
+      const waited = Math.min(waitedMs(q), now - (slotAt[keyOf(q)] ?? -Infinity));
       if (fit.length && !onPrimary.length && cfg.starveAfterMs > 0 && jobKnown(q) && waited >= cfg.starveAfterMs
         && laneKeys(q).includes('heavy') && !standbyRunners.some((x) => jobFits(q, x) && awake(x) && busy(x))) {
         for (const x of fit) if (!laneReserved.has(x.hostId)) laneReserved.set(x.hostId, q);
@@ -1265,12 +1307,15 @@ export function decideTiers({ config, now, state = null, primary, standby = [], 
   //    kept, and the turns above decide), so one repo's backlog cannot hold
   //    the lane either.
   const slotted = new Map();
+  // Queue entries given a slot this step, on either host (the last-in-line rule).
+  const slottedEntries = new Map();
   const slots = {};
   const reserved = new Map();
   const starving = [];
   const kept = new Map();
+  const lastWould = [];
   const starved = (q) => cfg.starveAfterMs > 0 && jobKnown(q)
-    && Math.min(q.queuedSinceMs ?? 0, now - (slotAt[keyOf(q)] ?? -Infinity)) >= cfg.starveAfterMs
+    && Math.min(waitedMs(q), now - (slotAt[keyOf(q)] ?? -Infinity)) >= cfg.starveAfterMs
     && !primaryBlocked && !awakeFor(q);
   const idleTwin = (q) => standbyRunners.some((r) => jobFits(q, r) && online(r) && !r.drainState && !busy(r));
   // A labeled run GitHub is not itself holding, as far as can be told.
@@ -1375,11 +1420,29 @@ export function decideTiers({ config, now, state = null, primary, standby = [], 
       } else {
         spend(ks);
         slotted.set(r.name, q.id);
+        slottedEntries.set(r.name, q);
         give(r, q, ks);
       }
       // A labeled run's wait counts from an idle runner it did not take, not
       // from a resume still on its way.
       if (slotted.has(r.name) && (!labeled(q) || (online(r) && !r.drainState))) slotAt[keyOf(q)] = now;
+    }
+
+    // What the last-in-line rule would change here (observe): a slot a run it
+    // covers just took while one it puts first waited for the same lane, with a
+    // parked or idle runner of its own to run it.
+    if (lastMode === 'observe') {
+      const spare = (q) => !Object.values(joinedLine).some((j) => j.key === keyOf(q))
+        && primaryRunners.some((r) => jobFits(q, r) && parkable(r) && !slotted.has(r.name));
+      const next = waiting.filter((q) => jobKnown(q) && !goesLast(q) && !labeled(q)
+        && ![...slottedEntries.values()].includes(q) && !laneSlotKeys.has(keyOf(q)) && spare(q));
+      for (const [name, q] of slottedEntries) {
+        if (!goesLast(q)) continue;
+        const i = next.findIndex((o) => delayed(o) > delayed(q) && laneKeys(o).some((k) => laneKeys(q).includes(k)));
+        if (i < 0) continue;
+        const [o] = next.splice(i, 1);
+        lastWould.push({ runner: name, run: q.id, repo: q.repo, behind: { run: o.id, repo: o.repo } });
+      }
     }
 
     const starvedIn = (k) => servable.some((q) => !labeled(q) && starved(q) && (k === 'total'
@@ -1533,6 +1596,13 @@ export function decideTiers({ config, now, state = null, primary, standby = [], 
       applied: cfg.mode === 'enforce' || (off && issued.length > 0),
       deferred,
       night: nightDecision(),
+      // The last-in-line rule: the queued runs it covers, and in observe the
+      // slots that would have gone to another run first.
+      last: {
+        mode: lastMode,
+        waiting: lastMode === 'off' ? 0 : new Set(queue.filter(goesLast).map((q) => q.id)).size,
+        would: lastWould,
+      },
       // The standby lane rule: hosts it holds now, the queued run each slot is
       // for, and what it does (enforce) or would do (observe).
       standbyLane: {
