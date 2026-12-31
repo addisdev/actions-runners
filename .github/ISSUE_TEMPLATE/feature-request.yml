@@ -6,7 +6,7 @@ body:
     attributes:
       value: |
         Before opening a feature request, please read [CONTRIBUTING.md](
-        https://github.com/addisdev/actions-runners/blob/main/CONTRIBUTING.md)
+        https://github.com/taylab-studio/actions-runners/blob/main/CONTRIBUTING.md)
         to understand the project's scope. Things that do not fit: cloud
         autoscaling, Kubernetes, runtime npm dependencies, Linux/Windows support.
 

@@ -167,7 +167,7 @@ describe('runBillingGuard', () => {
   const repos = [
     { fullName: 'addisdev/northwind', private: true, archived: false },
     { fullName: 'addisdev/old', private: true, archived: true },
-    { fullName: 'addisdev/actions-runners', private: false, archived: false },
+    { fullName: 'addisdev/open-tool', private: false, archived: false },
     { fullName: 'acme/other', private: true, archived: false },
   ];
 

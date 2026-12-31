@@ -7,7 +7,7 @@ image in this repository.
 ## Colour
 
 The palette is not a decision made for the documentation. It is
-[`dashboard/public/style.css`](https://github.com/addisdev/actions-runners/blob/main/dashboard/public/style.css),
+[`dashboard/public/style.css`](https://github.com/taylab-studio/actions-runners/blob/main/dashboard/public/style.css),
 dark scheme, copied exactly — a docs site in a different blue from the product
 is a docs site for a different product. When the dashboard's colours change,
 these change with them.
@@ -67,10 +67,10 @@ at 14 px is not distinguishable enough from San Francisco to be worth a font
 load on a machine that is busy compiling.
 
 Figures load the copies in
-[`docs/figures/fonts/`](https://github.com/addisdev/actions-runners/tree/main/docs/figures/fonts).
+[`docs/figures/fonts/`](https://github.com/taylab-studio/actions-runners/tree/main/docs/figures/fonts).
 Both families are SIL OFL 1.1, both licences travel with them, and both are
 recorded in
-[`THIRD_PARTY_NOTICES.md`](https://github.com/addisdev/actions-runners/blob/main/THIRD_PARTY_NOTICES.md).
+[`THIRD_PARTY_NOTICES.md`](https://github.com/taylab-studio/actions-runners/blob/main/THIRD_PARTY_NOTICES.md).
 
 Any number that sits in a column gets `font-variant-numeric: tabular-nums`. A
 table of durations whose digits do not line up is harder to read than one with
@@ -82,7 +82,7 @@ Everything is rendered from a source in this repository rather than drawn by
 hand in a tool, so it can be regenerated when the mark or the palette changes.
 
 A figure is an HTML file in
-[`docs/figures/`](https://github.com/addisdev/actions-runners/tree/main/docs/figures) —
+[`docs/figures/`](https://github.com/taylab-studio/actions-runners/tree/main/docs/figures) —
 one per figure, each an inline SVG on the tokens in `figures/brand.css`, with
 the shared shapes in `figures/symbols.js`. `npm run assets` in `docs/tools/`
 opens each one in headless Chromium and screenshots the `.figure` element at

@@ -71,7 +71,7 @@ without `--repair` — have no `--apply` because there is nothing to guard.
 
 Registers a self-hosted runner for one repository: downloads the runner tarball,
 verifies its checksum, configures it, and installs and starts a LaunchAgent.
-Source: [`register.sh`](https://github.com/addisdev/actions-runners/blob/main/register.sh).
+Source: [`register.sh`](https://github.com/taylab-studio/actions-runners/blob/main/register.sh).
 
 ```bash
 ./register.sh owner/repo [extra-label...]
@@ -154,7 +154,7 @@ shell and JavaScript copies of the rule are both tested against.
 
 One line per runner: repo, status, runner name, followed by the fleet's idle
 cost in resident memory and its size on disk.
-Source: [`status.sh`](https://github.com/addisdev/actions-runners/blob/main/status.sh).
+Source: [`status.sh`](https://github.com/taylab-studio/actions-runners/blob/main/status.sh).
 
 ```bash
 ./status.sh
@@ -167,7 +167,7 @@ second runner has two directories that name the same repo.
 ### `health.sh`
 
 Asks whether every runner service is actually alive and whether GitHub agrees.
-Source: [`health.sh`](https://github.com/addisdev/actions-runners/blob/main/health.sh).
+Source: [`health.sh`](https://github.com/taylab-studio/actions-runners/blob/main/health.sh).
 
 ```bash
 ./health.sh           # report only
@@ -199,7 +199,7 @@ What it refuses to do:
 Installs a LaunchAgent that runs `health.sh --repair` on a timer so a dead
 `RunnerService.js` is restarted within about a minute instead of whenever
 someone notices one repo queueing forever.
-Source: [`healthctl.sh`](https://github.com/addisdev/actions-runners/blob/main/healthctl.sh).
+Source: [`healthctl.sh`](https://github.com/taylab-studio/actions-runners/blob/main/healthctl.sh).
 
 ```bash
 ./healthctl.sh install     # write the LaunchAgent and load it
@@ -249,7 +249,7 @@ a minimal environment.
 A cross-repo view of what is building, which GitHub does not offer — each repo
 has its own Actions tab, so past a handful of repos there is no single page that
 answers "is anything running, and where".
-Source: [`runs.sh`](https://github.com/addisdev/actions-runners/blob/main/runs.sh).
+Source: [`runs.sh`](https://github.com/taylab-studio/actions-runners/blob/main/runs.sh).
 
 ```bash
 ./runs.sh            # one snapshot
@@ -291,7 +291,7 @@ never overwrites a cache that still works.
 ### `cleanup.sh`
 
 Reclaims the disk that CI quietly eats.
-Source: [`cleanup.sh`](https://github.com/addisdev/actions-runners/blob/main/cleanup.sh).
+Source: [`cleanup.sh`](https://github.com/taylab-studio/actions-runners/blob/main/cleanup.sh).
 
 ```bash
 ./cleanup.sh                  # dry run — prints what it WOULD delete, touches nothing
@@ -395,7 +395,7 @@ and everything above is shared with their interactive Xcode.
 Installs the LaunchAgent that runs `cleanup.sh --apply --auto` every
 `FLEET_CLEANUP_INTERVAL` seconds (900), so the disk is reclaimed before the
 admission floor holds the fleet.
-Source: [`cleanupctl.sh`](https://github.com/addisdev/actions-runners/blob/main/cleanupctl.sh).
+Source: [`cleanupctl.sh`](https://github.com/taylab-studio/actions-runners/blob/main/cleanupctl.sh).
 
 ```bash
 ./cleanupctl.sh install     # write the LaunchAgent and load it
@@ -424,7 +424,7 @@ Checks a prospective runner host against what the fleet's workflows actually
 assume. Every check corresponds to something a workflow does, so a miss is not a
 warning — it is a red build later, usually with a diagnostic that points
 somewhere other than the real cause.
-Source: [`preflight.sh`](https://github.com/addisdev/actions-runners/blob/main/preflight.sh).
+Source: [`preflight.sh`](https://github.com/taylab-studio/actions-runners/blob/main/preflight.sh).
 
 ```bash
 ./preflight.sh            # check only what the workflows actually need
@@ -518,7 +518,7 @@ answering, and the toolchains jobs use, including every CLI tool in
 `scripts/cli-tools.txt`), then the agent, the mirrored runners
 and the health-repair timer. Dry run unless `--apply`. Start from
 `examples/fleet.env.second-host`; see [Federation](../federation.md#adding-a-second-runner-host).
-Source: [`scripts/join-host.sh`](https://github.com/addisdev/actions-runners/blob/main/scripts/join-host.sh).
+Source: [`scripts/join-host.sh`](https://github.com/taylab-studio/actions-runners/blob/main/scripts/join-host.sh).
 
 ```bash
 scripts/join-host.sh                                  # check everything, change nothing
@@ -543,7 +543,7 @@ peer's labels, lanes and Xcode version copied in (never over an existing one).
 Each step says when its result is already there. Dry run unless `--apply`.
 The root half is `scripts/bootstrap-host-root.sh`. Afterwards
 `scripts/host-manifest.sh --diff <peer>` must show hardware lines only.
-Source: [`scripts/bootstrap-host.sh`](https://github.com/addisdev/actions-runners/blob/main/scripts/bootstrap-host.sh).
+Source: [`scripts/bootstrap-host.sh`](https://github.com/taylab-studio/actions-runners/blob/main/scripts/bootstrap-host.sh).
 
 ```bash
 scripts/bootstrap-host.sh --peer OLDMAC01                       # what it would do
@@ -559,7 +559,7 @@ sleep and restart after a power cut, Spotlight off on every volume (indexing
 runner work trees has starved a host), Rosetta, and tailscaled as a system
 daemon. It never touches FileVault, auto-login, sharing or accounts. Dry run
 unless `--apply`; safe to run again once Xcode has been copied.
-Source: [`scripts/bootstrap-host-root.sh`](https://github.com/addisdev/actions-runners/blob/main/scripts/bootstrap-host-root.sh).
+Source: [`scripts/bootstrap-host-root.sh`](https://github.com/taylab-studio/actions-runners/blob/main/scripts/bootstrap-host-root.sh).
 
 ```bash
 sudo scripts/bootstrap-host-root.sh            # what it would change
@@ -575,7 +575,7 @@ Gradle limits, Playwright browser builds, the runner version and the fleet's
 `FLEET_XCODE_VERSION`. `hw.*` lines (cores, memory, disk) may differ between
 hosts; any other difference is a parity gap, fixed in the bootstrap, not by
 hand. `--diff` runs it on a peer over ssh and exits 1 on a gap.
-Source: [`scripts/host-manifest.sh`](https://github.com/addisdev/actions-runners/blob/main/scripts/host-manifest.sh).
+Source: [`scripts/host-manifest.sh`](https://github.com/taylab-studio/actions-runners/blob/main/scripts/host-manifest.sh).
 
 ```bash
 scripts/host-manifest.sh                  # this host
@@ -593,7 +593,7 @@ hosts the whole hand-off still lands on one disk; `mirror-runners.sh` drops the
 label when another host copies the runners (`FLEET_HOST_ONLY_LABELS`). Label the
 runners before merging a workflow that asks for it. Serial calls; stops under
 an API budget floor. Dry run unless `--apply`.
-Source: [`scripts/handoff-label.sh`](https://github.com/addisdev/actions-runners/blob/main/scripts/handoff-label.sh).
+Source: [`scripts/handoff-label.sh`](https://github.com/taylab-studio/actions-runners/blob/main/scripts/handoff-label.sh).
 
 ```bash
 scripts/handoff-label.sh --host OLDMAC01 --repos owner/app,owner/site
@@ -606,7 +606,7 @@ scripts/handoff-label.sh --host OLDMAC01 --repos owner/app --remove --apply
 Shell tests for the `fleet-env` step of `bootstrap-host.sh` (values copied from
 the peer verbatim, its own identity kept, never overwriting a `fleet.env`) and
 `host-manifest.sh --compare`. No ssh, no Homebrew: a temporary folder.
-Source: [`scripts/test-bootstrap.sh`](https://github.com/addisdev/actions-runners/blob/main/scripts/test-bootstrap.sh).
+Source: [`scripts/test-bootstrap.sh`](https://github.com/taylab-studio/actions-runners/blob/main/scripts/test-bootstrap.sh).
 
 ### `scripts/mirror-runners.sh`
 
@@ -617,7 +617,7 @@ host. Skips label sets that need a label this host does not advertise
 `FLEET_MIRROR_SKIP_REPOS`; runners already here are left alone. `--tokens-from`
 reads `owner/repo token` lines, for registration tokens minted on a machine
 whose `gh` works (over SSH it cannot read the keychain).
-Source: [`scripts/mirror-runners.sh`](https://github.com/addisdev/actions-runners/blob/main/scripts/mirror-runners.sh).
+Source: [`scripts/mirror-runners.sh`](https://github.com/taylab-studio/actions-runners/blob/main/scripts/mirror-runners.sh).
 
 ```bash
 scripts/mirror-runners.sh                    # the plan
@@ -630,7 +630,7 @@ while read -r repo; do printf '%s %s\n' "$repo" "$(gh api -X POST repos/$repo/ac
 
 Removes one runner from this host completely: stops the service, uninstalls its
 LaunchAgent, deregisters it from GitHub, deletes its directory.
-Source: [`scripts/deregister.sh`](https://github.com/addisdev/actions-runners/blob/main/scripts/deregister.sh).
+Source: [`scripts/deregister.sh`](https://github.com/taylab-studio/actions-runners/blob/main/scripts/deregister.sh).
 
 ```bash
 scripts/deregister.sh <dir-name>                    # say what would happen
@@ -677,7 +677,7 @@ What it refuses to do:
 ### `scripts/drain-runner.sh`
 
 Marks one runner as draining or drained, and stops or restarts its service.
-Source: [`scripts/drain-runner.sh`](https://github.com/addisdev/actions-runners/blob/main/scripts/drain-runner.sh).
+Source: [`scripts/drain-runner.sh`](https://github.com/taylab-studio/actions-runners/blob/main/scripts/drain-runner.sh).
 
 ```bash
 scripts/drain-runner.sh <dir-name>            # show current drain state
@@ -712,7 +712,7 @@ See [Operations](../operations.md#draining-a-runner-for-maintenance).
 ### `scripts/stop-idle-runner.sh`
 
 The stop both drain scripts use. Sourced, not run.
-Source: [`scripts/stop-idle-runner.sh`](https://github.com/addisdev/actions-runners/blob/main/scripts/stop-idle-runner.sh).
+Source: [`scripts/stop-idle-runner.sh`](https://github.com/taylab-studio/actions-runners/blob/main/scripts/stop-idle-runner.sh).
 
 A runner with no `Runner.Worker` is not always idle: the listener accepts a job
 a second or two before it starts the worker. Stopping it then loses the job,
@@ -743,7 +743,7 @@ never let it go.
 ### `scripts/drain-stop-when-idle.sh`
 
 Stops a runner's service once it is no longer executing a job.
-Source: [`scripts/drain-stop-when-idle.sh`](https://github.com/addisdev/actions-runners/blob/main/scripts/drain-stop-when-idle.sh).
+Source: [`scripts/drain-stop-when-idle.sh`](https://github.com/taylab-studio/actions-runners/blob/main/scripts/drain-stop-when-idle.sh).
 
 ```bash
 scripts/drain-stop-when-idle.sh <runner-dir> [timeout-seconds]
@@ -838,7 +838,7 @@ operation as in progress.
 
 Registers a one-job runner in a fresh directory, waits for the job, and then
 removes the directory.
-Source: [`scripts/ephemeral-runner.sh`](https://github.com/addisdev/actions-runners/blob/main/scripts/ephemeral-runner.sh).
+Source: [`scripts/ephemeral-runner.sh`](https://github.com/taylab-studio/actions-runners/blob/main/scripts/ephemeral-runner.sh).
 
 ```bash
 scripts/ephemeral-runner.sh owner/repo [extra-label]           # show what it would do
@@ -884,7 +884,7 @@ per job. See [Ephemeral runners](../ephemeral-runners.md).
 ### `scripts/reap-ephemeral.sh`
 
 The backstop for ephemeral directories nothing owns any more.
-Source: [`scripts/reap-ephemeral.sh`](https://github.com/addisdev/actions-runners/blob/main/scripts/reap-ephemeral.sh).
+Source: [`scripts/reap-ephemeral.sh`](https://github.com/taylab-studio/actions-runners/blob/main/scripts/reap-ephemeral.sh).
 
 ```bash
 scripts/reap-ephemeral.sh                          # show what would be removed
@@ -927,7 +927,7 @@ Scheduling is covered in [Ephemeral runners](../ephemeral-runners.md#scheduling-
 Points every registered runner at the fleet's job hooks by rewriting the
 `ACTIONS_RUNNER_HOOK_JOB_STARTED` and `ACTIONS_RUNNER_HOOK_JOB_COMPLETED` lines
 in each runner's `.env`.
-Source: [`scripts/install-hooks.sh`](https://github.com/addisdev/actions-runners/blob/main/scripts/install-hooks.sh).
+Source: [`scripts/install-hooks.sh`](https://github.com/taylab-studio/actions-runners/blob/main/scripts/install-hooks.sh).
 
 ```bash
 scripts/install-hooks.sh                    # show what would change
@@ -970,7 +970,7 @@ What it refuses to do:
 Runs before a job's first step. This is the only place in the fleet where code
 runs *before* a job is allowed to begin, which is what makes admission control
 possible at all.
-Source: [`hooks/job-started.sh`](https://github.com/addisdev/actions-runners/blob/main/hooks/job-started.sh).
+Source: [`hooks/job-started.sh`](https://github.com/taylab-studio/actions-runners/blob/main/hooks/job-started.sh).
 
 Before admission, runners named in `FLEET_MUTE_RUNNERS` acquire a host-audio
 lease. The first lease remembers the Mac's current output-mute state and mutes
@@ -1048,7 +1048,7 @@ Internal helper used by both job hooks. Selected runners acquire one lease per
 job; the first lease remembers and mutes host output, and the final release
 restores the original state. A detached guardian releases the lease if its
 `Runner.Worker` exits before the completion hook.
-Source: [`hooks/audio-control.sh`](https://github.com/addisdev/actions-runners/blob/main/hooks/audio-control.sh).
+Source: [`hooks/audio-control.sh`](https://github.com/taylab-studio/actions-runners/blob/main/hooks/audio-control.sh).
 
 ### `hooks/simulator-control.sh`
 
@@ -1058,7 +1058,7 @@ shuts down only newly booted devices that no host process names after the
 final selected job ends. Each
 lease has a detached `Runner.Worker` guardian, so cancellation and abrupt worker
 failure follow the same cleanup path.
-Source: [`hooks/simulator-control.sh`](https://github.com/addisdev/actions-runners/blob/main/hooks/simulator-control.sh).
+Source: [`hooks/simulator-control.sh`](https://github.com/taylab-studio/actions-runners/blob/main/hooks/simulator-control.sh).
 
 ### `hooks/emulator-control.sh`
 
@@ -1069,7 +1069,7 @@ snapshot survives: the console's `adb emu kill`, then SIGTERM, then SIGKILL; a
 save-capable boot that needed SIGKILL has its snapshot removed, since it may
 have been mid-save. Night QA's `fleet-explore-*` and any other AVD are never
 touched. `FLEET_EMULATOR_CLEANUP=0` turns the hook path off.
-Source: [`hooks/emulator-control.sh`](https://github.com/addisdev/actions-runners/blob/main/hooks/emulator-control.sh).
+Source: [`hooks/emulator-control.sh`](https://github.com/taylab-studio/actions-runners/blob/main/hooks/emulator-control.sh).
 
 ```bash
 hooks/tests/emulator.sh   # stand-in emulators, fake adb; no real emulator is touched
@@ -1094,7 +1094,7 @@ began before this job's worker; `sweep` takes only runners with no job.
 SIGTERM comes first, SIGKILL after `FLEET_PROC_REAP_TERM_WAIT_S`. Each stopped
 tree is one line in the job log and in `dashboard/logs/proc-reap.ndjson`. See
 [Leftover process variables](../configuration.md#leftover-process-variables).
-Source: [`hooks/proc-reap.sh`](https://github.com/addisdev/actions-runners/blob/main/hooks/proc-reap.sh).
+Source: [`hooks/proc-reap.sh`](https://github.com/taylab-studio/actions-runners/blob/main/hooks/proc-reap.sh).
 
 ```bash
 hooks/proc-reap.sh sweep --dry-run   # what would be stopped, and what is kept and why
@@ -1110,7 +1110,7 @@ name, and an unreadable header removes nothing. A sweep that removed something,
 or left fewer than `FLEET_SHM_LOW_FREE` of `kern.sysv.shmmni` free, writes one
 line to `dashboard/logs/shm.ndjson` and one to the job log. See
 [Shared memory variables](../configuration.md#shared-memory-variables).
-Source: [`hooks/shm-reap.sh`](https://github.com/addisdev/actions-runners/blob/main/hooks/shm-reap.sh).
+Source: [`hooks/shm-reap.sh`](https://github.com/taylab-studio/actions-runners/blob/main/hooks/shm-reap.sh).
 
 ```bash
 hooks/tests/shm.sh   # fake ipcs/ipcrm; no real segment is touched
@@ -1129,7 +1129,7 @@ job-completed hook runs it detached with `--apply --if-due` (at most every
 `FLEET_CI_ARTIFACTS_EVERY_S`, 600 s, host-wide); `cleanup.sh` reports the
 folder's size and prunes it on `--apply`. Dry run without `--apply`.
 `FLEET_CI_ARTIFACTS_PRUNE=0` turns the hook's run off.
-Source: [`hooks/ci-artifacts-prune.sh`](https://github.com/addisdev/actions-runners/blob/main/hooks/ci-artifacts-prune.sh).
+Source: [`hooks/ci-artifacts-prune.sh`](https://github.com/taylab-studio/actions-runners/blob/main/hooks/ci-artifacts-prune.sh).
 
 ```bash
 bash hooks/ci-artifacts-prune.sh            # what it would remove
@@ -1147,7 +1147,7 @@ The job-completed hook starts it detached; plain `rsync -a`, three tries, one
 log line per push in `logs/ci-artifacts-push.log`, and it never fails the job.
 It is not a hand-off between jobs: a push may land after the next job started,
 so those jobs share a host through the `handoff` label instead.
-Source: [`hooks/ci-artifacts-push.sh`](https://github.com/addisdev/actions-runners/blob/main/hooks/ci-artifacts-push.sh).
+Source: [`hooks/ci-artifacts-push.sh`](https://github.com/taylab-studio/actions-runners/blob/main/hooks/ci-artifacts-push.sh).
 
 ```bash
 bash hooks/ci-artifacts-push.sh --dry-run    # with the job's GITHUB_* variables set
@@ -1173,7 +1173,7 @@ touches `_work/_temp`, `_tool`, `_actions` or another runner's work, and logs
 each job's block to `logs/work-trim.log` (one line also goes to the job log).
 `cleanup.sh` runs the same trims over idle runners. `FLEET_WORK_TRIM=0` turns
 the hook's part off.
-Source: [`hooks/work-trim.sh`](https://github.com/addisdev/actions-runners/blob/main/hooks/work-trim.sh).
+Source: [`hooks/work-trim.sh`](https://github.com/taylab-studio/actions-runners/blob/main/hooks/work-trim.sh).
 
 ```bash
 hooks/tests/work-trim.sh   # a throwaway fleet root with a real git checkout
@@ -1183,7 +1183,7 @@ hooks/tests/work-trim.sh   # a throwaway fleet root with a real git checkout
 
 Runs after a job's last step. Its main job is to give back the slot
 `job-started.sh` took, so the next queued job can start.
-Source: [`hooks/job-completed.sh`](https://github.com/addisdev/actions-runners/blob/main/hooks/job-completed.sh).
+Source: [`hooks/job-completed.sh`](https://github.com/taylab-studio/actions-runners/blob/main/hooks/job-completed.sh).
 
 It first releases any host-audio lease for this runner. Output returns to the
 mute state that existed before the first selected job only after the last
@@ -1217,7 +1217,7 @@ runs at all; this is the fast path, not the only path.
 ### `scripts/release-check.sh`
 
 Fails if anything host- or account-specific reached a tracked file.
-Source: [`scripts/release-check.sh`](https://github.com/addisdev/actions-runners/blob/main/scripts/release-check.sh).
+Source: [`scripts/release-check.sh`](https://github.com/taylab-studio/actions-runners/blob/main/scripts/release-check.sh).
 
 ```bash
 scripts/release-check.sh                # every tracked file
@@ -1264,7 +1264,7 @@ wildcard that matches a name it merely resembles.
 
 Verifies the documentation is internally consistent. Safe to run offline; no
 flags.
-Source: [`scripts/check-docs.sh`](https://github.com/addisdev/actions-runners/blob/main/scripts/check-docs.sh).
+Source: [`scripts/check-docs.sh`](https://github.com/taylab-studio/actions-runners/blob/main/scripts/check-docs.sh).
 
 ```bash
 scripts/check-docs.sh
@@ -1301,7 +1301,7 @@ is a check that gets silenced rather than fixed.
 ### `scripts/test-drain.sh`
 
 Shell tests for drain, resume, and unsafe-path handling. No flags.
-Source: [`scripts/test-drain.sh`](https://github.com/addisdev/actions-runners/blob/main/scripts/test-drain.sh).
+Source: [`scripts/test-drain.sh`](https://github.com/taylab-studio/actions-runners/blob/main/scripts/test-drain.sh).
 
 ```bash
 scripts/test-drain.sh
@@ -1325,7 +1325,7 @@ test fails.
 Counts the empty folders test suites left in the user's temp folder, or removes
 them with `--apply`. `cleanup.sh` runs it in its full pass when
 `FLEET_CLEANUP_TMP_NAMES` is set.
-Source: [`scripts/temp-leftovers.py`](https://github.com/addisdev/actions-runners/blob/main/scripts/temp-leftovers.py).
+Source: [`scripts/temp-leftovers.py`](https://github.com/taylab-studio/actions-runners/blob/main/scripts/temp-leftovers.py).
 
 ```bash
 scripts/temp-leftovers.py --names "myapp-test-* tmp????????/fixtures"   # dry run
@@ -1348,7 +1348,7 @@ with any file in it or one a process has open or names, and removes nothing when
 ### `scripts/test-cleanup.sh`
 
 Shell tests for `cleanup.sh`. No flags.
-Source: [`scripts/test-cleanup.sh`](https://github.com/addisdev/actions-runners/blob/main/scripts/test-cleanup.sh).
+Source: [`scripts/test-cleanup.sh`](https://github.com/taylab-studio/actions-runners/blob/main/scripts/test-cleanup.sh).
 
 ```bash
 scripts/test-cleanup.sh
@@ -1374,7 +1374,7 @@ path) and passes every other `ps` call to `/bin/ps`; this links it into the runn
 PATH directory, which takes effect on the next spawn with no restart. `FLEET_PS_SHIM=off`
 restores the scan for one shell or job.
 
-Source: [`scripts/install-ps-shim.sh`](https://github.com/addisdev/actions-runners/blob/main/scripts/install-ps-shim.sh).
+Source: [`scripts/install-ps-shim.sh`](https://github.com/taylab-studio/actions-runners/blob/main/scripts/install-ps-shim.sh).
 
 ```bash
 scripts/install-ps-shim.sh                  # show what would change
@@ -1390,7 +1390,7 @@ older runners differ (on runner-host: six PATHs, 17 runners with no Homebrew).
 `register.sh` now writes `FLEET_RUNNER_PATH` itself; this rewrites `.path` and
 `.env`'s PATH for runners registered before that, only when idle, and restarts
 each. Dry run unless `--apply`.
-Source: [`scripts/runner-path.sh`](https://github.com/addisdev/actions-runners/blob/main/scripts/runner-path.sh).
+Source: [`scripts/runner-path.sh`](https://github.com/taylab-studio/actions-runners/blob/main/scripts/runner-path.sh).
 
 ```bash
 scripts/runner-path.sh            # which runners differ
@@ -1402,7 +1402,7 @@ scripts/runner-path.sh --apply    # rewrite the idle ones and restart them
 Tests `scripts/runner-path.sh` against throwaway runner directories: a dry run
 changes nothing, `--apply` rewrites `.path` and `.env` and restarts only the
 runner that differed.
-Source: [`scripts/test-runner-path.sh`](https://github.com/addisdev/actions-runners/blob/main/scripts/test-runner-path.sh).
+Source: [`scripts/test-runner-path.sh`](https://github.com/taylab-studio/actions-runners/blob/main/scripts/test-runner-path.sh).
 
 ```bash
 bash scripts/test-runner-path.sh
@@ -1411,7 +1411,7 @@ bash scripts/test-runner-path.sh
 ### `scripts/test-health.sh`
 
 Shell tests for `health.sh`. No flags.
-Source: [`scripts/test-health.sh`](https://github.com/addisdev/actions-runners/blob/main/scripts/test-health.sh).
+Source: [`scripts/test-health.sh`](https://github.com/taylab-studio/actions-runners/blob/main/scripts/test-health.sh).
 
 ```bash
 scripts/test-health.sh
@@ -1427,7 +1427,7 @@ fault while GitHub cannot be asked.
 ### `scripts/test-ephemeral.sh`
 
 Shell tests for the ephemeral runner reaper. No flags.
-Source: [`scripts/test-ephemeral.sh`](https://github.com/addisdev/actions-runners/blob/main/scripts/test-ephemeral.sh).
+Source: [`scripts/test-ephemeral.sh`](https://github.com/taylab-studio/actions-runners/blob/main/scripts/test-ephemeral.sh).
 
 ```bash
 scripts/test-ephemeral.sh
@@ -1442,7 +1442,7 @@ without `--apply` and rejects a repo that is not `owner/name`.
 ### `scripts/infer-checks.py`
 
 Works out which of `preflight.sh`'s checks this fleet's workflows actually need.
-Source: [`scripts/infer-checks.py`](https://github.com/addisdev/actions-runners/blob/main/scripts/infer-checks.py).
+Source: [`scripts/infer-checks.py`](https://github.com/taylab-studio/actions-runners/blob/main/scripts/infer-checks.py).
 
 ```bash
 python3 scripts/infer-checks.py <path-to-fleet.db>
@@ -1479,7 +1479,7 @@ is running perfectly well look absent.
 ### `dashboard/fleetctl.sh`
 
 Installs, runs and inspects the dashboard daemon.
-Source: [`dashboard/fleetctl.sh`](https://github.com/addisdev/actions-runners/blob/main/dashboard/fleetctl.sh).
+Source: [`dashboard/fleetctl.sh`](https://github.com/taylab-studio/actions-runners/blob/main/dashboard/fleetctl.sh).
 
 | Subcommand | What it does |
 |---|---|
@@ -1554,7 +1554,7 @@ token — see the SSH note in [Get started](../getting-started.md).
 ### `dashboard/agentctl.sh`
 
 Installs, runs and inspects the fleet agent daemon (`agent.js`) on an agent Mac.
-Source: [`dashboard/agentctl.sh`](https://github.com/addisdev/actions-runners/blob/main/dashboard/agentctl.sh).
+Source: [`dashboard/agentctl.sh`](https://github.com/taylab-studio/actions-runners/blob/main/dashboard/agentctl.sh).
 
 | Subcommand | What it does |
 |---|---|
@@ -1580,14 +1580,14 @@ Takes GitHub's signed events for the dashboard, so the fast loop asks GitHub onl
 - **Install as:** `dashboard/fleetctl.sh install`, which adds its LaunchAgent while `FLEET_HOOK_URL` and `FLEET_HOOK_SECRET_FILE` are set. See [GitHub App](../github-app.md#events-instead-of-polling).
 - **Tests:** `dashboard/test/hook-feed.test.js`
 
-Source: [`dashboard/hook-door.mjs`](https://github.com/addisdev/actions-runners/blob/main/dashboard/hook-door.mjs).
+Source: [`dashboard/hook-door.mjs`](https://github.com/taylab-studio/actions-runners/blob/main/dashboard/hook-door.mjs).
 
 ### `dashboard/host-token.mjs`
 
 Generates or rotates a host-scoped fleet-agent token and prints the plaintext
 token once. The token store keeps only its SHA-256 hash. `fleetctl.sh
 agent-token --host <id>` is the normal operator-facing wrapper.
-Source: [`dashboard/host-token.mjs`](https://github.com/addisdev/actions-runners/blob/main/dashboard/host-token.mjs).
+Source: [`dashboard/host-token.mjs`](https://github.com/taylab-studio/actions-runners/blob/main/dashboard/host-token.mjs).
 
 ```bash
 node dashboard/host-token.mjs <stable-host-id>
@@ -1600,7 +1600,7 @@ dependencies. Its commands are read from the daemon's
 `/api/v1/openapi.json` on each run, one per route. `FLEET_URL` and
 `FLEET_TOKEN` say where and as whom. See
 [API Reference](../api.md#command-line-fleet).
-Source: [`dashboard/bin/fleet.mjs`](https://github.com/addisdev/actions-runners/blob/main/dashboard/bin/fleet.mjs).
+Source: [`dashboard/bin/fleet.mjs`](https://github.com/taylab-studio/actions-runners/blob/main/dashboard/bin/fleet.mjs).
 
 ```bash
 fleet status
@@ -1615,7 +1615,7 @@ One-shot migration that streams every SQLite table into PostgreSQL as a
 checksummed JSONB archive. It reads `FLEET_DB` and requires
 `FLEET_DATABASE_URL`; the source database is opened read-only and rerunning the
 command replaces each table's archived rows transactionally.
-Source: [`dashboard/scripts/migrate-sqlite-to-pg.mjs`](https://github.com/addisdev/actions-runners/blob/main/dashboard/scripts/migrate-sqlite-to-pg.mjs).
+Source: [`dashboard/scripts/migrate-sqlite-to-pg.mjs`](https://github.com/taylab-studio/actions-runners/blob/main/dashboard/scripts/migrate-sqlite-to-pg.mjs).
 
 ```bash
 cd dashboard
@@ -1629,7 +1629,7 @@ Every string passes through a map of real-to-replacement names that you keep
 outside the repository; free text people wrote (commit messages, run titles,
 actors, alert bodies) is replaced wholesale. It refuses to write the fixture if
 a home directory, an e-mail address or a GitHub URL for another owner survives.
-Source: [`dashboard/scripts/scrub-snapshot.mjs`](https://github.com/addisdev/actions-runners/blob/main/dashboard/scripts/scrub-snapshot.mjs).
+Source: [`dashboard/scripts/scrub-snapshot.mjs`](https://github.com/taylab-studio/actions-runners/blob/main/dashboard/scripts/scrub-snapshot.mjs).
 
 ```bash
 cd dashboard
@@ -1650,7 +1650,7 @@ limit from each response's `X-RateLimit-*` headers and sleeps to the reset below
 backs off on the secondary rate limit, and resumes from its output file. `sql` emits
 updates guarded by `conclusion IS NULL`, so it never overwrites a row the
 daemon settled meanwhile.
-Source: [`dashboard/scripts/settle-stale-jobs.mjs`](https://github.com/addisdev/actions-runners/blob/main/dashboard/scripts/settle-stale-jobs.mjs).
+Source: [`dashboard/scripts/settle-stale-jobs.mjs`](https://github.com/taylab-studio/actions-runners/blob/main/dashboard/scripts/settle-stale-jobs.mjs).
 
 ```bash
 cd dashboard
@@ -1665,7 +1665,7 @@ Prints the plan `scripts/mirror-runners.sh` acts on, one tab-separated line per
 runner (`register`, `present` or `skip` with its reason). The logic is
 `dashboard/lib/mirror.js`; host facts come from `fleet.env` and Xcode is
 detected by running `xcodebuild -version`.
-Source: [`dashboard/scripts/mirror-plan.mjs`](https://github.com/addisdev/actions-runners/blob/main/dashboard/scripts/mirror-plan.mjs).
+Source: [`dashboard/scripts/mirror-plan.mjs`](https://github.com/taylab-studio/actions-runners/blob/main/dashboard/scripts/mirror-plan.mjs).
 
 ```bash
 node dashboard/scripts/mirror-plan.mjs --coordinator http://coordinator-mac:7878 --root ~/actions-runners
@@ -1677,7 +1677,7 @@ Would admitting heavy jobs by the cores they use, instead of by count, run more 
 them? Reads `fleet.db` and changes nothing. See
 [Would a core budget admit more?](../admission-and-scaling.md#would-a-core-budget-admit-more).
 
-Source: [`dashboard/scripts/core-budget.mjs`](https://github.com/addisdev/actions-runners/blob/main/dashboard/scripts/core-budget.mjs).
+Source: [`dashboard/scripts/core-budget.mjs`](https://github.com/taylab-studio/actions-runners/blob/main/dashboard/scripts/core-budget.mjs).
 
 ```bash
 node dashboard/scripts/core-budget.mjs --days 7 --budget 16   # --json for all of it
@@ -1691,7 +1691,7 @@ Writes one `/api/glance` payload per scenario in
 exactly what the daemon produces for each recorded incident. It also writes
 `Fixtures/v1/`, a set of `/api/v1` answers made by the route handler. `--check` exits
 non-zero when any fixture is out of date; CI runs it.
-Source: [`dashboard/scripts/make-glance-fixtures.mjs`](https://github.com/addisdev/actions-runners/blob/main/dashboard/scripts/make-glance-fixtures.mjs).
+Source: [`dashboard/scripts/make-glance-fixtures.mjs`](https://github.com/taylab-studio/actions-runners/blob/main/dashboard/scripts/make-glance-fixtures.mjs).
 
 ```bash
 node dashboard/scripts/make-glance-fixtures.mjs
@@ -1704,7 +1704,7 @@ Makes the GitHub App the dashboard can read GitHub as, so its calls come out of 
 - **Install as:** run by hand on the coordinator, once. See [GitHub App](../github-app.md).
 - **Tests:** `dashboard/test/app-token.test.js`
 
-Source: [`dashboard/scripts/github-app-setup.mjs`](https://github.com/addisdev/actions-runners/blob/main/dashboard/scripts/github-app-setup.mjs).
+Source: [`dashboard/scripts/github-app-setup.mjs`](https://github.com/taylab-studio/actions-runners/blob/main/dashboard/scripts/github-app-setup.mjs).
 
 ```bash
 node dashboard/scripts/github-app-setup.mjs --name "My CI dashboard" --hook-url https://hooks.example.com/github
@@ -1713,7 +1713,7 @@ node dashboard/scripts/github-app-setup.mjs --name "My CI dashboard" --hook-url 
 ### `dashboard/scripts/rehearse-growth.mjs`
 
 Says what the dashboard will cost in GitHub calls with more repositories or more CI, polling and with events. It plays one hour with the real client against a pretend GitHub, loses 1% of the events on the way, and sends nothing. It exits non-zero when the larger size, with events, passes half of an App's hourly limit or ends the hour with a wrong list of running jobs.
-Source: [`dashboard/scripts/rehearse-growth.mjs`](https://github.com/addisdev/actions-runners/blob/main/dashboard/scripts/rehearse-growth.mjs).
+Source: [`dashboard/scripts/rehearse-growth.mjs`](https://github.com/taylab-studio/actions-runners/blob/main/dashboard/scripts/rehearse-growth.mjs).
 
 ```bash
 node dashboard/scripts/rehearse-growth.mjs --repos 60 --jobs 600 --times 4
@@ -1726,7 +1726,7 @@ table of ways in, the order to ask in, the verdict table and the rules) from
 `dashboard/lib/guide.js`. The MCP server's `instructions` come from the same
 functions. The prose between the blocks is edited by hand. `--check` exits
 non-zero when the skill is out of date; CI runs it.
-Source: [`dashboard/scripts/make-skill.mjs`](https://github.com/addisdev/actions-runners/blob/main/dashboard/scripts/make-skill.mjs).
+Source: [`dashboard/scripts/make-skill.mjs`](https://github.com/taylab-studio/actions-runners/blob/main/dashboard/scripts/make-skill.mjs).
 
 ```bash
 node dashboard/scripts/make-skill.mjs
@@ -1740,20 +1740,20 @@ back — the one failure the host cannot report itself. Configuration is
 `~/.config/fleet-sentinel.env`; `--install` writes a LaunchAgent that probes
 every 60 seconds, `--test-notify` sends a test, `--uninstall` removes it. A
 message that could not be delivered is retried on the next probe.
-Source: [`scripts/host-sentinel.sh`](https://github.com/addisdev/actions-runners/blob/main/scripts/host-sentinel.sh).
+Source: [`scripts/host-sentinel.sh`](https://github.com/taylab-studio/actions-runners/blob/main/scripts/host-sentinel.sh).
 
 ### `scripts/test-sentinel.sh`
 
 Tests for `host-sentinel.sh` with a scripted probe and delivery: announce after
 the threshold, once; announce recovery, once; retry an undelivered message.
-Source: [`scripts/test-sentinel.sh`](https://github.com/addisdev/actions-runners/blob/main/scripts/test-sentinel.sh).
+Source: [`scripts/test-sentinel.sh`](https://github.com/taylab-studio/actions-runners/blob/main/scripts/test-sentinel.sh).
 
 ### `install.sh`
 
 One-command setup for a coordinator or agent host. Runs preflight checks, then
 delegates to `fleetctl.sh install` or `agentctl.sh install`. When PostgreSQL HA
 is configured, `fleetctl.sh` installs the locked database driver.
-Source: [`install.sh`](https://github.com/addisdev/actions-runners/blob/main/install.sh).
+Source: [`install.sh`](https://github.com/taylab-studio/actions-runners/blob/main/install.sh).
 
 ```bash
 ./install.sh coordinator   # install the dashboard daemon on this machine
@@ -1766,7 +1766,7 @@ Built-in checks: macOS 14+, arm64 (warns if not), Node.js 22.5+, git clone prese
 ### `dashboard/watch/watchctl.sh`
 
 Installs, runs and inspects the fleet watchdog.
-Source: [`dashboard/watch/watchctl.sh`](https://github.com/addisdev/actions-runners/blob/main/dashboard/watch/watchctl.sh).
+Source: [`dashboard/watch/watchctl.sh`](https://github.com/taylab-studio/actions-runners/blob/main/dashboard/watch/watchctl.sh).
 
 | Subcommand | What it does |
 |---|---|

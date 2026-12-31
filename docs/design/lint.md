@@ -17,7 +17,7 @@ something that actually went wrong on this fleet, not to a style preference:
 | `unparsed` | the parser would not guess — nothing was checked there |
 
 **The YAML is parsed, not grepped.**
-[`lib/yaml.js`](https://github.com/addisdev/actions-runners/blob/main/dashboard/lib/yaml.js)
+[`lib/yaml.js`](https://github.com/taylab-studio/actions-runners/blob/main/dashboard/lib/yaml.js)
 is a subset parser sized for
 these files. The construct that forces it is the block scalar: there are 79 of
 them across 23 files, nearly all `run: |` shell scripts whose contents are

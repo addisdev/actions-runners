@@ -121,7 +121,7 @@ and "the host is saturated" both look like *no runner is idle*, and only the
 first is fixed by adding a runner. Duplicating a runner into the second case
 adds a runner the headroom gate would have refused.
 
-[`lib/queue-cause.js`](https://github.com/addisdev/actions-runners/blob/main/dashboard/lib/queue-cause.js)
+[`lib/queue-cause.js`](https://github.com/taylab-studio/actions-runners/blob/main/dashboard/lib/queue-cause.js)
 classifies each queued run instead, with the evidence it used and a confidence
 level.
 

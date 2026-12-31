@@ -77,7 +77,7 @@ job can wait, and it separated the wrong pair. "Every runner is busy" and "the
 host is saturated" both look like *no runner is idle*, and only the first is
 fixed by adding a runner.
 
-[`lib/queue-cause.js`](https://github.com/addisdev/actions-runners/blob/main/dashboard/lib/queue-cause.js)
+[`lib/queue-cause.js`](https://github.com/taylab-studio/actions-runners/blob/main/dashboard/lib/queue-cause.js)
 classifies each queued run instead,
 with the evidence it used and a confidence level:
 

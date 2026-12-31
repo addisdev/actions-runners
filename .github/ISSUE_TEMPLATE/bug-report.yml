@@ -10,7 +10,7 @@ body:
         can be investigated.
 
         **Security vulnerabilities:** please use
-        [private reporting](https://github.com/addisdev/actions-runners/security/advisories/new)
+        [private reporting](https://github.com/taylab-studio/actions-runners/security/advisories/new)
         rather than this form.
 
   - type: input

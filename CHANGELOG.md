@@ -106,6 +106,12 @@ version numbers (`v0.1.0`, `v0.1.1`, etc.).
 
 ### Changed
 
+- **The repository lives at `taylab-studio/actions-runners`.** GitHub sends the old
+  `addisdev/actions-runners` address on, for clones and links too; to update a clone:
+  `git remote set-url origin https://github.com/taylab-studio/actions-runners.git`.
+- **`release-check` lets the logins in `CODEOWNERS` through.** They are public in the
+  repository already, and an organization's repository would otherwise report its own
+  maintainer in every file. A private repository's name is still a failure.
 - **The documentation has its own address, `runners.taylab.tech`.** Links to the old
   `addisdev.github.io/actions-runners` pages are sent on to the same page there.
 - **The stuck-queue alert means a stuck queue.** It opened after five minutes, once per

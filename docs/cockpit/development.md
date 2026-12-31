@@ -185,7 +185,7 @@ certificate.
 | `APPLE_APP_PASSWORD` | An app-specific password for that Apple ID |
 
 To cut a release, bump `MARKETING_VERSION` in `project.yml`, add a
-[CHANGELOG](https://github.com/addisdev/actions-runners/blob/main/CHANGELOG.md)
+[CHANGELOG](https://github.com/taylab-studio/actions-runners/blob/main/CHANGELOG.md)
 entry, then:
 
 ```bash
