@@ -10,6 +10,12 @@ version numbers (`v0.1.0`, `v0.1.1`, etc.).
 
 ### Added
 
+- **Dependency bots can go last.** With `FLEET_TIERS_LAST=enforce`, a queued run on one of
+  `FLEET_TIERS_LAST_BRANCHES` (`dependabot/* renovate/*`) counts as queued 12 hours later
+  than it was: everyone else's runs get the next slot first, a slot nobody else can use is
+  still its own, and it moves up as it waits. It orders runs across repositories; inside
+  one, GitHub picks the job. Off by default; `observe` logs what it would do. See
+  `docs/design/tiers.md`.
 - **Track: the same jobs as runners in a stadium.** `/track` on the dashboard is a second
   live view beside the swim lanes. Each app has a lane, queued jobs warm up behind the
   start, held ones are down in the blocks, and a running job runs one lap: the distance

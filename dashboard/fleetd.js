@@ -105,7 +105,9 @@ import { createEtaBaselines, estimateQueue } from './lib/eta.js';
 import { createDiskForecaster } from './lib/disk-forecast.js';
 import { checkPosture } from './lib/posture.js';
 import { TickGuard, stage } from './lib/tick-guard.js';
-import { decideTiers, joinedTheLine, queueEntries, tiersConfigFromEnv, tiersLaneCaps, primaryRungs, DRAIN_OWNER } from './lib/tiers.js';
+import {
+  decideTiers, isLastBranch, joinedTheLine, queueEntries, tiersConfigFromEnv, tiersLaneCaps, tiersLastConfig, primaryRungs, DRAIN_OWNER,
+} from './lib/tiers.js';
 import { admissionSettings, admissionBlocker, parseEnvFile } from './lib/admit-gate.js';
 import { switchOffImpact, drainsToReassert, reassertArgs, markerStillHeld } from './lib/host-switch.js';
 import { handleArtifacts, ARTIFACTS_PREFIX } from './lib/artifacts.js';
@@ -3057,7 +3059,9 @@ async function runTiers(snap, localRunners, now, causeFor) {
   // Read on every step like the lanes: one edit of fleet.env turns the standby
   // lane rule on or off.
   const standbyLanes = String(laneEnv.FLEET_TIERS_STANDBY_LANES ?? '').trim().toLowerCase() || 'off';
-  const config = { ...TIERS, standbyLanes, ...(laneCaps ? { caps: { ...TIERS.caps, ...laneCaps } } : {}) };
+  // The last-in-line rule, read the same way.
+  const last = tiersLastConfig(laneEnv);
+  const config = { ...TIERS, standbyLanes, ...last, ...(laneCaps ? { caps: { ...TIERS.caps, ...laneCaps } } : {}) };
   const lanePatterns = admitLaneSettings(laneEnv);
   const laneCache = new Map();
   const laneOf = (repo, job) => {
@@ -3115,7 +3119,8 @@ async function runTiers(snap, localRunners, now, causeFor) {
   const entriesOf = (q) => {
     const run = runsById.get(q.id);
     const pr = priorityPrs.get(q.id);
-    return queueEntries(pr == null ? q : { ...q, priority: true, pr }, run?.jobs, {
+    const goesLast = last.lastMode !== 'off' && isLastBranch(run?.branch, last.lastBranches);
+    return queueEntries({ ...q, ...(pr == null ? {} : { priority: true, pr }), last: goesLast }, run?.jobs, {
       laneOf: laneCaps ? laneOf : null,
       causeOf: run && causeFor ? (labels) => causeFor(run, labels) : null,
     });
@@ -3218,7 +3223,8 @@ async function runTiers(snap, localRunners, now, causeFor) {
   else tiersState = { ...state, pending: tiersState?.pending ?? {} };
 
   const transition = decision.overflow !== (tiersSignature.split('|')[0] || decision.overflow);
-  const signature = `${decision.overflow}|${decision.actions.map((a) => `${a.action}:${a.name}`).sort().join(',')}`;
+  const passed = decision.last?.would ?? [];
+  const signature = `${decision.overflow}|${decision.actions.map((a) => `${a.action}:${a.name}`).sort().join(',')}|${passed.map((w) => `${w.run}:${w.behind.run}`).sort().join(',')}`;
   if (signature !== tiersSignature) {
     const what = decision.actions.length
       ? decision.actions.map((a) => `${a.action} ${a.name}`).join(', ')
@@ -3232,7 +3238,10 @@ async function runTiers(snap, localRunners, now, causeFor) {
       : '';
     const joinedFor = Object.entries(decision.release?.joined ?? {})
       .map(([lane, j]) => `, ${String(j.repo).split('/').pop()} run ${j.run} joined the ${lane} line on ${j.runner}`).join('');
-    log(`tiers[${decision.mode}${act || !decision.actions.length ? '' : ', not applied'}]: overflow ${decision.overflow} — ${decision.reason}; lanes ${laneLine || 'none'}; ${released} slotted${reservedFor}${joinedFor}; ${what}`);
+    const lastFor = passed.length
+      ? `, last in line would give ${passed.length} slot(s) to another run first (${passed.map((w) => `${String(w.behind.repo).split('/').pop()} run ${w.behind.run} before ${String(w.repo).split('/').pop()} run ${w.run}`).join(', ')})`
+      : '';
+    log(`tiers[${decision.mode}${act || !decision.actions.length ? '' : ', not applied'}]: overflow ${decision.overflow} — ${decision.reason}; lanes ${laneLine || 'none'}; ${released} slotted${reservedFor}${joinedFor}${lastFor}; ${what}`);
     tiersSignature = signature;
   }
   if (transition && TIERS.mode !== 'off') {

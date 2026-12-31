@@ -582,6 +582,44 @@ standby lane[observe]: studio heavy 3/3 +4 held, 6 run(s) waiting; would drain s
 The decision is `tiers.standbyLane` on `/api/state`. The setting is read from the
 coordinator's `fleet.env` on every step, and the standby agent needs nothing new.
 
+## The last-in-line rule
+
+Slots go to the oldest queued run, so a morning of dependency updates, or one change
+rolled out to every repository, goes ahead of the PR you open after it. On 2026-12-30
+such PRs were nearly half of the day's.
+
+With `FLEET_TIERS_LAST=enforce`, a run whose branch matches `FLEET_TIERS_LAST_BRANCHES`
+(`dependabot/* renovate/*`) takes its place as if it had been queued
+`FLEET_TIERS_LAST_DELAY_S` (12 hours) later than it was:
+
+- every other run queued less than that long after it goes first, on the primary, on a
+  standby host held by its lanes, and at night;
+- a slot nobody else can use is still its own: nothing sits idle to keep it waiting;
+- it moves up as it waits. After 13 hours it stands with the runs queued an hour ago,
+  so no backlog holds it past the day GitHub keeps a queued job;
+- it reserves a full lane, or takes turns with labeled runs, only once the delay and
+  `FLEET_TIERS_STARVE_AFTER_S` have both passed;
+- the [priority label](#a-run-with-the-priority-label) outranks it.
+
+It changes who is next, not how much work there is. And it orders runs across
+repositories only: GitHub picks which of one repository's queued jobs a runner takes,
+normally the oldest, so a bot's older run still goes first inside its own repository. Jobs
+already held in the admission hook keep their order there.
+
+In a simulated lane of four slots, with 24 bot runs of 25 minutes queued first and other
+work that fills four fifths of the lane, the other work's median wait falls from 125 to 16
+minutes, and the last bot run starts after 11.5 hours instead of 3.4. Read it for the
+order, not for real waits (`dashboard/test/tiers.test.js`).
+
+`observe` changes nothing and adds to the controller's log line:
+
+```
+last in line would give 1 slot(s) to another run first (app-api run 2 before app-db run 1)
+```
+
+The decision is `tiers.last` on `/api/state`: `mode`, `waiting` (queued runs it covers) and
+`would`. The settings are read from the coordinator's `fleet.env` on every step.
+
 ## The night rule on standby hosts
 
 The standby host can run its own night work. On ultra the night queue

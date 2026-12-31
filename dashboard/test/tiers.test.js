@@ -6,6 +6,8 @@ import {
   queueEntries,
   tiersConfigFromEnv,
   tiersLaneCaps,
+  tiersLastConfig,
+  isLastBranch,
   primaryRungs,
   isSimulatorRunner,
   joinedTheLine,
@@ -1913,9 +1915,9 @@ describe('a queued run of a PR with the priority label', () => {
   // repo's oldest queued job; the hook starts held jobs labeled first, then by
   // arrival; a drained runner stops after its job; the controller steps every
   // 50 s. `arrive(t)` adds jobs { repo, pr, min }.
-  function simulate({ cap, repos, seed, arrive = () => [], hours = 12, until = () => false }) {
+  function simulate({ cap, repos, seed, arrive = () => [], hours = 12, until = () => false, config: more = {} }) {
     const STEP = 50 * SEC;
-    const config = { ...LANES, caps: { ...LANES.caps, heavy: cap } };
+    const config = { ...LANES, ...more, caps: { ...LANES.caps, heavy: cap } };
     const rs = Object.entries(repos).flatMap(([repo, { n, awake }]) => Array.from({ length: n }, (_, i) => ({ repo, n: i + 1, drain: !awake, job: null })));
     let id = 0;
     const jobs = [];
@@ -1941,7 +1943,7 @@ describe('a queued run of a PR with the priority label', () => {
         ...(r.job ? heavy : {}),
         ...(r.drain ? { drainState: r.job ? 'draining' : 'drained', drainBy: DRAIN_OWNER, ...(r.job ? {} : { ghStatus: 'offline' }) } : {}),
       }));
-      const queue = jobs.filter((j) => !j.runner).map((j) => run(j.id, j.repo, (now - j.at) / MIN, j.pr ? { priority: true, pr: j.pr } : {}));
+      const queue = jobs.filter((j) => !j.runner).map((j) => run(j.id, j.repo, (now - j.at) / MIN, { ...(j.pr ? { priority: true, pr: j.pr } : {}), ...(j.last ? { last: true } : {}) }));
       const d = decideTiers(input({ config, runners, queue, state, now }));
       state = d.state;
       for (const a of d.decision.actions) rs[runners.findIndex((x) => x.name === a.name)].drain = a.action === 'drain';
@@ -1986,6 +1988,95 @@ describe('a queued run of a PR with the priority label', () => {
       assert.ok(old.start != null, `cap ${cap}: never started in 12 hours`);
       assert.ok(waited(old) <= 60, `cap ${cap}: started after ${waited(old)} min`);
     }
+  });
+
+  // Dependency bots and one rollout opened nearly half of a day's PRs (2026-12-30),
+  // and their runs, being older, went ahead of the owner's.
+  describe('the last-in-line rule (FLEET_TIERS_LAST)', () => {
+    const HOUR = 60;
+    const LAST = { ...LANES, lastMode: 'enforce' };
+    const last = { last: true };
+    const parked = [db(1, owned()), api(1, owned())];
+    const queue = (botMin, mineMin, over = {}) => [run(1, 'app-db', botMin, { ...last, ...over }), run(2, 'app-api', mineMin)];
+    const one = (config, q, over = {}) => step({ config, runners: [...busyWeb(3), ...parked], queue: q, ...over }).decision;
+
+    test('settings: off unless spelled right, bot branches by default, twelve hours', () => {
+      assert.deepEqual(tiersLastConfig({}), { lastMode: 'off', lastBranches: ['dependabot/*', 'renovate/*'], lastDelayMs: 12 * HOUR * MIN });
+      assert.deepEqual(tiersLastConfig({ FLEET_TIERS_LAST: ' Enforce ', FLEET_TIERS_LAST_BRANCHES: 'dependabot/*, rollout/*', FLEET_TIERS_LAST_DELAY_S: '3600' }),
+        { lastMode: 'enforce', lastBranches: ['dependabot/*', 'rollout/*'], lastDelayMs: HOUR * MIN });
+      assert.equal(tiersLastConfig({ FLEET_TIERS_LAST: 'on' }).lastMode, 'off');
+      assert.equal(TIERS_DEFAULTS.lastMode, 'off');
+      assert.ok(isLastBranch('dependabot/pip/ruff-1.0', TIERS_DEFAULTS.lastBranches));
+      for (const b of ['main', 'fix/dependabot/x', '', null]) assert.ok(!isLastBranch(b, TIERS_DEFAULTS.lastBranches));
+    });
+
+    test('off: the oldest run has the slot, whoever it is from', () => {
+      const d = one(LANES, queue(300, 5));
+      assert.deepEqual(d.release.runners, { 'laptop-app-db': 1 });
+      assert.deepEqual(d.last, { mode: 'off', waiting: 0, would: [] });
+    });
+
+    test('enforce: a newer run of anybody else goes first', () => {
+      const d = one(LAST, queue(300, 5));
+      assert.deepEqual(d.release.runners, { 'laptop-app-api': 2 });
+      assert.equal(d.last.waiting, 1);
+    });
+
+    test('a slot nobody else can use is still its own', () => {
+      assert.deepEqual(one(LAST, [run(1, 'app-db', 5, last)]).release.runners, { 'laptop-app-db': 1 });
+      const two = step({ config: LAST, runners: [...busyWeb(2), ...parked], queue: queue(300, 5) }).decision;
+      assert.deepEqual(two.release.runners, { 'laptop-app-api': 2, 'laptop-app-db': 1 });
+    });
+
+    test('it moves up as it waits: after the delay it passes what was queued later than that', () => {
+      assert.deepEqual(one(LAST, queue(12 * HOUR + 10, 20)).release.runners, { 'laptop-app-api': 2 });
+      assert.deepEqual(one(LAST, queue(12 * HOUR + 30, 20)).release.runners, { 'laptop-app-db': 1 });
+    });
+
+    test('it reserves a full lane only after the delay and the usual wait', () => {
+      const full = (min) => step({ config: LAST, runners: [...busyWeb(4), ...parked], queue: [run(1, 'app-db', min, last)] }).decision;
+      assert.deepEqual(full(11 * HOUR).release.starving, []);
+      assert.deepEqual(names(full(11 * HOUR).actions, 'drain'), []);
+      assert.deepEqual(full(12 * HOUR + 31).release.starving.map((x) => x.run), [1]);
+    });
+
+    test('the priority label outranks it', () => {
+      assert.deepEqual(one(LAST, queue(3, 90, label)).release.runners, { 'laptop-app-db': 1 });
+    });
+
+    test('observe: changes nothing and names the slot that would have gone to another run', () => {
+      const d = one({ ...LANES, lastMode: 'observe' }, queue(300, 5));
+      assert.deepEqual(d.release.runners, { 'laptop-app-db': 1 });
+      assert.deepEqual(d.last.would, [{ runner: 'laptop-app-db', run: 1, repo: 'o/app-db', behind: { run: 2, repo: 'o/app-api' } }]);
+      assert.deepEqual(one({ ...LANES, lastMode: 'observe' }, queue(13 * HOUR, 5)).last.would, []);
+      const other = [run(1, 'app-db', 300, last), run(2, 'app-api', 5, { lanes: ['light'] })];
+      assert.deepEqual(one({ ...LANES, lastMode: 'observe' }, other).last.would, [], 'the other run has a slot of its own lane');
+    });
+
+    test('queueEntries carries it to every entry of the run', () => {
+      const q = { id: 7, repo: 'o/app', labels: BASE, queuedSinceMs: 1, cause: null, last: true };
+      const jobs = [{ name: 'a', status: 'queued', labels: BASE }, { name: 'b', status: 'queued', labels: [...BASE, 'ci'] }];
+      assert.deepEqual(queueEntries(q, jobs).map((e) => e.last), [true, true]);
+      assert.ok(!('last' in queueEntries({ ...q, last: false }, jobs)[0]));
+    });
+
+    test('a morning of bot updates: other work starts sooner, and every bot run still starts within the day', () => {
+      const bots = ['b1', 'b2', 'b3', 'b4', 'b5', 'b6'];
+      const people = ['p1', 'p2', 'p3', 'p4'];
+      const seed = bots.flatMap((repo) => [1, 2, 3, 4].map(() => ({ repo, min: 25, ageMin: 20, last: true })));
+      // Other work keeps the lane four fifths full by itself.
+      const arrive = (t, STEP) => (Math.floor(t / STEP) % 9 === 0 ? [{ repo: people[Math.floor(t / STEP / 9) % 4], min: 24, mine: true }] : []);
+      const repos = Object.fromEntries([...bots, ...people].map((r) => [r, { n: 1 }]));
+      const go = (lastMode) => simulate({ cap: 4, repos, seed, arrive, hours: 24, config: { lastMode } });
+      const wait = (jobs) => {
+        const xs = jobs.filter((j) => j.mine && j.at < NOW + 3 * HOUR * MIN && j.start != null).map((j) => (j.start - j.at) / MIN).sort((a, b) => a - b);
+        return xs[Math.floor(xs.length / 2)];
+      };
+      const off = go('off');
+      const on = go('enforce');
+      assert.ok(wait(on) <= wait(off) / 2, `median wait ${wait(on)} min, ${wait(off)} without the rule`);
+      assert.ok(on.filter((j) => j.last).every((j) => j.start != null), 'every bot run started');
+    });
   });
 });
 
@@ -2195,6 +2286,15 @@ describe('the standby lane rule (FLEET_TIERS_STANDBY_LANES)', () => {
       assert.deepEqual(onStudio(r), []);
       assert.deepEqual(r.decision.standbyLane.hosts, []);
     }
+  });
+
+  test('its slots go by the last-in-line rule too', () => {
+    const runners = fleet({ ...FULL_PRIMARY, 'studio-app-web': working(), 'studio-app-api': owned(), 'studio-app-ios': owned(), 'studio-app-web-2': owned() });
+    const state = { ...ACTIVE, standbyShed: { studio: { on: true, since: NOW - MIN, freeSince: null } } };
+    const queue = [{ ...queued(1, 'o/app-api', 60), last: true }, queued(2, 'o/app-ios', 5)];
+    const slots = (lastMode) => step({ runners, state, queue, config: { lastMode } }).decision.standbyLane.slotted;
+    assert.deepEqual(slots('off'), { 'studio-app-api': 1 });
+    assert.deepEqual(slots('enforce'), { 'studio-app-ios': 2 });
   });
 
   test('a full heavy lane drains the idle runners and never a working one', () => {
