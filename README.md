@@ -1,8 +1,8 @@
 # Actions Runners
 
-[![CI](https://github.com/addisdev/actions-runners/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/addisdev/actions-runners/actions/workflows/ci.yml)
-[![Docs](https://github.com/addisdev/actions-runners/actions/workflows/docs.yml/badge.svg?branch=main)](https://runners.taylab.tech/)
-[![Release](https://img.shields.io/github/v/release/addisdev/actions-runners?display_name=tag&sort=semver)](https://github.com/addisdev/actions-runners/releases)
+[![CI](https://github.com/taylab-studio/actions-runners/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/taylab-studio/actions-runners/actions/workflows/ci.yml)
+[![Docs](https://github.com/taylab-studio/actions-runners/actions/workflows/docs.yml/badge.svg?branch=main)](https://runners.taylab.tech/)
+[![Release](https://img.shields.io/github/v/release/taylab-studio/actions-runners?display_name=tag&sort=semver)](https://github.com/taylab-studio/actions-runners/releases)
 [![License](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 
 ![Actions Runners: many self-hosted GitHub Actions runners on one Mac, and the page that says whether any of them is broken](docs/img/banner.png)
@@ -18,7 +18,7 @@ The dashboard exists because GitHub has no cross-repo Actions view, and half of
 the question — *is that runner even alive* — is not answerable from GitHub at
 all.
 
-Running this for a team? [Tell me what you need](https://github.com/addisdev/actions-runners/issues/new?template=team-use.yml).
+Running this for a team? [Tell me what you need](https://github.com/taylab-studio/actions-runners/issues/new?template=team-use.yml).
 
 ## At a glance
 
@@ -132,7 +132,7 @@ a run queued for two, or is unfit, and drain again after ten quiet minutes.
 ## Five-minute quick start
 
 ```bash
-git clone https://github.com/addisdev/actions-runners.git ~/actions-runners
+git clone https://github.com/taylab-studio/actions-runners.git ~/actions-runners
 cd ~/actions-runners
 ./preflight.sh                          # check this host
 ./register.sh owner/project-ios         # register first runner
@@ -274,11 +274,11 @@ the layout, the test commands and the release gates;
 through [`SECURITY.md`](SECURITY.md), not the issue tracker.
 
 New here? The
-[good first issues](https://github.com/addisdev/actions-runners/labels/good%20first%20issue)
+[good first issues](https://github.com/taylab-studio/actions-runners/labels/good%20first%20issue)
 are scoped to one file with the verify command written down, and
-[Discussions](https://github.com/addisdev/actions-runners/discussions) is the
+[Discussions](https://github.com/taylab-studio/actions-runners/discussions) is the
 place for fleet designs and questions. What comes next is discussed in
-[What's next after v0.3](https://github.com/addisdev/actions-runners/discussions/86).
+[What's next after v0.3](https://github.com/taylab-studio/actions-runners/discussions/86).
 
 ## License
 

@@ -61,7 +61,7 @@ gh auth login --hostname github.com --git-protocol ssh --web
 ## 2. Clone the fleet
 
 ```bash
-git clone https://github.com/addisdev/actions-runners.git ~/actions-runners
+git clone https://github.com/taylab-studio/actions-runners.git ~/actions-runners
 cd ~/actions-runners
 ```
 

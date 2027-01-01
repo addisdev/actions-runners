@@ -1,4 +1,4 @@
-# actions-runners (addisdev/actions-runners)
+# actions-runners (taylab-studio/actions-runners)
 
 Scripts and a dashboard that register, supervise and observe many self-hosted GitHub Actions runners on a few Macs, with a Cockpit app and CLI. See `README.md`, `docs/` and `CONTRIBUTING.md`.
 

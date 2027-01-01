@@ -8,7 +8,7 @@ support for older versions.
 ## Reporting a vulnerability
 
 Please report security issues privately using GitHub's
-[private vulnerability reporting](https://github.com/addisdev/actions-runners/security/advisories/new)
+[private vulnerability reporting](https://github.com/taylab-studio/actions-runners/security/advisories/new)
 rather than opening a public issue.
 
 **Expected response:** acknowledgement within 7 days. For critical issues that

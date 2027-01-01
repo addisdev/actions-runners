@@ -9,7 +9,7 @@ restart runners are different things, so a dashboard someone can see is not a
 dashboard they can act on.
 
 Two rules govern
-[`lib/actions.js`](https://github.com/addisdev/actions-runners/blob/main/dashboard/lib/actions.js),
+[`lib/actions.js`](https://github.com/taylab-studio/actions-runners/blob/main/dashboard/lib/actions.js),
 and neither is negotiable:
 
 - **No shell.** Every local action is `execFile` with an argv array, never a
@@ -58,7 +58,7 @@ those wrong exactly once, and by then the result has already been pasted into a
 public issue.
 
 So nothing is included unless
-[`lib/bundle.js`](https://github.com/addisdev/actions-runners/blob/main/dashboard/lib/bundle.js)
+[`lib/bundle.js`](https://github.com/taylab-studio/actions-runners/blob/main/dashboard/lib/bundle.js)
 names it, and
 everything that survives goes through a redactor that matches on key *names*
 (`*TOKEN*`, `*SECRET*`, `*KEY*`…), GitHub token formats, `Bearer` headers, PEM

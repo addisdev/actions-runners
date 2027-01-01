@@ -2,13 +2,13 @@
 
 ## Bugs and feature requests
 
-Open a [GitHub Issue](https://github.com/addisdev/actions-runners/issues) using
+Open a [GitHub Issue](https://github.com/taylab-studio/actions-runners/issues) using
 the appropriate template. Please search existing issues before opening a new one.
 
 ## Security vulnerabilities
 
 Do **not** open a public issue for security vulnerabilities. Use GitHub's
-[private vulnerability reporting](https://github.com/addisdev/actions-runners/security/advisories/new)
+[private vulnerability reporting](https://github.com/taylab-studio/actions-runners/security/advisories/new)
 instead. See [SECURITY.md](SECURITY.md) for the full policy.
 
 ## Troubleshooting
@@ -19,7 +19,7 @@ pressure, auth issues, and migration errors.
 
 ## Questions
 
-For general usage questions, open a [GitHub Discussion](https://github.com/addisdev/actions-runners/discussions) if the project has Discussions enabled, or an issue tagged `question`.
+For general usage questions, open a [GitHub Discussion](https://github.com/taylab-studio/actions-runners/discussions) if the project has Discussions enabled, or an issue tagged `question`.
 
 ## Scope
 

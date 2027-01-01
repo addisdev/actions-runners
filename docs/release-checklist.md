@@ -2,7 +2,7 @@
 
 Use this checklist before tagging any release on the public repository.
 Versions are `v0.N.0` for feature releases and `v0.N.M` for patches; see the
-end of the [changelog](https://github.com/addisdev/actions-runners/blob/main/CHANGELOG.md).
+end of the [changelog](https://github.com/taylab-studio/actions-runners/blob/main/CHANGELOG.md).
 
 ## Pre-release gates (all must pass)
 
@@ -77,7 +77,7 @@ tag; see [Development](cockpit/development.md#releases).
 
 - [ ] CI passes on `main` after the tag
 - [ ] The docs site shows the new version's pages
-- [ ] Anonymous clone works: `git clone https://github.com/addisdev/actions-runners.git`
+- [ ] Anonymous clone works: `git clone https://github.com/taylab-studio/actions-runners.git`
 - [ ] 24–48 h watch for failed CI, broken links, Dependabot alerts, and new issues
 
 ## Hotfix procedure

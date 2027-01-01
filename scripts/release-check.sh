@@ -63,6 +63,10 @@ fi
 REMOTE="$(git remote get-url origin 2>/dev/null || echo '')"
 OWN_REPO="$(basename "${REMOTE%.git}" 2>/dev/null || echo '')"
 OWN_OWNER="$(basename "$(dirname "${REMOTE%.git}")" 2>/dev/null || echo '')"
+# The people CODEOWNERS names are public in this very repo. When an organization
+# owns it, their login is not the remote's owner and would be reported everywhere.
+# Only the bare login is let through: a private repo's name is still matched.
+OWN_PEOPLE="$(grep -v '^[[:space:]]*#' .github/CODEOWNERS 2>/dev/null | grep -oE '@[A-Za-z0-9-]+' | tr -d @ | sort -u | tr '\n' ' ')"
 
 # Minimum length for a derived pattern. A repo called `web` or a username of
 # `ci` would otherwise match half the codebase, and the noise costs more than
@@ -173,6 +177,7 @@ patterns \
       [ "${#p}" -ge "$MIN_LEN" ] || continue
       [ "$p" = "$OWN_REPO" ] && continue
       [ "$p" = "$OWN_OWNER" ] && continue
+      case " $OWN_PEOPLE" in *" $p "*) continue ;; esac
       # Identifier shapes only. A serial, a username, a hostname and a repo name
       # are all drawn from this alphabet, and nothing legitimate here contains a
       # space, a quote or a colon. This is the second line of defence against a
@@ -196,6 +201,7 @@ if [ "$MODE" = list ]; then
   sed 's/^/  /' "$PATTERN_FILE"
   echo
   echo "not reported, because they are this repo's own name: $OWN_OWNER, $OWN_REPO"
+  [ -n "$OWN_PEOPLE" ] && echo "not reported, because CODEOWNERS names them: $OWN_PEOPLE"
   exit 0
 fi
 
@@ -227,8 +233,8 @@ fi
 [ -n "$FILES" ] || { echo "release-check: no files to check"; exit 0; }
 
 # Strip this repo's own slug, then its bare name, before matching. Longest
-# first: removing `actions-runners` before `addisdev/actions-runners` would
-# leave a dangling `addisdev/` that then reports as a leak of the owner.
+# first: removing `actions-runners` before `owner/actions-runners` would
+# leave a dangling `owner/` that then reports as a leak of the owner.
 #
 # A line marked `release-check: ok` was looked at by a person: a word that only
 # happens to be a repo's name too.
